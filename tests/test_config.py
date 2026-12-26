@@ -32,13 +32,18 @@ def write(tmp_path: Path, text: str) -> Path:
     return p
 
 
+def device(cfg, name):
+    [found] = [d for d in cfg.devices if d.name == name]
+    return found.config
+
+
 def test_example_config_loads():
     cfg = load_config(EXAMPLE)
     assert cfg.control.low_soc == 50 and cfg.control.high_soc == 60
     assert cfg.control.allow_writes is False
     assert cfg.control.calibration_max_hours == 48
-    assert cfg.battery.address == "AA:BB:CC:DD:EE:01"
-    assert cfg.charger.address == "AA:BB:CC:DD:EE:02"
+    assert device(cfg, "battery").address == "AA:BB:CC:DD:EE:01"
+    assert device(cfg, "charger").address == "AA:BB:CC:DD:EE:02"
     assert cfg.notify.deadman_fail_after_s == 3600
     assert cfg.notify.deadman_fail_suffix == "/fail"
     assert cfg.keep_days == 90
@@ -56,7 +61,7 @@ def test_defaults_when_sections_missing(tmp_path):
     assert cfg.notify.ntfy_url == ""
     assert cfg.alerts == {}
     assert cfg.db_path == "/var/lib/bluepowmon/bluepowmon.db"
-    assert cfg.charger.enabled is True
+    assert device(cfg, "charger").enabled is True
 
 
 def test_unknown_key_rejected(tmp_path):
@@ -105,7 +110,7 @@ def test_charger_can_be_disabled(tmp_path):
         '[battery]\naddress = "AA:BB:CC:DD:EE:01"\n'
         '[charger]\naddress = "AA:BB:CC:DD:EE:02"\nenabled = false\n'
     )
-    assert load_config(write(tmp_path, text)).charger.enabled is False
+    assert device(load_config(write(tmp_path, text)), "charger").enabled is False
 
 
 def test_alerts_any_numeric_name_accepted(tmp_path):
@@ -152,6 +157,8 @@ OUT_OF_RANGE = [
         "control.write_failed_retry_max_s",
     ),
     ("[control]\nwrite_undelivered_s = 0\n", "control.write_undelivered_s"),
+    ("[poll]\nmax_parallel = 0\n", "poll.max_parallel"),
+    ("[poll]\nmax_parallel = 33\n", "poll.max_parallel"),
     ("[poll]\ninterval_s = 4\n", "poll.interval_s"),
     ("[poll]\ninterval_s = 111\n", "poll.interval_s"),
     ("[poll]\nverify_interval_s = 0\n", "poll.verify_interval_s"),
@@ -184,9 +191,9 @@ def test_out_of_range_value_is_rejected(tmp_path, extra, key):
 
 
 def test_charger_device_id_default_and_override(tmp_path):
-    assert load_config(write(tmp_path, BASE)).charger.device_id == 96
+    assert device(load_config(write(tmp_path, BASE)), "charger").device_id == 96
     text = BASE + "device_id = 17\n"
-    assert load_config(write(tmp_path, text)).charger.device_id == 17
+    assert device(load_config(write(tmp_path, text)), "charger").device_id == 17
 
 
 def test_keep_days_default_and_override(tmp_path):
@@ -220,15 +227,17 @@ def test_huge_integer_is_a_config_error(tmp_path, extra, key):
 
 
 def test_top_level_keys_are_the_config_fields(tmp_path):
-    assert config_module._TOP_LEVEL == {f.name for f in fields(Config)}
+    assert config_module._TOP_LEVEL == (
+        {f.name for f in fields(Config)} - {"devices"}
+        | {"battery", "batteries", "charger", "chargers"})
     with pytest.raises(ConfigError, match="unknown key bogus"):
         load_config(write(tmp_path, "bogus = 1\n" + BASE))
 
 
 def test_charger_hold_open_default_and_override(tmp_path):
-    assert load_config(write(tmp_path, BASE)).charger.hold_open is False
+    assert device(load_config(write(tmp_path, BASE)), "charger").hold_open is False
     text = BASE + "hold_open = true\n"
-    assert load_config(write(tmp_path, text)).charger.hold_open is True
+    assert device(load_config(write(tmp_path, text)), "charger").hold_open is True
 
 
 # --- [mcp] and the reusable checks -------------------------------------------
@@ -276,3 +285,90 @@ def test_validate_config_checks_a_changed_config(tmp_path, change, key):
     validate_config(cfg)
     with pytest.raises(ConfigError, match=key.replace(".", r"\.")):
         validate_config(replace(cfg, **change))
+
+
+# --- several devices --------------------------------------------------------------
+
+MANY = """
+[control]
+mode = "storage"
+low_soc = 40
+
+[alerts]
+soc_low = 30
+
+[battery]
+address = "AA:00"
+
+[batteries.trailer]
+address = "AA:01"
+[batteries.trailer.control]
+allow_writes = true
+high_soc = 80
+[batteries.trailer.alerts]
+soc_low = 35
+soc_urgent = 20
+
+[chargers.solar]
+address = "AA:02"
+device_id = 17
+battery = "trailer"
+[chargers.solar.alerts]
+charger_hot = 70
+
+[chargers.alternator]
+address = "AA:02"
+enabled = false
+"""
+
+
+def test_many_devices(tmp_path):
+    cfg = load_config(write(tmp_path, MANY))
+    by_name = {d.name: d for d in cfg.devices}
+    assert list(by_name) == ["battery", "trailer", "solar", "alternator"]
+    first, trailer = by_name["battery"], by_name["trailer"]
+    assert (first.control.low_soc, first.control.high_soc) == (40, 60)
+    assert (trailer.control.low_soc, trailer.control.high_soc) == (40, 80)
+    assert first.control.mode == trailer.control.mode == "storage"
+    assert (first.control.allow_writes, trailer.control.allow_writes) == (False, True)
+    assert first.alerts == {"soc_low": 30.0}
+    assert trailer.alerts == {"soc_low": 35.0, "soc_urgent": 20.0}
+    assert by_name["solar"].battery == "trailer" and by_name["solar"].config.device_id == 17
+    assert by_name["solar"].alerts == {"soc_low": 30.0, "charger_hot": 70.0}
+    assert by_name["alternator"].battery == ""  # two batteries: not guessed
+    assert [d.name for d in cfg.enabled("charger")] == ["solar"]
+
+
+def test_only_battery_is_linked_to_every_charger(tmp_path):
+    cfg = load_config(write(tmp_path, BASE + '[chargers.second]\naddress = "x"\n'))
+    assert [d.battery for d in cfg.devices] == ["", "battery", "battery"]
+
+
+def test_a_charger_is_not_required(tmp_path):
+    cfg = load_config(write(tmp_path, '[batteries.house]\naddress = "x"\n'))
+    assert [d.name for d in cfg.devices] == ["house"]
+
+
+@pytest.mark.parametrize("extra, message", [
+    ('[batteries.charger]\naddress = "x"\n', "'charger' is used more than once"),
+    ('[batteries.service]\naddress = "x"\n', r"batteries\.service: a device name"),
+    ('[batteries."a b"]\naddress = "x"\n', "a device name is"),
+    ('[batteries.a]\n', r"missing required key batteries\.a\.address"),
+    ('[batteries.a]\naddress = "x"\nbogus = 1\n', r"unknown key batteries\.a\.bogus"),
+    ('[batteries.a]\naddress = "aa:bb:cc:dd:ee:01"\n', "the same device as battery"),
+    ('[batteries]\naddress = "x"\n', r"batteries\.address: expected a table"),
+    ('[batteries.a]\naddress = "x"\n[batteries.a.control]\nfoo = 1\n',
+     r"unknown key batteries\.a\.control\.foo"),
+    ('[batteries.a]\naddress = "x"\n[batteries.a.control]\nlow_soc = 70\n',
+     r"batteries\.a\.control\.low_soc \(70\) must be below"),
+    ('[batteries.a]\naddress = "x"\n[batteries.a.control]\nmode = "x"\n',
+     r"batteries\.a\.control\.mode must be one of"),
+    ('[batteries.a]\naddress = "x"\n[batteries.a.alerts]\nx = "y"\n',
+     r"batteries\.a\.alerts\.x: expected float"),
+    ('[chargers.a]\naddress = "x"\nbattery = "nope"\n', "there is no battery 'nope'"),
+    ('[chargers.a]\naddress = "x"\n[chargers.a.control]\nlow_soc = 1\n',
+     r"unknown key chargers\.a\.control"),
+])
+def test_device_errors(tmp_path, extra, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(write(tmp_path, BASE + extra))

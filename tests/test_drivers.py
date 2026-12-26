@@ -257,14 +257,14 @@ def write(tmp_path, text):
 
 def test_driver_keys_are_read_and_typed(tmp_path, plugins):
     cfg = load_config(write(tmp_path, PLUGIN_CONFIG))
-    assert cfg.battery == example_drivers.ExampleBatteryConfig(
+    assert cfg.devices[0].config == example_drivers.ExampleBatteryConfig(
         "AA:BB:CC:DD:EE:01", driver="example", capacity_ah=100.0)
-    assert isinstance(cfg.battery.capacity_ah, float)
+    assert isinstance(cfg.devices[0].config.capacity_ah, float)
 
 
 def test_no_driver_named_means_the_first_devices(tmp_path):
     cfg = load_config(write(tmp_path, '[battery]\naddress = "a"\n[charger]\naddress = "b"\n'))
-    assert (cfg.battery.driver, cfg.charger.driver) == ("wattcycle", "renogy")
+    assert tuple(d.config.driver for d in cfg.devices) == ("wattcycle", "renogy")
 
 
 @pytest.mark.parametrize("old, new, message", [
@@ -302,20 +302,20 @@ def example_rig(tmp_path, clock, store):  # noqa: F811
     async def find(address):
         return SimpleNamespace(replies=replies)
 
-    battery = load_driver("battery", "example").from_config(cfg.battery, find)
-    charger = load_driver("charger", "example").from_config(cfg.charger, find)
+    battery = load_driver("battery", "example").from_config(cfg.devices[0].config, find)
+    charger = load_driver("charger", "example").from_config(cfg.devices[1].config, find)
     return Rig(clock, store, cfg, battery, charger=charger), replies
 
 
 async def test_service_runs_with_plugin_drivers(tmp_path, plugins, clock, store):  # noqa: F811
     rig, replies = example_rig(tmp_path, clock, store)
     await rig.polls(3)
-    assert store.latest_battery().remaining_ah == 80.0
-    assert store.latest_battery().current == -2.5
-    assert store.latest_charger().details == {"yield_today_wh": 480}
+    assert store.latest_battery("battery").remaining_ah == 80.0
+    assert store.latest_battery("battery").current == -2.5
+    assert store.latest_charger("charger").details == {"yield_today_wh": 480}
     assert store.latest_settings("charger") == {1: "35e8"}
     assert store.latest_settings("battery") == {}
-    assert rig.svc._controller is None  # nothing to switch, so nothing decides
+    assert rig.bat.controller is None  # nothing to switch, so nothing decides
     assert rig.raised() == []
     replies[b"float voltage"] = b"\x36\xb0"
     clock.advance(86400)
@@ -328,7 +328,8 @@ async def test_service_runs_with_plugin_drivers(tmp_path, plugins, clock, store)
 def test_snapshot_prints_plugin_settings(tmp_path, plugins, clock, store,  # noqa: F811
                                          monkeypatch, capsys):
     rig, _ = example_rig(tmp_path, clock, store)
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (rig.svc._battery, rig.svc._charger))
+    drivers = {name: m.driver for name, m in rig.svc.devices.items()}
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
     path = write(tmp_path, PLUGIN_CONFIG)
     assert cli.main(["snapshot", "--config", str(path), "--full"]) == 0
     out = capsys.readouterr().out
@@ -336,8 +337,9 @@ def test_snapshot_prints_plugin_settings(tmp_path, plugins, clock, store,  # noq
 
 
 def test_build_drivers_uses_the_named_drivers(tmp_path, plugins):
-    battery, charger = cli.build_drivers(load_config(write(tmp_path, PLUGIN_CONFIG)))
-    assert type(battery) is ExampleBattery and type(charger) is ExampleCharger
+    drivers = cli.build_drivers(load_config(write(tmp_path, PLUGIN_CONFIG)))
+    assert {n: type(d) for n, d in drivers.items()} == {
+        "battery": ExampleBattery, "charger": ExampleCharger}
 
 
 # --- what a driver may and may not influence ------------------------------------------
@@ -351,7 +353,7 @@ async def test_implausible_cold_limits_from_any_driver_block_control(
     b = FakeBattery([bat(30, on=False, temp=-10.0)], limits=bad)
     rig = Rig(clock, store, config(), b)
     await rig.polls(3)
-    assert rig.svc._controller is None and b.writes == []
+    assert rig.bat.controller is None and b.writes == []
 
 
 async def test_implausible_limits_on_re_read_keep_the_old_ones(clock, store):  # noqa: F811
@@ -362,7 +364,7 @@ async def test_implausible_limits_on_re_read_keep_the_old_ones(clock, store):  #
     clock.advance(86400)
     await rig.svc.poll_once()
     assert b.limit_reads == 2
-    assert rig.svc._controller._limits == ColdLimits(0.0, 2.0)
+    assert rig.bat.controller._limits == ColdLimits(0.0, 2.0)
 
 
 class TouchyBattery(FakeBattery):
@@ -373,7 +375,9 @@ async def test_driver_alert_defaults_apply_and_the_user_wins(clock, store):  # n
     rig = Rig(clock, store, config(), TouchyBattery([bat(60)]))
     await rig.polls(3)
     assert len(rig.raised("soc_low")) == 1
-    cfg = replace(config(), alerts={"soc_low": 25.0})
+    cfg = config()
+    battery = replace(cfg.devices[0], alerts={"soc_low": 25.0})
+    cfg = replace(cfg, devices=(battery, *cfg.devices[1:]))
     store.set_state("alerts", "{}")
     rig = Rig(clock, store, cfg, TouchyBattery([bat(60)]))
     await rig.polls(3)
@@ -430,7 +434,7 @@ def test_charger_driver_cannot_change_battery_alerts(clock, store):  # noqa: F81
 def test_key_type_comes_from_the_annotation(tmp_path, plugins):
     plugins[0] = EntryPoint("example", "test_drivers:Loose", "bluepowmon.battery_drivers")
     path = write(tmp_path, PLUGIN_CONFIG.replace("= 100", "= 100.5"))
-    assert load_config(path).battery.capacity_ah == 100.5
+    assert load_config(path).devices[0].config.capacity_ah == 100.5
     path = write(tmp_path, PLUGIN_CONFIG.replace("= 100", "= 1001"))
     with pytest.raises(ConfigError, match="driver's check failed"):
         load_config(path)
@@ -459,3 +463,14 @@ async def test_monitor_only_battery_reports_discharge_off_and_back(clock, store)
     assert [e.kind for e in rig.rec.events if e.key == "unrequested_mos_off"] == [
         "raised", "cleared"]
     assert b.writes == [] and b.limit_reads == 0
+
+
+def test_monitor_only_battery_beside_one_that_can_be_switched(tmp_path, plugins):
+    text = PLUGIN_CONFIG + (
+        '[batteries.switched]\naddress = "x"\n[control]\nallow_writes = true\n')
+    cfg = load_config(write(tmp_path, text))
+    assert {d.name: d.control.allow_writes for d in cfg.enabled("battery")} == {
+        "battery": False, "switched": True}
+    own = PLUGIN_CONFIG + "[battery.control]\nallow_writes = true\n"
+    with pytest.raises(ConfigError, match=r"battery\.control\.allow_writes: the example"):
+        load_config(write(tmp_path, own))

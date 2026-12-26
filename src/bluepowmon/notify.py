@@ -101,6 +101,7 @@ def _from_json(text: str) -> AlertEvent:
         tier=Tier(d["tier"]),
         kind=d["kind"],
         message=d["message"],
+        device=d.get("device", ""),  # absent in rows from before 2026-12-26
     )
 
 

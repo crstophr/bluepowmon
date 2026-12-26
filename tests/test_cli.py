@@ -43,7 +43,8 @@ CHARGER_SETTINGS = {
 
 
 def run(tmp_path, monkeypatch, b, c, *flags):
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (b, c))
+    drivers = {"battery": b, "charger": c} if c else {"battery": b}
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
     return cli.main(["snapshot", "--config", write_config(tmp_path), *flags])
 
 
@@ -76,10 +77,11 @@ def test_snapshot_full_settings_failure_exits_1(tmp_path, monkeypatch, capsys):
 def test_build_drivers_passes_hold_open(tmp_path):
     from bluepowmon.config import load_config
 
-    cfg = load_config(write_config(tmp_path))
-    assert cli.build_drivers(cfg)[1]._hold_open is False
-    held = dataclasses.replace(cfg, charger=dataclasses.replace(cfg.charger, hold_open=True))
-    assert cli.build_drivers(held)[1]._hold_open is True
+    path = write_config(tmp_path)
+    assert cli.build_drivers(load_config(path))["charger"]._hold_open is False
+    with open(path, "a") as f:
+        f.write("hold_open = true\n")
+    assert cli.build_drivers(load_config(path))["charger"]._hold_open is True
 
 
 @pytest.mark.parametrize("item", [chg(), DriverError("away")])

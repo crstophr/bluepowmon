@@ -10,13 +10,12 @@ import sqlite3
 import sys
 import time
 from dataclasses import fields
-from typing import cast
 
 import httpx
 
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, load_config
-from bluepowmon.drivers import BatteryDriver, ChargerDriver, DeviceConfig, Driver, DriverError
+from bluepowmon.drivers import Driver, DriverError
 from bluepowmon.drivers.registry import load_driver
 from bluepowmon.drivers.scan import SharedScanner
 from bluepowmon.notify import HTTP_TIMEOUT_S
@@ -30,18 +29,19 @@ EXIT_CONFIG = 78
 log = logging.getLogger("bluepowmon")
 
 
-def build_drivers(cfg: Config) -> tuple[BatteryDriver, ChargerDriver | None]:
-    find = SharedScanner().find  # one scan at a time, shared by both drivers
-
-    def build(kind: str, dev: DeviceConfig) -> Driver:
+def build_drivers(cfg: Config) -> dict[str, Driver]:
+    """A driver for every enabled device, by device name."""
+    find = SharedScanner().find  # one scan at a time, shared by all drivers
+    drivers: dict[str, Driver] = {}
+    for d in cfg.devices:
+        if not d.config.enabled:
+            continue
         try:
-            return load_driver(kind, dev.driver).from_config(dev, find)
+            drivers[d.name] = load_driver(d.kind, d.config.driver).from_config(d.config, find)
         except Exception as exc:  # restarting would not help
-            raise ConfigError(f"{kind}: cannot set up driver {dev.driver}: {exc!r}") from exc
-
-    battery = cast(BatteryDriver, build("battery", cfg.battery))
-    charger = cast(ChargerDriver, build("charger", cfg.charger)) if cfg.charger.enabled else None
-    return battery, charger
+            raise ConfigError(
+                f"{d.name}: cannot set up driver {d.config.driver}: {exc!r}") from exc
+    return drivers
 
 
 def _print_reading(name: str, reading: object) -> None:
@@ -57,14 +57,8 @@ def _print_rows(title: str, rows: list[tuple[str, str]]) -> None:
 
 
 async def _snapshot(cfg: Config, full: bool = False) -> int:
-    battery, charger = build_drivers(cfg)
     status = 0
-    devices: list[tuple[str, Driver]] = []
-    if cfg.battery.enabled:
-        devices.append(("battery", battery))
-    if charger is not None:
-        devices.append(("charger", charger))
-    for name, driver in devices:
+    for name, driver in build_drivers(cfg).items():
         try:
             if not await _snapshot_device(name, driver, full):
                 status = 1
@@ -96,8 +90,9 @@ async def _snapshot_device(name: str, driver: Driver, full: bool) -> bool:
 
 
 async def _run(cfg: Config) -> int:
-    if not cfg.battery.enabled:
-        print("error: battery.enabled is false; the service needs the battery", file=sys.stderr)
+    if not cfg.enabled("battery"):
+        print("error: every battery.enabled is false; the service needs a battery",
+              file=sys.stderr)
         return EXIT_CONFIG
     try:
         store, moved = open_store(cfg.db_path, time.time())
@@ -105,7 +100,7 @@ async def _run(cfg: Config) -> int:
         print(f"error: cannot open database {cfg.db_path}: {exc}", file=sys.stderr)
         return 1
     try:
-        battery, charger = build_drivers(cfg)
+        drivers = build_drivers(cfg)
         http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         dispatcher = build_dispatcher(cfg, store, http)
         if moved is not None:
@@ -115,7 +110,7 @@ async def _run(cfg: Config) -> int:
                         "(saved state and history lost)",
             )])
         try:
-            service = Service(cfg, battery, charger, store, dispatcher, http=http)
+            service = Service(cfg, drivers, store, dispatcher, http=http)
         except ValueError as exc:  # e.g. unknown [alerts] key
             print(f"error: {exc}", file=sys.stderr)
             await http.aclose()
@@ -127,8 +122,12 @@ async def _run(cfg: Config) -> int:
                 loop.add_signal_handler(sig, stop.set)
             except (NotImplementedError, RuntimeError):
                 pass  # not supported on this platform
-        log.info("bluepowmon running (mode %s, allow_writes %s)",
-                 cfg.control.mode, cfg.control.allow_writes)
+        for d in cfg.enabled("battery"):
+            log.info("battery %s (%s): mode %s, allow_writes %s",
+                     d.name, d.config.driver, d.control.mode, d.control.allow_writes)
+        for d in cfg.enabled("charger"):
+            log.info("charger %s (%s), charges battery: %s",
+                     d.name, d.config.driver, d.battery or "not set")
         try:
             await service.run(stop)
         finally:

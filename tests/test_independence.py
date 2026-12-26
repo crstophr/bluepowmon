@@ -26,7 +26,10 @@ class HungCharger(FakeCharger):
     read = read_settings = _hang
 
 
-async def run_until(rig, done, limit=2.0):
+HANG_S = 1.5  # how long a hung call lasts
+
+
+async def run_until(rig, done, limit=1.0):  # well before the hung call ends
     stop = asyncio.Event()
     task = asyncio.create_task(rig.svc.run(stop))
     try:
@@ -34,7 +37,7 @@ async def run_until(rig, done, limit=2.0):
             while not done():
                 await asyncio.sleep(0.001)
     finally:
-        rig.svc._driver_timeout_s = 0.01  # let the hung call end quickly
+        rig.svc._rt.driver_timeout_s = 0.01  # let the hung call end quickly
         stop.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -44,7 +47,7 @@ async def run_until(rig, done, limit=2.0):
 async def test_hung_charger_does_not_hold_up_battery(clock, store):  # noqa: F811
     b = FakeBattery([bat(61), bat(58), bat(10)])
     rig = Rig(clock, store, config(charger=True), b, charger=HungCharger([chg()]),
-              driver_timeout_s=30)
+              driver_timeout_s=HANG_S)
     # polling, control and a delivered alert, all while the first charger read hangs
     await run_until(rig, lambda: b.reads >= 5 and rig.raised("soc_urgent"))
     assert b.writes[0] is False  # the controller acted too
@@ -53,7 +56,7 @@ async def test_hung_charger_does_not_hold_up_battery(clock, store):  # noqa: F81
 async def test_hung_battery_does_not_hold_up_charger(clock, store):  # noqa: F811
     c = FakeCharger([replace(chg(), fault_bits=4)])
     rig = Rig(clock, store, config(charger=True), HungBattery([bat()]), charger=c,
-              driver_timeout_s=30)
+              driver_timeout_s=HANG_S)
     await run_until(rig, lambda: c.reads >= 5 and rig.raised("charger_fault"))
     assert c.settings_reads == 1
 

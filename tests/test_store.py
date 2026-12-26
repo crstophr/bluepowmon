@@ -39,19 +39,19 @@ def store():
 
 def test_battery_round_trip(store):
     r = bat(1000.0)
-    store.add_battery(r)
-    assert store.latest_battery() == r
+    store.add_battery("battery", r)
+    assert store.latest_battery("battery") == r
 
 
 def test_charger_round_trip(store):
     r = chg(1000.0)
-    store.add_charger(r)
-    assert store.latest_charger() == r
+    store.add_charger("charger", r)
+    assert store.latest_charger("charger") == r
 
 
 def test_latest_empty(store):
-    assert store.latest_battery() is None
-    assert store.latest_charger() is None
+    assert store.latest_battery("battery") is None
+    assert store.latest_charger("charger") is None
 
 
 def test_state_get_set_overwrite(store):
@@ -63,41 +63,41 @@ def test_state_get_set_overwrite(store):
 
 
 def test_soc_at_or_before(store):
-    assert store.soc_at_or_before(1000.0) is None
-    store.add_battery(bat(100.0, soc=80))
-    store.add_battery(bat(200.0, soc=70))
-    store.add_battery(bat(300.0, soc=60))
-    assert store.soc_at_or_before(50.0) is None
-    assert store.soc_at_or_before(200.0) == 70
-    assert store.soc_at_or_before(250.0) == 70
-    assert store.soc_at_or_before(999.0) == 60
+    assert store.soc_at_or_before("battery", 1000.0) is None
+    store.add_battery("battery", bat(100.0, soc=80))
+    store.add_battery("battery", bat(200.0, soc=70))
+    store.add_battery("battery", bat(300.0, soc=60))
+    assert store.soc_at_or_before("battery", 50.0) is None
+    assert store.soc_at_or_before("battery", 200.0) == 70
+    assert store.soc_at_or_before("battery", 250.0) == 70
+    assert store.soc_at_or_before("battery", 999.0) == 60
 
 
 def test_soc_at_or_before_respects_max_gap(store):
     ts = 10 * DAY
-    store.add_battery(bat(ts - 30 * HOUR, soc=61))
-    assert store.soc_at_or_before(ts - DAY, max_gap_s=7200) is None
-    assert store.soc_at_or_before(ts - DAY, max_gap_s=None) == 61
-    assert store.soc_at_or_before(ts - DAY) == 61
+    store.add_battery("battery", bat(ts - 30 * HOUR, soc=61))
+    assert store.soc_at_or_before("battery", ts - DAY, max_gap_s=7200) is None
+    assert store.soc_at_or_before("battery", ts - DAY, max_gap_s=None) == 61
+    assert store.soc_at_or_before("battery", ts - DAY) == 61
     # a row exactly max_gap_s older than ts is still returned
-    store.add_battery(bat(ts - DAY - 7200, soc=62))
-    assert store.soc_at_or_before(ts - DAY, max_gap_s=7200) == 62
+    store.add_battery("battery", bat(ts - DAY - 7200, soc=62))
+    assert store.soc_at_or_before("battery", ts - DAY, max_gap_s=7200) == 62
 
 
 def test_cell_temp_at_or_before(store):
-    assert store.cell_temp_at_or_before(1000.0) is None
-    store.add_battery(bat(100.0, temp=5.5))
-    store.add_battery(bat(200.0, temp=None))
-    assert store.cell_temp_at_or_before(150.0) == 5.5
-    assert store.cell_temp_at_or_before(250.0) is None
+    assert store.cell_temp_at_or_before("battery", 1000.0) is None
+    store.add_battery("battery", bat(100.0, temp=5.5))
+    store.add_battery("battery", bat(200.0, temp=None))
+    assert store.cell_temp_at_or_before("battery", 150.0) == 5.5
+    assert store.cell_temp_at_or_before("battery", 250.0) is None
 
 
 def test_max_full_ah(store):
-    assert store.max_full_ah() is None
-    store.add_battery(bat(100.0, full_ah=95.0))
-    store.add_battery(bat(200.0, full_ah=101.5))
-    store.add_battery(bat(300.0, full_ah=99.0))
-    assert store.max_full_ah() == 101.5
+    assert store.max_full_ah("battery") is None
+    store.add_battery("battery", bat(100.0, full_ah=95.0))
+    store.add_battery("battery", bat(200.0, full_ah=101.5))
+    store.add_battery("battery", bat(300.0, full_ah=99.0))
+    assert store.max_full_ah("battery") == 101.5
 
 
 def test_outbox(store):
@@ -115,18 +115,19 @@ def test_prune_rolls_up_and_keeps_recent(store):
     now = 200 * DAY
     old_hour = 10 * DAY  # aligned to an hour boundary
     for i in range(4):
-        store.add_battery(bat(old_hour + i * 600, soc=50 + i, full_ah=110.0 if i == 0 else 100.0))
-        store.add_charger(chg(old_hour + i * 600, v=13.0 + i))
-    store.add_battery(bat(old_hour + HOUR + 5, soc=10))  # second hour bucket
+        store.add_battery("battery", bat(old_hour + i * 600, soc=50 + i,
+                                         full_ah=110.0 if i == 0 else 100.0))
+        store.add_charger("charger", chg(old_hour + i * 600, v=13.0 + i))
+    store.add_battery("battery", bat(old_hour + HOUR + 5, soc=10))  # second hour bucket
     recent = bat(now - DAY, soc=77)
-    store.add_battery(recent)
-    store.add_charger(chg(now - DAY))
+    store.add_battery("battery", recent)
+    store.add_charger("charger", chg(now - DAY))
 
     store.prune(now)
 
-    assert store.latest_battery() == recent
-    assert store.soc_at_or_before(now - 10 * DAY) is None
-    assert store.max_full_ah() == 110.0  # survives pruning
+    assert store.latest_battery("battery") == recent
+    assert store.soc_at_or_before("battery", now - 10 * DAY) is None
+    assert store.max_full_ah("battery") == 110.0  # survives pruning
     rows = store._db.execute(
         "SELECT hour, soc_avg, soc_min, soc_max FROM battery_hourly ORDER BY hour"
     ).fetchall()
@@ -140,12 +141,12 @@ def test_prune_rolls_up_and_keeps_recent(store):
 def test_prune_twice_no_duplicates_and_merges(store):
     now = 200 * DAY
     h = 10 * DAY
-    store.add_battery(bat(h + 10, soc=40))
+    store.add_battery("battery", bat(h + 10, soc=40))
     store.prune(now)
     store.prune(now)
     assert store._db.execute("SELECT COUNT(*) FROM battery_hourly").fetchone()[0] == 1
     # late straggler in the same hour merges into the existing summary
-    store.add_battery(bat(h + 20, soc=60))
+    store.add_battery("battery", bat(h + 20, soc=60))
     store.prune(now)
     row = store._db.execute(
         "SELECT soc_avg, soc_min, soc_max, n FROM battery_hourly"
@@ -157,13 +158,13 @@ def test_reopen_file_db_keeps_state(tmp_path):
     p = str(tmp_path / "t.db")
     s = Store(p)
     s.set_state("k", "v")
-    s.add_battery(bat(1.0, soc=42))
+    s.add_battery("battery", bat(1.0, soc=42))
     oid = s.outbox_add("e")
     s.close()
     s = Store(p)
     try:
         assert s.get_state("k") == "v"
-        assert s.soc_at_or_before(5.0) == 42
+        assert s.soc_at_or_before("battery", 5.0) == 42
         assert s.outbox_pending() == [(oid, "e")]
         assert s._db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     finally:
@@ -268,8 +269,8 @@ def test_charger_round_trip_with_unknown_temperatures():
     from dataclasses import replace
     s = Store(":memory:")
     r = replace(chg(1.0), controller_temp_c=None, battery_temp_c=None)
-    s.add_charger(r)
-    assert s.latest_charger() == r
+    s.add_charger("charger", r)
+    assert s.latest_charger("charger") == r
     s.close()
 
 
@@ -294,20 +295,20 @@ def test_old_database_with_not_null_charger_temps_is_migrated(tmp_path):
     s, moved = open_store(db, now=1_800_000_000.0)
     try:
         assert moved is None
-        old = s.latest_charger()
+        old = s.latest_charger("charger")
         assert old is not None and old.ts == 5.0 and old.controller_temp_c == 30
         info = {c[1]: c[3] for c in s._db.execute("PRAGMA table_info(charger)")}
         assert info["controller_temp_c"] == 0 and info["battery_temp_c"] == 0
         assert s._db.execute(
             "SELECT name FROM sqlite_master WHERE name = 'charger_old'").fetchone() is None
         new = replace(chg(6.0), controller_temp_c=None, battery_temp_c=None)
-        s.add_charger(new)
-        assert s.latest_charger() == new
+        s.add_charger("charger", new)
+        assert s.latest_charger("charger") == new
     finally:
         s.close()
     s, _ = open_store(db, now=1_800_000_000.0)  # migrating twice is harmless
     try:
-        assert s.latest_charger() == new
+        assert s.latest_charger("charger") == new
     finally:
         s.close()
 
@@ -337,7 +338,9 @@ def test_failed_charger_migration_changes_nothing(tmp_path, monkeypatch):
     """)
     con.commit()
     con.close()
-    monkeypatch.setattr(store_mod, "_CHARGER_TABLE", "CREATE TABLE charger (this is not sql);")
+    # the rows cannot be copied into this table: the rebuild fails half way
+    monkeypatch.setitem(store_mod._TABLES, "charger",
+                        store_mod._TABLES["charger"] + " CHECK (ts < 0)")
     with pytest.raises(sqlite3.Error):
         open_store(str(db), now=1_800_000_000.0)
     assert db.exists() and not list(tmp_path.glob("*.corrupt-*"))
@@ -353,33 +356,33 @@ def test_failed_charger_migration_changes_nothing(tmp_path, monkeypatch):
 def test_prune_cutoff_boundary_row_at_cutoff_is_kept(store):
     now = 200 * DAY
     cutoff = now - 90 * DAY
-    store.add_battery(bat(cutoff - 1, soc=10))
-    store.add_battery(bat(cutoff, soc=20))
+    store.add_battery("battery", bat(cutoff - 1, soc=10))
+    store.add_battery("battery", bat(cutoff, soc=20))
     store.prune(now)
     # strictly older rows are rolled up; a row exactly at the cutoff stays
-    assert store.soc_at_or_before(cutoff - 1) is None
-    assert store.soc_at_or_before(cutoff) == 20
+    assert store.soc_at_or_before("battery", cutoff - 1) is None
+    assert store.soc_at_or_before("battery", cutoff) == 20
     n = store._db.execute("SELECT SUM(n) FROM battery_hourly").fetchone()[0]
     assert n == 1
 
 
 def test_prune_keep_days_sets_the_cutoff(store):
     now = 200 * DAY
-    store.add_battery(bat(now - 8 * DAY, soc=30))
-    store.add_battery(bat(now - 2 * DAY, soc=40))
+    store.add_battery("battery", bat(now - 8 * DAY, soc=30))
+    store.add_battery("battery", bat(now - 2 * DAY, soc=40))
     store.prune(now, keep_days=7)
-    assert store.soc_at_or_before(now - 5 * DAY) is None
-    assert store.latest_battery().soc == 40
+    assert store.soc_at_or_before("battery", now - 5 * DAY) is None
+    assert store.latest_battery("battery").soc == 40
     store.prune(now, keep_days=1)
-    assert store.latest_battery() is None
+    assert store.latest_battery("battery") is None
 
 
 def test_prune_keep_days_zero_keeps_every_reading(store):
     now = 5000 * DAY
-    store.add_battery(bat(10 * DAY, soc=30))
-    store.add_charger(chg(10 * DAY))
+    store.add_battery("battery", bat(10 * DAY, soc=30))
+    store.add_charger("charger", chg(10 * DAY))
     store.prune(now, keep_days=0)
-    assert store.latest_battery().soc == 30
+    assert store.latest_battery("battery").soc == 30
     assert store._db.execute("SELECT COUNT(*) FROM charger").fetchone()[0] == 1
     assert store._db.execute("SELECT COUNT(*) FROM battery_hourly").fetchone()[0] == 0
 
@@ -389,21 +392,21 @@ def test_max_full_ah_does_not_scan_the_readings(store):
     # TimeoutStartSec in deploy/bluepowmon.service
     seen = []
     store._db.set_trace_callback(seen.append)
-    store.max_full_ah()
+    store.max_full_ah("battery")
     store._db.set_trace_callback(None)
     [sql] = seen
     plan = [row[3] for row in store._db.execute("EXPLAIN QUERY PLAN " + sql)]
-    assert any("battery_full_ah" in p for p in plan)
+    assert any("battery_device_full_ah" in p for p in plan)
 
 
 def test_duplicate_timestamp_replaces_earlier_reading(store):
-    store.add_battery(bat(1000.0, soc=10))
-    store.add_battery(bat(1000.0, soc=90))
-    store.add_charger(chg(1000.0, v=12.0))
-    store.add_charger(chg(1000.0, v=14.0))
-    assert store.latest_battery().soc == 90
-    assert store.soc_at_or_before(1000.0) == 90
-    assert store.latest_charger().battery_voltage == 14.0
+    store.add_battery("battery", bat(1000.0, soc=10))
+    store.add_battery("battery", bat(1000.0, soc=90))
+    store.add_charger("charger", chg(1000.0, v=12.0))
+    store.add_charger("charger", chg(1000.0, v=14.0))
+    assert store.latest_battery("battery").soc == 90
+    assert store.soc_at_or_before("battery", 1000.0) == 90
+    assert store.latest_charger("charger").battery_voltage == 14.0
     assert store._db.execute("SELECT COUNT(*) FROM battery").fetchone()[0] == 1
     assert store._db.execute("SELECT COUNT(*) FROM charger").fetchone()[0] == 1
 
@@ -411,8 +414,8 @@ def test_duplicate_timestamp_replaces_earlier_reading(store):
 def test_battery_details_round_trip():
     s = Store(":memory:")
     r = bat(1000.0)
-    s.add_battery(dataclasses.replace(r, details={"warning": {"battery_mode": 2}}))
-    assert s.latest_battery().details == {"warning": {"battery_mode": 2}}
+    s.add_battery("battery", dataclasses.replace(r, details={"warning": {"battery_mode": 2}}))
+    assert s.latest_battery("battery").details == {"warning": {"battery_mode": 2}}
 
 
 _OLD_BATTERY_DDL = """
@@ -438,23 +441,23 @@ def test_old_battery_table_gains_details_column(tmp_path):
     db.commit()
     db.close()
     s = Store(p)
-    got = s.latest_battery()
+    got = s.latest_battery("battery")
     assert got is not None and got.ts == 500.0 and got.details == {}
     new = dataclasses.replace(bat(501.0), details={"warning": {"battery_mode": 2}})
-    s.add_battery(new)
-    assert s.latest_battery() == new
+    s.add_battery("battery", new)
+    assert s.latest_battery("battery") == new
     s.close()
     s = Store(p)  # migrating twice is harmless
     try:
-        assert s.latest_battery() == new
+        assert s.latest_battery("battery") == new
     finally:
         s.close()
 
 
 def test_charger_registers_round_trip(store):
     r = dataclasses.replace(chg(1.0), registers=tuple(range(37)))
-    store.add_charger(r)
-    assert store.latest_charger() == r
+    store.add_charger("charger", r)
+    assert store.latest_charger("charger") == r
 
 
 def test_temps_rebuild_on_a_table_without_registers(tmp_path):
@@ -475,7 +478,7 @@ def test_temps_rebuild_on_a_table_without_registers(tmp_path):
     con.close()
     s = Store(p)
     try:
-        got = s.latest_charger()
+        got = s.latest_charger("charger")
         assert got is not None and got.ts == 5.0 and got.registers == ()
         info = {c[1]: c[3] for c in s._db.execute("PRAGMA table_info(charger)")}
         assert info["controller_temp_c"] == 0 and info["battery_temp_c"] == 0
@@ -483,13 +486,13 @@ def test_temps_rebuild_on_a_table_without_registers(tmp_path):
         new = dataclasses.replace(
             chg(6.0), controller_temp_c=None, battery_temp_c=None, registers=(1, 2, 3)
         )
-        s.add_charger(new)
-        assert s.latest_charger() == new
+        s.add_charger("charger", new)
+        assert s.latest_charger("charger") == new
     finally:
         s.close()
     s = Store(p)  # migrating twice is harmless
     try:
-        assert s.latest_charger() == new
+        assert s.latest_charger("charger") == new
     finally:
         s.close()
 
@@ -535,19 +538,97 @@ def test_old_database_gets_settings_table(tmp_path):
         s.close()
 
 
-def test_charger_details_round_trip_and_added_to_an_old_table(tmp_path):
-    path = str(tmp_path / "x.db")
-    s = Store(path)
-    s.add_charger(chg(1.0))
-    s._db.execute("ALTER TABLE charger DROP COLUMN details")
-    s._db.commit()
+# the reading tables as they were before readings carried a device name
+_UNNAMED_DDL = """
+CREATE TABLE battery (
+    ts REAL PRIMARY KEY, soc INTEGER NOT NULL, voltage REAL NOT NULL,
+    current REAL NOT NULL, cell_voltages TEXT NOT NULL, cell_temp_c REAL,
+    mos_temp_c REAL, pcb_temp_c REAL, remaining_ah REAL NOT NULL,
+    full_ah REAL NOT NULL, design_ah REAL NOT NULL, cycles INTEGER NOT NULL,
+    charge_mos_on INTEGER NOT NULL, discharge_mos_on INTEGER NOT NULL,
+    protections TEXT NOT NULL, faults TEXT NOT NULL, warnings TEXT NOT NULL,
+    details TEXT
+);
+CREATE INDEX battery_full_ah ON battery (full_ah);
+CREATE TABLE charger (
+    ts REAL PRIMARY KEY, battery_voltage REAL NOT NULL, charge_current REAL NOT NULL,
+    controller_temp_c INTEGER, battery_temp_c INTEGER, alternator_voltage REAL NOT NULL,
+    alternator_current REAL NOT NULL, pv_voltage REAL NOT NULL, pv_current REAL NOT NULL,
+    charging_state INTEGER NOT NULL, fault_bits INTEGER NOT NULL, model TEXT NOT NULL,
+    registers TEXT
+);
+CREATE TABLE battery_hourly (
+    hour INTEGER PRIMARY KEY, n INTEGER NOT NULL,
+    soc_avg REAL, soc_min INTEGER, soc_max INTEGER,
+    voltage_avg REAL, voltage_min REAL, voltage_max REAL,
+    current_avg REAL, current_min REAL, current_max REAL,
+    cell_temp_min REAL, cell_temp_max REAL, full_ah_max REAL
+);
+CREATE TABLE charger_hourly (
+    hour INTEGER PRIMARY KEY, n INTEGER NOT NULL,
+    voltage_avg REAL, voltage_min REAL, voltage_max REAL,
+    current_avg REAL, current_max REAL
+);
+INSERT INTO battery VALUES (500.0,50,13.2,-1.5,'[3.3]',20.0,25.0,NULL,
+    50.0,100.0,100.0,7,1,0,'[]','[]','[]','{"a": 1}');
+INSERT INTO battery VALUES (560.0,51,13.2,-1.5,'[3.3]',20.0,25.0,NULL,
+    50.0,100.0,100.0,7,1,0,'[]','[]','[]',NULL);
+INSERT INTO charger VALUES (5.0, 13.5, 10.0, 30, 20, 14.0, 5.0, 0.0, 0.0, 1, 0, 'M', '[1, 2]');
+INSERT INTO battery_hourly VALUES (0,60,50,49,51,13.2,13.1,13.3,0,0,0,20,21,103.0);
+INSERT INTO charger_hourly VALUES (0,60,13.2,13.1,13.3,0,1);
+"""
+
+
+def test_database_without_device_names_is_converted(tmp_path):
+    p = str(tmp_path / "old.db")
+    db = sqlite3.connect(p)
+    db.executescript(_UNNAMED_DDL)
+    db.close()
+    for _ in range(2):  # opening it again changes nothing more
+        s = Store(p)
+        assert s.latest_battery("battery").ts == 560.0
+        assert s.soc_at_or_before("battery", 500.0) == 50
+        assert s.latest_charger("charger").registers == (1, 2)
+        assert s.latest_charger("charger").details == {}
+        assert s.max_full_ah("battery") == 103.0  # from the hourly table
+        counts = [s._db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                  for t in ("battery", "charger", "battery_hourly", "charger_hourly")]
+        assert counts == [2, 1, 1, 1]
+        s.close()
+    s = Store(p)
+    s._db.execute(  # as the version before does it, should it have to go back in
+        "INSERT OR REPLACE INTO charger (ts, battery_voltage, charge_current, alternator_voltage, "
+        "alternator_current, pv_voltage, pv_current, charging_state, fault_bits, model) "
+        "VALUES (9.0, 13, 0, 0, 0, 0, 0, 0, 0, 'M')")
+    assert s.latest_charger("charger").ts == 9.0
     s.close()
-    s = Store(path)
-    assert s.latest_charger() == chg(1.0)  # the old row reads back as before
+
+
+def test_devices_do_not_mix(store):
+    for name, soc, full in (("a", 10, 100.0), ("b", 90, 200.0)):
+        store.add_battery(name, bat(1000.0, soc=soc, full_ah=full))  # same moment
+    store.add_charger("c", chg(1000.0, v=12.0))
+    store.add_charger("d", chg(1000.0, v=14.0))
+    assert (store.latest_battery("a").soc, store.latest_battery("b").soc) == (10, 90)
+    assert store.soc_at_or_before("a", 2000.0) == 10
+    assert store.cell_temp_at_or_before("nobody", 2000.0) is None
+    assert (store.max_full_ah("a"), store.max_full_ah("b")) == (100.0, 200.0)
+    assert store.latest_charger("c").battery_voltage == 12.0
+    assert store.latest_battery("nobody") is None and store.max_full_ah("nobody") is None
+    store.prune(1000 * DAY)
+    assert store._db.execute(
+        "SELECT device, n, soc_avg, full_ah_max FROM battery_hourly ORDER BY device"
+    ).fetchall() == [("a", 1, 10.0, 100.0), ("b", 1, 90.0, 200.0)]
+    assert store._db.execute(
+        "SELECT device, voltage_avg FROM charger_hourly ORDER BY device"
+    ).fetchall() == [("c", 12.0), ("d", 14.0)]
+    assert store.max_full_ah("b") == 200.0  # still known from the summary
+
+
+def test_charger_details_round_trip(store):
     new = dataclasses.replace(chg(2.0), details={"yield_today_wh": 480})
-    s.add_charger(new)
-    assert s.latest_charger() == new
-    s.close()
+    store.add_charger("charger", new)
+    assert store.latest_charger("charger") == new
 
 
 # --- events and changes ------------------------------------------------------------

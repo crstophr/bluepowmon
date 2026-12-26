@@ -47,7 +47,7 @@ _HOURLY = {
 
 def _where(time_range: str) -> str:
     """The row filter of the detail and the hourly table."""
-    return f"WHERE {time_range}"
+    return f"WHERE device = :device AND {time_range}"
 
 
 def _sql(kind: str, fields: Sequence[str]) -> str:
@@ -107,7 +107,8 @@ def query_history(
         raise ValueError("max_points must be from 1 to 500")
     fields = tuple(dict.fromkeys(fields))
     bucket_s = (end - start) / max_points
-    params = {"start": start, "end": end, "bucket": bucket_s, "last": max_points - 1}
+    params = {"device": kind, "start": start, "end": end, "bucket": bucket_s,
+              "last": max_points - 1}
     # as_uri() escapes characters such as # and ? that would end the path
     uri = Path(db_path).absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:

@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from bluepowmon.alerts import DEFAULT_THRESHOLDS
-from bluepowmon.config import Config, ConfigError, ControlConfig, PollConfig
+from bluepowmon.config import Config, ConfigError, ControlConfig, Device, PollConfig
 from bluepowmon.drivers import DeviceConfig
 from bluepowmon.options import (
     CHARGING,
@@ -16,8 +16,10 @@ from bluepowmon.options import (
 )
 
 BASE = Config(
-    battery=DeviceConfig(address="AA:BB:CC:DD:EE:01"),
-    charger=DeviceConfig(address="AA:BB:CC:DD:EE:02"),
+    devices=(
+        Device("battery", "battery", DeviceConfig(address="AA:BB:CC:DD:EE:01")),
+        Device("charger", "charger", DeviceConfig(address="AA:BB:CC:DD:EE:02")),
+    ),
 )
 
 CHANGES = {
