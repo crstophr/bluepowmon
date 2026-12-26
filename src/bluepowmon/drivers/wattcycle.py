@@ -95,13 +95,20 @@ _CHARGE_LOW_TEMP_ITEM = 1
 # The ranges end at the factory value on the dangerous side: protection can be
 # made stricter here, never looser.
 
+# Also on the current limit: a load above it trips the battery.
+_DISCHARGE_WARNING = (
+    "Switching discharge off, or a load above the discharge current limit, cuts power to "
+    "everything on the battery, including the charger and possibly this Pi; after that "
+    "only the phone app can restore it."
+)
+
 _SETTINGS = (
     Setting(key="charge_voltage_limit", title="Charge voltage limit", kind="number",
             unit="V", lo=13.8, hi=14.6, step=0.1),
     Setting(key="charge_current_limit", title="Charge current limit", kind="number",
             unit="A", lo=10, hi=210, step=1),
     Setting(key="discharge_current_limit", title="Discharge current limit", kind="number",
-            unit="A", lo=10, hi=210, step=1),
+            unit="A", lo=10, hi=210, step=1, warning=_DISCHARGE_WARNING),
     Setting(key="discharge_cutoff_voltage", title="Discharge cut-off voltage",
             kind="number", unit="V", lo=10.0, hi=12.0, step=0.1),
     Setting(key="charge_high_temp", title="Charge high temperature limit", kind="number",
@@ -118,8 +125,7 @@ _SETTINGS = (
             warning="Writes several protection voltages; it also resets the charge "
                     "voltage limit to 14.6 V."),
     Setting(key="discharge", title="Discharge", kind="switch", live=True,
-            warning="Off cuts power to everything on the battery, including the charger "
-                    "and possibly this Pi; after that only the phone app can restore it."),
+            warning=_DISCHARGE_WARNING),
 )
 
 # setting key -> data point; how the value is encoded is in _writes
@@ -140,6 +146,7 @@ _DISCHARGE_MOS_DP = 131
 # in this order.
 _PARALLEL_ON = ((71, 3650), (72, 3540), (77, 1460))
 _PARALLEL_OFF = ((71, 3650), (72, 3350), (77, 1460), (78, 1340))
+_DP70_OFFSETS = {71: 0, 72: 6, 77: 30, 78: 36}  # where DP 70 reads them back
 _CHARGE_CURRENT_FLAG, _DISCHARGE_CURRENT_FLAG = 0x4000, 0xC000
 _CURRENT_MASK = 0x3FFF  # DP 70 reads the current limits back under the same flags
 
@@ -150,6 +157,8 @@ _DP1_TEMP_KEYS = (
 _HIGH_TRIPS = frozenset({"charge_high_temp", "discharge_high_temp"})  # above recover
 _LOW_TRIPS = frozenset({"charge_low_temp", "discharge_low_temp"})  # at or below recover
 _CUTOFF = "discharge_cutoff_voltage"  # below recover
+_DISCHARGE_LIMIT = "discharge_current_limit"  # not below the present current
+_PRESENT_CURRENT = "present_discharge_current"  # helper value, from the reading
 
 
 def _writes(key: str, value: Value) -> list[tuple[int, bytes]]:
@@ -191,6 +200,18 @@ def write_ack(dp: int) -> bytes:
     """The acknowledgement of a write to dp: the same for any value written."""
     body = struct.pack(">BBBBHH", FRAME_HEAD, 0x00, 0x01, _FUNC_WRITE, dp, 0)
     return body + struct.pack(">H", modbus_crc16(body)) + bytes([FRAME_TAIL])
+
+
+def _parallel_mode(dp70: bytes) -> bool | None:
+    """On or off only if every value of that set matches: a half-applied change
+    is neither."""
+    for state, writes in ((True, _PARALLEL_ON), (False, _PARALLEL_OFF)):
+        if all(
+            len(dp70) >= _DP70_OFFSETS[dp] + 2 and _word(dp70, _DP70_OFFSETS[dp]) == value
+            for dp, value in writes
+        ):
+            return state
+    return None
 
 
 def _normalise_current(raw: float) -> float:
@@ -297,9 +318,7 @@ class WattcycleBattery(BatteryDriver):
     watched_settings = frozenset({1, 70})
     alert_rules = frozenset({"balancing"})  # its board warms against the MOS sensor
     settings = _SETTINGS
-    # DP 146 text after the firmware: the identity string and anything after it
-    # (a reply is too short to hold more parts than this)
-    private_labels = frozenset({"identity", *(f"product info {n}" for n in range(3, 129))})
+    private_settings = frozenset({146})  # holds the identity string
 
     @classmethod
     def from_config(cls, cfg: DeviceConfig, find: Find) -> WattcycleBattery:
@@ -400,8 +419,9 @@ class WattcycleBattery(BatteryDriver):
                 out[key] = (_word(dp1, off) - 2730) / 10
                 out[f"{key}_recover"] = (_word(dp1, off + 6) - 2730) / 10
         dp70 = raw.get(70, b"")
-        if len(dp70) >= 8:  # cell over-voltage recovery, in mV
-            out["parallel_mode"] = _word(dp70, 6) == dict(_PARALLEL_ON)[72]
+        parallel = _parallel_mode(dp70)
+        if parallel is not None:
+            out["parallel_mode"] = parallel
         for key, off in (("charge_voltage_limit", 30), (_CUTOFF, 45),
                          (f"{_CUTOFF}_recover", 51)):
             if off + 2 <= len(dp70):
@@ -414,9 +434,18 @@ class WattcycleBattery(BatteryDriver):
             out["sleep_timeout"] = _word(dp50, 31)
         if reading is not None:
             out["discharge"] = reading.discharge_mos_on
+            out[_PRESENT_CURRENT] = max(0.0, -reading.current)  # reading: + is charging
         return out
 
     def check_setting(self, key: str, value: Value, current: Mapping[str, Value]) -> None:
+        if key == _DISCHARGE_LIMIT:
+            present = current.get(_PRESENT_CURRENT)
+            if present is not None and value < present:
+                raise ValueError(
+                    f"{key}: must not be below the present discharge current of "
+                    f"{present:.1f} A, got {value} A"
+                )
+            return
         if key not in _HIGH_TRIPS and key not in _LOW_TRIPS and key != _CUTOFF:
             return
         setting = next(s for s in _SETTINGS if s.key == key)

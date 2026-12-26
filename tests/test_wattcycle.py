@@ -12,7 +12,6 @@ from bluepowmon.drivers.wattcycle import (
     WattcycleBattery,
     WriteRejected,
     build_write,
-    decode_battery_settings,
     parse_cold_limits,
     to_reading,
     write_ack,
@@ -525,12 +524,14 @@ def test_declared_settings():
     assert [k for k, s in by_key.items() if s.live] == ["discharge"]
 
 
-def test_identity_rows_are_private():
-    rows = decode_battery_settings({146: b"FW1\x00SERIAL\x00more\x00extra"})
-    assert [label for label, _ in rows] == [
-        "firmware", "identity", "product info 3", "product info 4"
-    ]
-    assert {label for label, _ in rows} - WattcycleBattery.private_labels == {"firmware"}
+def test_identity_data_point_is_private():
+    assert WattcycleBattery.private_settings == frozenset({146})
+
+
+def test_discharge_current_limit_carries_the_discharge_warning():
+    by_key = {s.key: s for s in WattcycleBattery.settings}
+    warning = by_key["discharge_current_limit"].warning
+    assert warning and warning == by_key["discharge"].warning
 
 
 def test_setting_values():
@@ -546,15 +547,54 @@ def test_setting_values_takes_discharge_from_the_reading(on):
         WarningInfo(status_register_3=6 if on else 2),
         1.0,
     )
-    assert drv.setting_values(RAW, reading) == {**PRESENT, "discharge": on}
-    assert drv.setting_values({}, reading) == {"discharge": on}
+    helper = {"present_discharge_current": 0}
+    assert drv.setting_values(RAW, reading) == {**PRESENT, **helper, "discharge": on}
+    assert drv.setting_values({}, reading) == {**helper, "discharge": on}
 
 
-def test_setting_values_sees_parallel_mode_on():
-    drv, _ = make({})
+def dp70_with(recovery: int, pack: int = 1460, pack_recovery: int = 1340,
+              cell: int = 3650) -> bytes:
     raw = bytearray(dp70_payload())
-    raw[6:8] = struct.pack(">H", 3540)
-    assert drv.setting_values({70: bytes(raw)})["parallel_mode"] is True
+    for off, word in ((0, cell), (6, recovery), (30, pack), (36, pack_recovery)):
+        raw[off:off + 2] = struct.pack(">H", word)
+    return bytes(raw)
+
+
+@pytest.mark.parametrize("payload, expected", [
+    (dp70_with(3540), True),
+    (dp70_with(3540, pack_recovery=1380), True),  # on does not write pack recovery
+    (dp70_with(3350), False),
+    # half-applied on: the recovery was written, pack over-voltage was not
+    (dp70_with(3540, pack=1450), None),
+    (dp70_with(3540, cell=3600), None),
+    # half-applied off: everything but pack recovery was written
+    (dp70_with(3350, pack_recovery=1380), None),
+    (dp70_with(3350, pack=1450), None),
+    (dp70_with(3350, cell=3600), None),
+    (dp70_with(3400), None),
+], ids=["on", "on_any_pack_recovery", "off", "half_on_pack", "half_on_cell",
+        "half_off_pack_recovery", "half_off_pack", "half_off_cell", "neither"])
+def test_setting_values_parallel_mode_needs_the_whole_set(payload, expected):
+    drv, _ = make({})
+    assert drv.setting_values({70: payload}).get("parallel_mode") is expected
+
+
+@pytest.mark.parametrize("current, present", [(-42.5, 42.5), (0.0, 0), (12.0, 0)])
+def test_setting_values_reports_the_present_discharge_current(current, present):
+    drv, _ = make({})
+    aq = AnalogQuantity(cell_temperatures=[20.0], current=current)
+    reading = to_reading(aq, WarningInfo(), 1.0)
+    assert drv.setting_values({}, reading)["present_discharge_current"] == present
+
+
+def test_discharge_current_limit_is_not_set_below_the_present_current():
+    drv, _ = make({})
+    current = {"present_discharge_current": 42.5}
+    drv.check_setting("discharge_current_limit", 43, current)
+    with pytest.raises(ValueError, match="present discharge current"):
+        drv.check_setting("discharge_current_limit", 42, current)
+    drv.check_setting("discharge_current_limit", 10, {})  # no reading: not checked
+    drv.check_setting("charge_current_limit", 10, current)
 
 
 def test_setting_values_leaves_out_what_short_payloads_do_not_hold():
@@ -565,6 +605,7 @@ def test_setting_values_leaves_out_what_short_payloads_do_not_hold():
         "charge_high_temp", "charge_high_temp_recover"
     }
     # everything but the last byte of the discharge current limit
+    assert "parallel_mode" not in drv.setting_values({70: dp70_payload()[:37]})
     assert set(drv.setting_values({70: dp70_payload()[:76]})) == {
         "parallel_mode", "charge_voltage_limit", "discharge_cutoff_voltage",
         "discharge_cutoff_voltage_recover", "charge_current_limit",
