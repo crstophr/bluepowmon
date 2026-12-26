@@ -3,6 +3,7 @@ import math
 from dataclasses import replace
 
 import pytest
+from test_alerts import S, bat, engine, kinds, run
 
 from bluepowmon.alerts import DEFAULT_THRESHOLDS
 from bluepowmon.config import (
@@ -16,6 +17,7 @@ from bluepowmon.config import (
 )
 from bluepowmon.drivers import DeviceConfig
 from bluepowmon.options import (
+    ALERT_PAIRS,
     CHARGING,
     RESERVED_KEYS,
     apply_device,
@@ -42,6 +44,8 @@ CONTROL_CHANGES = {
     "calibration_days": 0, "calibration_max_hours": 12, "shore_power_in_storage": False,
 }
 ALERT_CHANGES = {name: round(value + 0.001, 3) for name, value in DEFAULT_THRESHOLDS.items()}
+for _name in ("no_charge_current", "above_band_clear"):  # up would cross the other half
+    ALERT_CHANGES[_name] = DEFAULT_THRESHOLDS[_name] - 0.25
 BATTERY_ALERT_CHANGES = {f"alert.{name}": value for name, value in ALERT_CHANGES.items()
                          if name not in CHARGER_ALERTS}
 CHARGER_ALERT_CHANGES = {f"alert.{name}": ALERT_CHANGES[name] for name in CHARGER_ALERTS}
@@ -177,6 +181,9 @@ BATTERY_BAD = [
     ({"calibration_days": -1}, "calibration_days"),
     ({"alert.soc_low": math.nan}, "alert.soc_low"),
     ({"alert.soc_low": None}, "alert.soc_low"),
+    ({"alert.battery_silent": 0}, "alert.battery_silent"),
+    ({"alert.battery_silent_urgent": -5}, "alert.battery_silent_urgent"),
+    ({"alert.soc_low_hold_s": -1}, "alert.soc_low_hold_s"),
     ({"alert.bogus": 1}, "alert.bogus"),
     ({"allow_writes": True}, "allow_writes"),
     ({"poll_interval_s": 30}, "poll_interval_s"),  # belongs to the service
@@ -265,9 +272,47 @@ def test_alert_pair_moves_when_the_clear_value_goes_first():
 def test_equal_alert_pair_is_allowed():
     battery({"alert.soc_low": 28})
     battery({"alert.cell_high_sustained": 3.6})
-    # equal by default: either order is fine
-    battery({"alert.above_band": 70})
-    battery({"alert.above_band": 60})
+    battery({"alert.above_band": 60, "alert.above_band_clear": 60})
+    battery({"alert.no_charge_current": 1, "alert.no_charge_current_clear": 1})
+
+
+def test_every_alert_pair_has_a_stated_direction():
+    named = {(name, f"{name}_clear") for name in DEFAULT_THRESHOLDS
+             if f"{name}_clear" in DEFAULT_THRESHOLDS}
+    assert set(ALERT_PAIRS) == {*named, ("cell_high_sustained", "cell_high_clear")}
+    for (name, clear), above in ALERT_PAIRS.items():
+        gap = DEFAULT_THRESHOLDS[name] - DEFAULT_THRESHOLDS[clear]
+        assert gap == 0 or (gap > 0) is above, name
+
+
+@pytest.mark.parametrize("key, crossed, good, reading", [
+    ("no_charge_current", 1.0, 0.4, bat(current=0.7)),
+    ("above_band", 60, 70, bat(soc=62)),
+])
+def test_pair_with_equal_defaults_may_not_be_crossed(key, crossed, good, reading):
+    battery({f"alert.{key}": good})
+    # why: the engine raises, then clears at the next poll although nothing changed
+    hold = DEFAULT_THRESHOLDS[f"{key}_hold_s"]
+    times = [0, hold, hold + 60]
+    events = run(engine(**{key: crossed}), times, mode=S, battery=reading)
+    assert kinds(events, key) == ["raised", "cleared"]
+    with pytest.raises(ValueError, match=f"alert.{key}_clear first"):
+        battery({f"alert.{key}": crossed})
+    both = {f"alert.{key}": crossed, f"alert.{key}_clear": crossed}
+    device, _ = battery(both)
+    events = run(engine(**device.alerts), times, mode=S, battery=reading)
+    assert kinds(events, key) == ["raised"]
+
+
+def test_silence_and_hold_limits_do_not_apply_to_the_config_file(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[battery]\naddress = "x"\n[alerts]\nbattery_silent = 0\n'
+                    'soc_low_hold_s = -1\n', encoding="utf-8")
+    [device] = load_config(path).devices
+    assert battery({"alert.temp_high": 46}, device)[0].alerts["battery_silent"] == 0
+    battery({"alert.soc_low_hold_s": 0}, device)
+    with pytest.raises(ValueError, match="charger_silent"):
+        apply_device(CHARGER, {"alert.charger_silent": 0}, False)
 
 
 def test_pair_inverted_in_the_config_file_is_left_alone_until_touched():
@@ -324,6 +369,15 @@ def test_values_valid_only_together_are_kept_whatever_their_order(saved, caplog)
     assert valid_overrides(BATTERY, saved, True) == saved
     assert not caplog.records
     assert valid_overrides(BATTERY, {**saved, "bogus": 1}, True) == saved
+
+
+def test_pair_crossed_in_the_config_file_is_kept_beside_a_bad_override(caplog):
+    base = replace(BATTERY, alerts={"temp_high": 40.0, "temp_high_clear": 43.0})
+    pair = {"alert.temp_high": 42, "alert.temp_high_clear": 41}
+    assert valid_overrides(base, {**pair, "alert.soc_low": 35}, True) == pair
+    assert [r.getMessage() for r in caplog.records] == [
+        "house: saved option alert.soc_low ignored: alert.soc_low 35 must not be above "
+        "alert.soc_low_clear 28; change alert.soc_low_clear first"]
 
 
 def test_saved_value_that_no_longer_fits_the_config_file_is_dropped(caplog):

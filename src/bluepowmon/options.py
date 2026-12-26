@@ -61,16 +61,25 @@ _SERVICE_SETTINGS = (
 )
 _CONTROL = tuple(s.key for s in _CONTROL_SETTINGS if s.key != CHARGING)
 _SILENCE = frozenset({"battery_silent", "battery_silent_urgent", "charger_silent"})
-# (raise value, clear value). cell_high has a second raise value.
-_PAIRS = (*((name, f"{name}_clear") for name in DEFAULT_THRESHOLDS
-            if f"{name}_clear" in DEFAULT_THRESHOLDS),
-          ("cell_high_sustained", "cell_high_clear"))
+# (raise value, clear value) -> whether the raise value is the upper one, as in
+# alerts.RULES. Equal is fine. Stated, because the defaults of some are equal.
+_RAISE_BELOW = ("soc_urgent", "cell_low", "cell_temp_low", "soc_low", "no_charge_current",
+                "capacity_drop")
+_RAISE_ABOVE = ("cell_high", "cell_temp_high", "mos_temp_high", "cell_spread", "temp_high",
+                "temp_rising", "soc_falling", "mos_warm_charge_off", "above_band",
+                "charger_hot", "voltage_mismatch", "balancing_temp_gap")
+ALERT_PAIRS = {
+    **{(name, f"{name}_clear"): False for name in _RAISE_BELOW},
+    **{(name, f"{name}_clear"): True for name in _RAISE_ABOVE},
+    ("cell_high_sustained", "cell_high_clear"): True,  # cell_high has a second raise value
+}
 
 
 def _alert_setting(name: str) -> Setting:
-    seconds = name.endswith("_s") or name in _SILENCE
+    # Limits for overrides only: a config file with other values still loads.
+    lo = 1 if name in _SILENCE else 0 if name.endswith("_s") else None
     return Setting(key=ALERT_PREFIX + name, title=f"Alert threshold: {name.replace('_', ' ')}",
-                   kind="number", unit="s" if seconds else "")
+                   kind="number", unit="" if lo is None else "s", lo=lo)
 
 
 _ALERT_SETTINGS = {
@@ -133,22 +142,21 @@ def _parse_all(
 
 def _check_alert_pairs(alerts: Mapping[str, float], touched: Mapping[str, Value]) -> None:
     """Refuse an override that puts a raise value on the wrong side of its clear
-    value: the alert would raise and clear over and over. The defaults tell which
-    side is right. Pairs set only in the config file are the owner's business."""
-    for pair in _PAIRS:
+    value: the alert would raise and clear over and over. Pairs set only in the
+    config file are the owner's business."""
+    for pair, above in ALERT_PAIRS.items():
         keys = [ALERT_PREFIX + name for name in pair]
         if not any(key in touched for key in keys):
             continue
-        gap = DEFAULT_THRESHOLDS[pair[0]] - DEFAULT_THRESHOLDS[pair[1]]
         values = [alerts[name] for name in pair]
-        if gap * (values[0] - values[1]) >= 0:
+        if values[0] == values[1] or (values[0] > values[1]) is above:
             continue
         untouched = [key for key in keys if key not in touched]
         raise_text, clear_text = (
             f"{key} {_alert_setting(name).show(value)}"
             for key, name, value in zip(keys, pair, values, strict=True))
         raise ValueError(
-            f"{raise_text} must not be {'above' if gap < 0 else 'below'} {clear_text}; "
+            f"{raise_text} must not be {'below' if above else 'above'} {clear_text}; "
             f"change {untouched[0] if untouched else 'the other one'} first")
 
 
@@ -225,19 +233,24 @@ def valid_overrides(
         pass  # find out which ones
     # Some values are valid only together (low_soc and high_soc, or both halves of
     # an alert pair, moved past the config's), so refused ones are tried again
-    # after a round that kept any.
+    # after a round that kept any, and the halves of a pair also as one: the config
+    # file itself may cross it.
+    groups = [(key,) for key in left]
+    groups += [tuple(ALERT_PREFIX + name for name in pair) for pair in ALERT_PAIRS]
     kept: dict[str, Value] = {}
     reasons: dict[str, ValueError] = {}
     progress = True
     while progress:
         progress = False
-        for key in list(left):
+        for group in groups:
+            if not all(key in left for key in group):
+                continue
             try:
-                check({**kept, key: left[key]})
+                check({**kept, **{key: left[key] for key in group}})
             except ValueError as exc:
-                reasons[key] = exc
+                reasons.update(dict.fromkeys(group, exc))
             else:
-                kept[key] = left.pop(key)
+                kept.update((key, left.pop(key)) for key in group)
                 progress = True
     for key in left:
         log.warning("%s: saved option %s ignored: %s", owner, key, reasons[key])
