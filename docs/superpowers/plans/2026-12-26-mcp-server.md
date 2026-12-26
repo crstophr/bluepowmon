@@ -199,43 +199,74 @@ Fields: battery `soc voltage current cell_temp_c mos_temp_c pcb_temp_c remaining
 - [ ] Tests: store round trips; pruning of events; `keep_days=0` keeps them; history from detail rows; from hourly rows after `prune` for the fields they hold (weighted by n), other fields absent; both combined across the cutoff; 10,000 rows give at most `max_points`; unknown device or field, `end <= start`, `max_points` outside 1 to 500 raise ValueError; field names are checked against the tuples before they reach SQL; empty range gives no points; a path with a space or `#` works; an older database without the new tables opens and gains them.
 - [ ] Implement, commit `feat: keep events and changes, query history`.
 
-### Task 6: Service integration
+### Task 6a: Merge named devices, options per device
 
-**Files:** Modify `src/bluepowmon/service.py`, `deploy/bluepowmon.service`, `tests/test_service.py`, `tests/test_deploy.py`.
+**Files:** the merge of local branch `multi-device`; `options.py`, `store.py`, `history.py`, `config.py`, `drivers/registry.py`, and their tests.
 
-**Consumes:** Tasks 1, 4, 5. **Produces, on `Service`:**
+**Produces:**
 
 ```python
-class DeviceBusy(Exception)
-OP_DRIVER_CALLS = 3; OP_SETTLE_S = 3.0
-def device_driver(self, device: str) -> Driver | None            # "battery" | "charger"
-def exclusive(self, device: str) -> AsyncContextManager[None]    # DeviceBusy if an operation holds or waits for it, after 60 s of waiting for a poll, or when stopping
-async def call(self, awaitable: Awaitable[T]) -> T               # _bounded
-@property def stopping(self) -> bool
-async def request_poll(self, device: str, timeout_s: float = 100.0) -> bool   # wakes the loop; True if a new reading arrived
-def wake(self, device: str) -> None
-def forget_cold_limits(self) -> None                             # re-read at the next poll; the old ones stay in force until then
-@property def config(self) -> Config                             # effective
-def options(self) -> dict[str, Value]; def option_overrides(self) -> dict[str, Value]
-def set_option(self, key: str, value: Value | None) -> None      # None removes; ValueError; persisted under state key "options"
-async def notify_event(self, event: AlertEvent) -> None          # queue and send now, under the delivery lock
-def snapshot(self) -> dict[str, object]                          # for get_status: readings, ages in s, decision, mode, charging, active alerts of both engines, limits, last_poll_ok
+# options.py; target is "service" or a device name
+def service_settings() -> tuple[Setting, ...]
+def device_settings(device: Device, controllable: bool) -> tuple[Setting, ...]   # alert.* for its kind; control options only if controllable
+def apply_service(cfg: Config, overrides: Mapping[str, Value]) -> Config
+def apply_device(device: Device, overrides: Mapping[str, Value], controllable: bool) -> tuple[Device, str]   # str is charging
+def valid_overrides(...)      # as now, for one target at a time
+def option_values(...)        # present values of one target
+RESERVED_KEYS                 # all option keys; registry refuses a driver Setting using one or starting with "alert."
+# store.py: events has a device column ("" = service); add_event writes event.device; events() returns it
+# history.py: query_history(db_path, device, kind, fields, start, end, max_points=200)
+# config.py: Config.mcp stays; validate_config covers poll, notify, mcp and every device's control
 ```
 
-- Both poll functions hold the device's lock for their whole length. Every event queued by `_enqueue` is also written once with `Store.add_event`; a failure there is logged and never affects delivery.
-- `set_option` works out the new effective config first, saves it, then applies it: `_cfg`, `_mode`, controller (`reconfigure`, `set_charging`), both alert engines. It then wakes the battery loop. `charging` other than `auto` with `allow_writes` false is a ValueError.
-- In `_control`, before stepping: if `charging` is `off` and a fresh reading has soc <= low_soc, set the option back to auto and add a WARNING note `charging_resumed`.
-- `run()` marks stopping as soon as `stop` is set; `shutdown()` takes the battery lock before its read and gives a charger operation the same `driver_timeout_s` as the charger poll before cancelling it.
-- Budgets: `POLL_WORST_S` in `test_deploy.py` grows by `OP_DRIVER_CALLS * DRIVER_TIMEOUT_S + OP_SETTLE_S` = 138, giving 468; shutdown stays 266 plus 45 for closing drivers, now counted. Unit: `WatchdogSec=645`, `TimeoutStartSec=530`, `TimeoutStopSec=780`. Update the unit comments, `docs/bench-setup.md` and the README line that quote the numbers.
+- [ ] `git merge multi-device`. Conflicts: `config.py` and three test files. Keep both sides' behaviour and all tests of both. Commit the merge on its own once the suite passes.
+- [ ] Tests, then implement: an override for one battery leaves the other alone; a device's own config values are the base its overrides sit on; a monitor-only battery has no control options; alert names of the other kind refused; the low_soc/high_soc and alert pair checks still hold per device; history and events of two devices do not mix; hourly summaries are found under the device's name; a driver setting named `mode` or `alert.x` refused.
+- [ ] Commit `feat: options, events and history per device`.
 
-- [ ] Tests: a poll and an exclusive block never overlap; a second exclusive raises DeviceBusy at once; exclusive while stopping raises; `request_poll` returns after a fresh poll and False when the read failed; overrides survive a restart and a bad saved one is ignored; `set_option("mode", "storage")` changes the next decision; `charging` off resumes at low_soc with the note; refused in dry run; events stored once although delivery retries; an `add_event` failure does not lose the alert; shutdown waits for an operation in progress.
-- [ ] Implement, commit `feat: service hooks for outside control`.
+### Task 6b: Service hooks
+
+**Files:** Modify `src/bluepowmon/service.py`, `monitor.py`, `delivery.py`, `alerts.py`, and tests.
+
+**Produces:**
+
+```python
+OP_DRIVER_CALLS = 3; OP_SETTLE_S = 3.0      # monitor.py
+class DeviceBusy(Exception)
+# DeviceMonitor
+def operation(self) -> AsyncContextManager[None]     # exclusive() for outside work; DeviceBusy at once if another operation holds or waits, after 60 s of waiting, or if stopping, checked again once the lock is held
+async def call(self, awaitable)                      # _bounded
+async def request_poll(self, timeout_s: float = 100.0) -> bool    # wake, wait for a poll that began after the call; True if it gave a new reading
+options: dict[str, Value]; allow_writes: bool
+# BatteryMonitor
+charging: str; discharge_off_requested: bool; def forget_cold_limits(self) -> None
+# Service
+stopping: bool; config: Config
+def option_overrides(self) -> dict[str, dict[str, Value]]          # by target
+def set_option(self, target: str, key: str, value: Value | None) -> None    # None removes; ValueError
+def post(self, event: AlertEvent) -> None                          # queue; never raises
+def run_operation(self, coro) -> asyncio.Task                      # tracked; shutdown waits for it
+def snapshot(self) -> dict[str, object]                            # for get_status, per device: reading, age, limits, decision, mode, charging, active alerts, allow_writes, last poll ok
+```
+
+- Charger `allow_writes` is that of `[control]`; a battery's is its effective one.
+- Overrides: state key `options`, JSON `{target: {key: value}}`. Loaded in `Service.__init__` before monitors are built; ones for unknown or disabled devices are kept, not applied, and logged.
+- `set_option` validates the new effective device or config first, saves, then applies: control, mode, controller `reconfigure`/`set_charging`, engine `reconfigure`, `Runtime.poll`/`urgent_repeat_s`; then wakes the device. `charging` other than auto with `allow_writes` false is a ValueError.
+- `set_charging` is called right after `ChargeController` is built in `_read_limits`, before its first step. `forget_cold_limits` clears `_limits_at` and `_limits_failed_at`; the old limits stay in force until the re-read.
+- `charging` off returns to auto at soc <= max(low_soc, 20) on a fresh reading: in memory first, a failed save is logged and retried next poll, one WARNING note `charging_resumed`.
+- `discharge_off_requested` feeds `Context`; it is cleared when a reading shows discharge on again.
+- `Delivery.post` also writes each event once with `Store.add_event`; a failure is logged and never affects delivery.
+- `stall_after_s`: a device's turn is `poll_s + OP_DRIVER_CALLS * driver_timeout_s + OP_SETTLE_S`, because every device ahead can have an operation too.
+- `shutdown`: sets stopping before anything else; tracked operations are waited for (at most one operation's length plus 10 s) before drivers and the store close, and before a charger loop is cancelled. A started write is never cancelled.
+- Pair `cell_high_sustained` / `cell_high_clear`: an override may not cross it either.
+
+- [ ] Tests: a poll and an operation never overlap; an operation on one device does not block another; second operation busy at once; stopping while waiting for the lock drops it; `request_poll` true and false; overrides per device survive a restart; restart with `charging` off sends no "charge on"; auto-return incl. a failing save; refused in dry run; events stored once although delivery retries; `add_event` failure loses no alert; shutdown waits for a charger operation incl. its record; `stall_after_s` covers an operation ahead of every poll; `forget_cold_limits` after a failed re-read retries at the next poll.
+- [ ] Commit `feat: service hooks for outside control`.
 
 ### Task 7: ControlApi
 
 **Files:** Create `src/bluepowmon/control_api.py`, `tests/test_control_api.py`.
 
-**Consumes:** Tasks 1 to 6. **Produces:**
+**Consumes:** Tasks 1 to 6b. `target` and `device` are device names; `service` for service options. **Produces:**
 
 ```python
 class ApiError(Exception)     # message is meant for the LLM
@@ -247,22 +278,24 @@ class ControlApi:
     def events(self, hours: float, limit: int) -> list[dict]
     async def device_settings(self, device: str, live: bool) -> dict
     def options(self) -> dict
-    async def propose(self, target: str, key: str, value: Value | None) -> dict   # target "battery" | "charger" | "service"
+    async def propose(self, target: str, key: str, value: Value | None) -> dict   # a device: its driver settings, then its options
     async def apply(self, change_id: str) -> dict
     def changes(self, limit: int) -> list[dict]
 ```
 
 - Every time in a result is ISO 8601 UTC text. `None` stays null.
-- Results never contain `details["raw"]`, rows named in `private_labels`, addresses, URLs or tokens.
-- `propose` for a device: refused if `allow_writes` is false (message says it is set in the config file by the owner); `Setting.parse`; present values from a live read under `exclusive`; `check_setting`; "already set" if `same`. Returns `change_id`, `target`, `title`, `old`, `new`, `warnings`, `expires_at`, and `next_step`: "Nothing has been changed yet. Show the user the old value, the new value and any warnings, and call apply_change only after they explicitly say yes."
+- Results never contain `details["raw"]`, addresses, URLs or tokens. Keys in the driver's `private_settings` are dropped before `describe_settings`. Every string in every result and every ApiError passes one redaction function: configured addresses, URLs and tokens, and anything shaped like a MAC address.
+- `propose` for a device: refused if the device's `allow_writes` is false (message says it is set in the config file by the owner); `Setting.parse`; present values from one driver call under `operation()` (`read()` for a `live` setting, else `read_settings()`; for `setting_values` the last polled reading is passed if at most 180 s old); `check_setting`; "already set" if `same`. Returns `change_id`, `target`, `title`, `old`, `new`, `warnings`, `expires_at`, and `next_step`: "Nothing has been changed yet. Show the user the old value, the new value and any warnings, and call apply_change only after they explicitly say yes."
 - Ids: `secrets.token_hex(8)`, valid 600 s by `mono`, removed when used whether or not the apply succeeds, at most 20 kept (oldest dropped).
-- `apply` for a device runs the spec's "Applying" steps as a task owned by the api; the caller awaits it with `asyncio.shield`, so a disconnect does not stop it. It checks `service.stopping` and `allow_writes` again right before the write. A write error is still followed by the read-back. Result keys: `result` (`confirmed`, `not_changed`, `unverified`, or `refused` when nothing was sent), `old`, `new`, `actual`, `also_changed`, `detail`. Writes that were attempted are recorded with `add_change` and `notify_event` (key `setting_changed`, tier WARNING, kind `note`), as are service options (`result` "applied"). Recording failures are logged and reported in `detail`, never raised.
-- After a battery or charger write: store the read-back with `Store.add_settings`, `forget_cold_limits()` for `charge_low_temp`, `wake(device)`.
+- `apply` for a device runs the spec's "Applying" steps in `service.run_operation`; the caller awaits it with `asyncio.shield`, so a disconnect does not stop it. It checks `service.stopping` and `allow_writes` again right before the write. A write error is still followed by the read-back. Result keys: `result` (`confirmed`, `not_changed`, `unverified`, or `refused` when nothing was sent), `old`, `new`, `actual`, `also_changed`, `detail`. `add_change` with result `started` comes before the write; if it fails, nothing is written. `finish_change` completes it. Attempted writes are announced with `service.post` (key `setting_changed`, tier WARNING, kind `note`), as are service options (`result` "applied"). Recording failures are logged and reported in `detail`, never raised.
+- After a battery or charger write: store the read-back with `Store.add_settings`, `forget_cold_limits()` for `charge_low_temp`, `discharge_off_requested = True` before `discharge` off is written (undone if it was refused), then wake the device.
 
-- [ ] Tests with `FakeBattery`/`FakeCharger` and a real `Service`: happy path for each device and for an option; dry run refuses; nothing is written by `propose`; id used twice, unknown, expired; value changed between propose and apply gives `refused` and no write; ack without effect gives `not_changed`; `WriteRejected` gives `not_changed` with the reason; read-back fails gives `unverified`; caller cancelled mid-write still records the change; `also_changed`; busy; private rows and raw frames absent from `json.dumps` of every result; a disabled charger gives a readable ApiError; `None` value on a device refused.
+- [ ] Tests with `FakeBattery`/`FakeCharger` and a real `Service`: happy path for each device and for an option; dry run refuses; nothing is written by `propose`; id used twice, unknown, expired; value changed between propose and apply gives `refused` and no write; ack without effect gives `not_changed`; `WriteRejected` gives `not_changed` with the reason; read-back fails gives `unverified`; caller cancelled mid-write still records the change; `also_changed`; busy; private rows and raw frames absent from `json.dumps` of every result; an unknown or disabled device gives an ApiError that lists the names; two batteries: a change to one leaves the other untouched; an address in a DriverError text is redacted; a failing `add_change` prevents the write; `None` value on a device refused.
 - [ ] Implement, commit `feat: transport-free control API`.
 
 ### Task 8: MCP server
+
+Split: 8a is `mcp_server.py` against a stub API; 8b, after Task 7, is the `cli.py` wiring, tool texts for options per device, and an end-to-end test with two batteries and a charger.
 
 **Files:** Create `src/bluepowmon/mcp_server.py`, `tests/test_mcp_server.py`. Modify `src/bluepowmon/cli.py`, `tests/test_cli.py`, `pyproject.toml`, `uv.lock`.
 

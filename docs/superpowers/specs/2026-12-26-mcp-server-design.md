@@ -16,12 +16,16 @@ The owner wants to connect LLMs to the Pi and talk to it: ask for values and his
 ## Rules that must hold
 
 1. **Two steps for every change.** `propose_change` writes nothing. It returns old value, new value, warnings and an id. `apply_change(id)` performs it, once, within 10 minutes. The tool texts tell the LLM to show the proposal and get the user's explicit yes in between. The Pi cannot prove the user was asked, so rules 2 to 5 do not depend on it.
-2. **Device writes need `allow_writes = true`** in the config file. MCP cannot change `allow_writes`, addresses, notification URLs or tokens, or its own section.
+2. **Device writes need `allow_writes = true`** in the config file: for a battery its own effective value (`[control]`, or its `[batteries.<name>.control]`), for a charger the one in `[control]`. MCP cannot change `allow_writes`, addresses, notification URLs or tokens, or its own section.
 3. **The cold rule always holds.** Charging is never switched on directly by MCP. It is an option (`charging` = auto, on, off) that the existing controller carries out, with its cold rule, retries and checks. The battery's own charge low-temperature trip cannot be set below 0 C.
 4. **The Pi checks every value** against fixed ranges at proposal and again when applying.
 5. **Every applied change is recorded** in the database and sent as a WARNING alert (so it reaches the phone if ntfy is set up).
 6. **Never sent, no tool exists:** factory reset, calibration, passwords, restart, short-circuit settings, clear history, firmware.
 7. **Private data stays on the Pi:** serial numbers, the battery's identity string, Bluetooth addresses, URLs and tokens are never returned. LLM providers would otherwise receive them. Text that can carry them by accident, such as Bluetooth error messages, is cleaned on its way out: device addresses, anything shaped like one, configured URLs and tokens.
+
+## Several devices
+
+The service runs any number of batteries and chargers, each with a unique name. Tools address a device by the name `get_status` lists; `service` is reserved for what belongs to no device. Each device has its own lock, readings, alerts and options, so an operation on one never blocks another, except for turns on the Bluetooth adapter.
 
 ## Approaches
 
@@ -50,8 +54,8 @@ allowed_hosts = ""
 
 - The HTTP server runs in the service's event loop. If the port is taken it logs an error and tries again every 60 s. If the library cannot be imported it logs an error and stays off. It never ends the process and installs no signal handlers.
 - History queries run in a thread on their own read-only database connection.
-- MCP device work takes a per-device lock that the polls also take, so there is never more than one call per device. One operation is at most three driver calls (read, write, read back) plus a 3 s settling wait; the systemd limits grow by that. A second operation for the same device is refused as busy.
-- Once started, a write runs to its end, including its record, even if the client disconnects or the service is stopping; the stop limit counts that. An operation still waiting for its turn when the service stops is dropped. Alerts about changes are queued and go out with the next poll, so no client can hold up the polls through slow sends.
+- MCP device work takes the device's lock and a radio turn, as the polls do, so there is never more than one call per device. One operation is at most three driver calls (read, write, read back) plus a 3 s settling wait; the service's own stall limit grows by that; the systemd unit needs no change, because the service asks for more time while starting and stopping. A second operation for the same device is refused as busy.
+- Once started, a write runs to its end, including its record, even if the client disconnects or the service is stopping; the stop limit counts that. An operation still waiting for its turn when the service stops is dropped. Alerts about changes are queued and sent by the delivery loop, so no client can hold up the polls through slow sends.
 - After MCP switches the battery's output off, the alert that the battery did so "without being asked" stays quiet.
 
 ## Tools
@@ -127,7 +131,15 @@ Order kept in user type: over-voltage above equalization, equalization at or abo
 
 ## Service options
 
-Changeable while running: `mode`, `charging`, `low_soc`, `high_soc`, `calibration_days`, `calibration_max_hours`, `shore_power_in_storage`, `poll_interval_s`, `urgent_repeat_s`, and every alert threshold as `alert.<name>`. The same checks as for the config file apply to the result, and an alert limit that would cross its own clear value is refused, because the alert would raise and clear over and over.
+Changeable while running, by target:
+
+| Target | Options |
+|---|---|
+| `service` | `poll_interval_s`, `urgent_repeat_s` |
+| a battery | `alert.<name>` for its thresholds; if its driver can switch charging also `mode`, `charging`, `low_soc`, `high_soc`, `calibration_days`, `calibration_max_hours`, `shore_power_in_storage` |
+| a charger | `alert.<name>` for its thresholds |
+
+A device's options and its own settings share the target name, so a driver may not declare a setting whose key is an option's **(builder)**. The same checks as for the config file apply to the result, and an alert limit that would cross its own clear value is refused, because the alert would raise and clear over and over.
 
 - The service cannot write its config file, so changes are kept in the database as overrides, on top of the config file, and survive restarts. A null value removes the override. Active overrides are logged at start. They are checked together first, so a pair that is only valid together survives; if that fails, the ones that break the checks are ignored with a warning. An active `charging` is applied before the controller's first decision.
 - `charging` exists only as an override. `off` stops charging in either mode until changed, or until the charge falls to `low_soc` or 20%, whichever is higher, when it returns to `auto` with a WARNING note, so a forgotten "off" cannot drain the battery. The return takes effect even if the database cannot be written. The discharge guard still works, and stopping the service still switches charging back on if the battery is warm enough. `on` charges in storage mode as in travel mode. It is refused while `allow_writes` is false, because it would do nothing.
@@ -135,7 +147,7 @@ Changeable while running: `mode`, `charging`, `low_soc`, `high_soc`, `calibratio
 
 ## Database
 
-New tables: `events` (every alert and note, pruned with the readings) and `changes` (time, target, key, old, new, result, detail; written as `started` before a device write and completed afterwards; kept for good).
+New tables: `events` (every alert and note with its device, pruned with the readings) and `changes` (time, target, key, old, new, result, detail; written as `started` before a device write and completed afterwards; kept for good).
 
 ## Not included
 
