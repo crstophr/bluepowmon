@@ -1,12 +1,17 @@
-"""Scripted drivers for tests: no Bluetooth."""
+"""Scripted drivers for tests: no Bluetooth.
+
+They stand in for the WattCycle battery and the Renogy charger, and share those
+drivers' knowledge of settings and alerts.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
-from bluepowmon.drivers import BATTERY_SETTINGS_DPS, BatteryDriver, DriverError
-from bluepowmon.drivers.renogy import CHARGER_SETTINGS_BLOCKS, ChargerDriver
+from bluepowmon.drivers import BatteryDriver, ChargerDriver, DeviceConfig, DriverError, Find
+from bluepowmon.drivers.renogy import CHARGER_SETTINGS_BLOCKS, RenogyCharger
+from bluepowmon.drivers.wattcycle import BATTERY_SETTINGS_DPS, WattcycleBattery
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
 
 
@@ -32,11 +37,20 @@ def _default_battery_settings() -> dict[int, bytes]:
     return {dp: bytes([dp, 0x00, 0x01]) for dp in BATTERY_SETTINGS_DPS}
 
 
-def _default_charger_settings() -> dict[int, list[int]]:
-    return {start: list(range(count)) for start, count in CHARGER_SETTINGS_BLOCKS}
+def _default_charger_settings() -> dict[int, bytes]:
+    return {start: bytes(range(2 * count)) for start, count in CHARGER_SETTINGS_BLOCKS}
 
 
 class FakeBattery(BatteryDriver):
+    controls_charge = True
+    watched_settings = WattcycleBattery.watched_settings
+    alert_rules = WattcycleBattery.alert_rules
+    describe_settings = WattcycleBattery.describe_settings
+
+    @classmethod
+    def from_config(cls, cfg: DeviceConfig, find: Find) -> FakeBattery:
+        raise NotImplementedError("the fakes are built by the tests")
+
     def __init__(
         self,
         script: Sequence[BatteryReading | DriverError],
@@ -54,6 +68,7 @@ class FakeBattery(BatteryDriver):
         self.settings = settings if settings is not None else _default_battery_settings()
         self._settings_failures = settings_failures  # the first N settings reads raise
         self.settings_reads = 0
+        self.closes = 0
         self._limits = limits if limits is not None else ColdLimits(trip_c=0.0, recover_c=2.0)
         self._limit_failures = limit_failures
         self._write_error = write_error  # every write raises this
@@ -78,6 +93,9 @@ class FakeBattery(BatteryDriver):
             r = replace(r, ts=self._clock())
         return r
 
+    async def close(self) -> None:
+        self.closes += 1
+
     async def read_cold_limits(self) -> ColdLimits:
         self.limit_reads += 1
         if self.limit_reads <= self._limit_failures:
@@ -101,11 +119,20 @@ class FakeBattery(BatteryDriver):
 
 
 class FakeCharger(ChargerDriver):
+    watched_settings = RenogyCharger.watched_settings
+    comparable_setting = RenogyCharger.comparable_setting
+    describe_settings = RenogyCharger.describe_settings
+    describe_live = RenogyCharger.describe_live
+
+    @classmethod
+    def from_config(cls, cfg: DeviceConfig, find: Find) -> FakeCharger:
+        raise NotImplementedError("the fakes are built by the tests")
+
     def __init__(
         self,
         script: Sequence[ChargerReading | DriverError],
         clock: Callable[[], float] | None = None,
-        settings: dict[int, list[int]] | None = None,
+        settings: dict[int, bytes] | None = None,
         settings_failures: int = 0,
     ) -> None:
         self._script = _Script(script)
@@ -130,8 +157,8 @@ class FakeCharger(ChargerDriver):
             r = replace(r, ts=self._clock())
         return r
 
-    async def read_settings(self) -> dict[int, list[int]]:
+    async def read_settings(self) -> dict[int, bytes]:
         self.settings_reads += 1
         if self.settings_reads <= self._settings_failures:
             raise DriverError("settings not available")
-        return {k: list(v) for k, v in self.settings.items()}
+        return dict(self.settings)

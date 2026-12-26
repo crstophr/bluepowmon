@@ -14,6 +14,11 @@ This software switches a battery's charging path on and off. It comes with no wa
 
 - WattCycle 12 V LiFePO4 battery with Bluetooth (the battery's BMS speaks the WattCycle BLE protocol).
 - Renogy DCC30S DC-DC charger with a BT-2 Bluetooth module.
+
+Each is handled by a driver, named by `driver` in its config section. Other batteries and chargers can be added without touching the rest of the program, in this repository or in a package of your own: see [docs/adding-a-device.md](docs/adding-a-device.md). The service runs one battery and at most one charger.
+
+It also needs:
+
 - A Linux board with Bluetooth LE and BlueZ, for example a Raspberry Pi.
 
 ## Install
@@ -22,7 +27,7 @@ See [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/b
 
 ## Configuration
 
-Copy [config.example.toml](config.example.toml) to `config.toml` and edit it. Every key is shown with its default.
+Copy [config.example.toml](config.example.toml) to `config.toml` and edit it. Every key is shown with its default. The keys in `[battery]` and `[charger]` depend on the driver chosen there.
 
 The ntfy topic name is effectively a password: anyone who knows it can read your alerts. Keep it in the config file only, and make that file readable only by root and the service user. A bad config stops the service with exit status 78 and the unit does not restart it.
 

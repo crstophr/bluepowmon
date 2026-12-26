@@ -1,8 +1,5 @@
-from bluepowmon.decode import (
-    decode_battery_settings,
-    decode_charger_live,
-    decode_charger_settings,
-)
+from bluepowmon.drivers.renogy import decode_charger_live, decode_charger_settings
+from bluepowmon.drivers.wattcycle import decode_battery_settings
 
 CHARGER_E001 = [
     3000, 200, 3084, 4, 158, 154, 142, 142, 142, 133, 126, 120, 111, 106, 0, 5, 0, 120, 28, 3,

@@ -12,16 +12,15 @@ import pytest
 from bluepowmon import cli, service
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import (
-    ChargerConfig,
     Config,
     ControlConfig,
     DeviceConfig,
     NotifyConfig,
 )
 from bluepowmon.controller import ColdLimits
-from bluepowmon.drivers import DriverError
+from bluepowmon.drivers import DriverError, WriteRejected
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
-from bluepowmon.drivers.wattcycle import WriteRejected
+from bluepowmon.drivers.renogy import RenogyConfig
 from bluepowmon.notify import Dispatcher
 from bluepowmon.readings import BatteryReading, ChargerReading
 from bluepowmon.service import Service, build_dispatcher, sd_notify
@@ -68,8 +67,8 @@ def chg(volts=13.2):
 
 def config(mode="storage", allow_writes=True, charger=False, **notify):
     return Config(
-        battery=DeviceConfig("AA:BB:CC:DD:EE:01"),
-        charger=ChargerConfig("AA:BB:CC:DD:EE:02", enabled=charger),
+        battery=DeviceConfig("AA:BB:CC:DD:EE:01", driver="wattcycle"),
+        charger=RenogyConfig("AA:BB:CC:DD:EE:02", enabled=charger, driver="renogy"),
         control=ControlConfig(mode=mode, allow_writes=allow_writes),
         notify=NotifyConfig(**notify),
         db_path=":memory:",
@@ -742,7 +741,8 @@ def test_unopenable_database_exits_1(tmp_path, monkeypatch, capsys):
 
 def test_build_drivers_passes_charger_device_id():
     cfg = config(charger=True)
-    cfg = dataclasses.replace(cfg, charger=ChargerConfig("AA:BB:CC:DD:EE:02", device_id=17))
+    cfg = dataclasses.replace(cfg, charger=RenogyConfig(
+        "AA:BB:CC:DD:EE:02", driver="renogy", device_id=17))
     _, charger = cli.build_drivers(cfg)
     assert charger._device_id == 17
 
@@ -1541,17 +1541,16 @@ async def test_charger_clock_change_is_not_a_settings_change(clock, store):
     c = FakeCharger([chg()])
     rig = Rig(clock, store, config(charger=True), FakeBattery([bat(55)]), charger=c)
     await rig.polls(1)
-    block = list(c.settings[0xE001])
-    block[33:39] = [7, 8, 9, 10, 11, 12]
-    c.settings = {**c.settings, 0xE001: block}
+    block = bytearray(c.settings[0xE001])
+    block[33 * 2:39 * 2] = bytes(range(100, 112))
+    c.settings = {**c.settings, 0xE001: bytes(block)}
     clock.advance(service.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     assert settings_notes(rig) == []
     stored = store.latest_settings("charger")[0xE001]
-    assert stored == "".join(f"{r:04x}" for r in block)  # stored as read
-    block = list(block)
-    block[32] += 1  # just outside the clock
-    c.settings = {**c.settings, 0xE001: block}
+    assert stored == block.hex()  # stored as read
+    block[33 * 2 - 1] += 1  # just outside the clock
+    c.settings = {**c.settings, 0xE001: bytes(block)}
     clock.advance(service.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     [note] = settings_notes(rig)
@@ -1564,7 +1563,7 @@ async def test_unwatched_change_is_stored_without_note(clock, store):
     rig = Rig(clock, store, config(charger=True), b, charger=c)
     await rig.polls(1)
     b.settings = {**b.settings, 50: b"\x50\x51", 30: b"\x30", 146: b"\x92"}
-    c.settings = {**c.settings, 0x001F: [9] * 9}
+    c.settings = {**c.settings, 0x001F: b"\x00\x09" * 9}
     clock.advance(service.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     assert settings_notes(rig) == []

@@ -9,16 +9,21 @@ db_path = "/var/lib/bluepowmon/bluepowmon.db"
 keep_days = 90
 
 [battery]
+# Which driver reads the battery. Built in: "wattcycle".
+driver = "wattcycle"
 # BLE address of the battery (required).
 address = "AA:BB:CC:DD:EE:01"
 # Set false to skip this device.
 enabled = true
 
 [charger]
+# Which driver reads the charger. Built in: "renogy".
+driver = "renogy"
 # BLE address of the charger (required; may be disabled below).
 address = "AA:BB:CC:DD:EE:02"
 # Set false to run without the charger.
 enabled = true
+# The rest of this section belongs to the renogy driver.
 # Modbus device id of the charger, 1 to 255 (96 = 0x60).
 device_id = 96
 # Keep one connection to the charger open instead of connecting on every poll.

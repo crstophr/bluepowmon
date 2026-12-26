@@ -223,8 +223,7 @@ def test_charger_temperature_limits_are_inclusive():
 
 
 def test_drivers_are_declared_against_their_protocols():
-    from bluepowmon.drivers import BatteryDriver
-    from bluepowmon.drivers.renogy import ChargerDriver
+    from bluepowmon.drivers import BatteryDriver, ChargerDriver
     from bluepowmon.drivers.wattcycle import WattcycleBattery
 
     assert BatteryDriver in WattcycleBattery.__mro__
@@ -308,7 +307,7 @@ def settings_stub(skip=()):
             continue
         frame, regs = block_reply(start, count)
         replies[build_read(0x60, start, count)] = split(frame, 3)
-        want[start] = regs
+        want[start] = b"".join(r.to_bytes(2, "big") for r in regs)
     return StubClient(replies), want
 
 

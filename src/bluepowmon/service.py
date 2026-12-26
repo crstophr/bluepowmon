@@ -32,12 +32,18 @@ from bluepowmon.alerts import (
     AlertEvent,
     Context,
     Tier,
+    rules_for,
 )
 from bluepowmon.config import Config
 from bluepowmon.controller import TEMP_RANGE_C, ChargeController, Command, Decision, Mode
-from bluepowmon.drivers import BatteryDriver, DriverError
-from bluepowmon.drivers.renogy import ChargerDriver
-from bluepowmon.drivers.wattcycle import WriteRejected
+from bluepowmon.drivers import (
+    BatteryDriver,
+    ChargerDriver,
+    Driver,
+    DriverError,
+    WriteRejected,
+    check_cold_limits,
+)
 from bluepowmon.notify import (
     HTTP_TIMEOUT_S,
     Dispatcher,
@@ -57,15 +63,6 @@ LIMITS_REFRESH_S = 86400  # cold limits are read again once a day
 LIMITS_RETRY_S = 3600  # after a failed daily re-read, try again this much later
 SETTINGS_REFRESH_S = 86400  # each device's settings are snapshotted once a day
 SETTINGS_RETRY_S = 3600  # after a failed settings snapshot, try again this much later
-# Settings whose change raises an INFO note (the rest are stored only: battery
-# DP 50 appears to carry live values). Battery: data points; charger: start
-# registers of the blocks in CHARGER_SETTINGS_BLOCKS.
-SETTINGS_WATCHED = {"battery": frozenset({1, 70}),
-                    "charger": frozenset({0x000C, 0x0014, 0xE001, 0xE034})}
-# the charger clock, registers 0xE022..0xE027 = indices 33..38 of the 0xE001
-# block (as hex text, four characters per register), ignored when comparing
-_CHARGER_CLOCK_BLOCK = 0xE001
-_CHARGER_CLOCK_HEX = slice(33 * 4, 39 * 4)
 SHUTDOWN_WRITE_ATTEMPTS = 3  # tries for the shutdown "charge on"...
 SHUTDOWN_RETRY_S = 5.0  # ...this far apart
 # TimeoutStopSec and TimeoutStartSec in deploy/bluepowmon.service are sized from
@@ -104,14 +101,6 @@ def _discard_result(task: asyncio.Future) -> None:
     asyncio does not log "exception was never retrieved"."""
     if not task.cancelled():
         task.exception()
-
-
-def _comparable(device: str, address: int, raw: str) -> str:
-    """Settings hex text with the charger clock blanked out."""
-    if device == "charger" and address == _CHARGER_CLOCK_BLOCK:
-        clock = raw[_CHARGER_CLOCK_HEX]
-        return raw[:_CHARGER_CLOCK_HEX.start] + "0" * len(clock) + raw[_CHARGER_CLOCK_HEX.stop:]
-    return raw
 
 
 def _send_unix(addr: str, data: bytes) -> None:
@@ -180,14 +169,21 @@ class Service:
         self._sleep = sleep
         self._http = http or httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         self._mode = Mode(cfg.control.mode)
-        # raises ValueError for an unknown [alerts] key: fail at startup
-        self._engine = AlertEngine(cfg.alerts, cfg.notify.urgent_repeat_s,
-                                   saved=self._load_state("alerts"), rules=BATTERY_RULES)
+        # what the drivers know about their devices, then what the user set;
+        # raises ValueError for an unknown name: fail at startup
+        for key in charger.alert_defaults if charger else ():
+            if not key.startswith(("charger_", "voltage_mismatch")):
+                raise ValueError(f"the charger driver may not set alert threshold {key}")
+        thresholds = {**(charger.alert_defaults if charger else {}),
+                      **battery.alert_defaults, **cfg.alerts}
+        self._engine = AlertEngine(
+            thresholds, cfg.notify.urgent_repeat_s, saved=self._load_state("alerts"),
+            rules=rules_for(BATTERY_RULES, battery.alert_rules))
         # before 2026-12-23 both devices' alerts were saved under "alerts"
         self._chg_engine = AlertEngine(
-            cfg.alerts, cfg.notify.urgent_repeat_s,
+            thresholds, cfg.notify.urgent_repeat_s,
             saved=self._load_state("alerts_charger") or self._load_state("alerts"),
-            rules=CHARGER_RULES)
+            rules=rules_for(CHARGER_RULES, charger.alert_rules if charger else ()))
         self._charger_task: asyncio.Task | None = None
         # one loop at a time queues and sends alerts; never held during a device call
         self._delivery = asyncio.Lock()
@@ -317,7 +313,7 @@ class Service:
         # sent before the settings read, which can take as long as the time limit
         await self._deliver_charger(events)
         if self._settings_due("charger"):
-            notes = await self._snapshot_device("charger", self._read_charger_settings)
+            notes = await self._snapshot_device("charger", self._charger)
             if notes:
                 await self._deliver_charger(notes)
 
@@ -334,7 +330,9 @@ class Service:
 
     async def poll_battery(self) -> None:
         """Everything else: battery, controller, its alerts, housekeeping."""
-        if self._limits is None:
+        if not self._battery.controls_charge:
+            pass  # monitor only: no controller, so nothing is ever sent
+        elif self._limits is None:
             await self._read_limits()
         elif self._limits_refresh_due():
             await self._refresh_limits()
@@ -365,7 +363,7 @@ class Service:
         # never delays control; its notes still go out with this poll's events
         if self._settings_due("battery"):
             events = [*events,
-                      *await self._snapshot_device("battery", self._read_battery_settings)]
+                      *await self._snapshot_device("battery", self._battery)]
         async with self._delivery:
             await self._deliver_battery(events, mono, wall)
         with self._stage("dead-man"):
@@ -447,7 +445,8 @@ class Service:
 
     async def _read_limits(self) -> None:
         try:
-            self._limits = await self._bounded(self._battery.read_cold_limits())
+            self._limits = check_cold_limits(
+                await self._bounded(self._battery.read_cold_limits()))
         except DriverError as exc:
             log.warning("cold limits not read yet: %s", exc)
             return
@@ -471,7 +470,7 @@ class Service:
         is merely unreachable must not raise internal_error. A failed read keeps
         the old limits and is tried again LIMITS_RETRY_S later."""
         try:
-            new = await self._bounded(self._battery.read_cold_limits())
+            new = check_cold_limits(await self._bounded(self._battery.read_cold_limits()))
         except DriverError as exc:
             self._limits_failed_at = self._mono()
             log.warning("cold limits re-read failed, keeping the old ones: %s", exc)
@@ -500,26 +499,22 @@ class Service:
         failed = self._settings_failed_at.get(device)
         return failed is None or mono - failed >= SETTINGS_RETRY_S
 
-    async def _read_battery_settings(self) -> dict[int, str]:
-        values = await self._bounded(self._battery.read_settings())
-        return {dp: payload.hex() for dp, payload in values.items()}
-
-    async def _read_charger_settings(self) -> dict[int, str]:
-        assert self._charger is not None
-        values = await self._bounded(self._charger.read_settings())
-        return {start: "".join(f"{r:04x}" for r in regs) for start, regs in values.items()}
-
-    async def _snapshot_device(
-        self, device: str, read: Callable[[], Awaitable[dict[int, str]]]
-    ) -> list[AlertEvent]:
+    async def _snapshot_device(self, device: str, driver: Driver) -> list[AlertEvent]:
         """Daily settings snapshot of one device, after its alert evaluation.
         Not a counted stage: a failure (device or database) is logged, retried
         SETTINGS_RETRY_S later, and never touches control or alerts. Returns
         INFO notes for watched settings that changed."""
         try:
-            values = await read()
+            values = await self._bounded(driver.read_settings())
             previous = self._store.latest_settings(device)
-            self._store.add_settings(self._wall(), device, values)
+            self._store.add_settings(
+                self._wall(), device, {address: raw.hex() for address, raw in values.items()})
+            watched = driver.watched_settings & values.keys() & previous.keys()
+            changed = [
+                address for address in sorted(watched)
+                if driver.comparable_setting(address, bytes.fromhex(previous[address]))
+                != driver.comparable_setting(address, values[address])
+            ]
         except DriverError as exc:
             self._settings_failed_at[device] = self._mono()
             log.warning("%s settings not read: %s", device, exc)
@@ -532,16 +527,12 @@ class Service:
         self._settings_failed_at.pop(device, None)
         wall = self._wall()
         notes = []
-        for address in sorted(values):
-            old = previous.get(address)
-            if address not in SETTINGS_WATCHED[device] or old is None:
-                continue
-            if _comparable(device, address, old) != _comparable(device, address, values[address]):
-                log.info("%s setting %#06x changed: %s -> %s",
-                         device, address, old, values[address])
-                notes.append(AlertEvent(wall=wall, key="settings_changed", tier=Tier.INFO,
-                                        kind="note",
-                                        message=f"{device} setting {address:#06x} changed"))
+        for address in changed:
+            log.info("%s setting %#06x changed: %s -> %s",
+                     device, address, previous[address], values[address].hex())
+            notes.append(AlertEvent(wall=wall, key="settings_changed", tier=Tier.INFO,
+                                    kind="note",
+                                    message=f"{device} setting {address:#06x} changed"))
         return notes
 
     async def _read_battery(self) -> BatteryReading | None:
@@ -754,14 +745,19 @@ class Service:
             task.cancel()
             await asyncio.wait({task}, timeout=1.0)
 
-    async def _close_charger(self) -> None:
-        """End a held-open charger connection cleanly; never fails shutdown."""
-        if self._charger is None:
-            return
-        try:
-            await self._bounded(self._charger.close())
-        except Exception:
-            log.warning("charger close failed", exc_info=True)
+    async def _close_drivers(self) -> None:
+        """End held-open connections cleanly, both at once so that a second hung
+        one costs no extra time; never fails shutdown."""
+        async def close(name: str, driver: Driver) -> None:
+            try:
+                await self._bounded(driver.close())
+            except Exception:
+                log.warning("%s close failed", name, exc_info=True)
+
+        closing = [close("battery", self._battery)]
+        if self._charger is not None:
+            closing.append(close("charger", self._charger))
+        await asyncio.gather(*closing)
 
     async def _battery_loop(self, stop: asyncio.Event) -> None:
         ready = False
@@ -810,8 +806,8 @@ class Service:
         # the battery is safe first; only then wait for the charger
         with self._stage("finish charger"):
             await self._finish_charger()
-        with self._stage("close charger"):
-            await self._close_charger()
+        with self._stage("close drivers"):
+            await self._close_drivers()
         with self._stage("flush"):
             async with self._delivery:
                 await self._dispatcher.flush()

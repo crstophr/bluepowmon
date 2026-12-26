@@ -12,7 +12,7 @@ hold; False resets it). One loop in AlertEngine.evaluate runs them all.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from operator import ge, gt, le, lt
@@ -61,6 +61,8 @@ class Context:
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
 # <key>_hold_s hold time, plus extra names where a rule has a second number.
+# A driver can adjust them for its device (alert_defaults). The cell voltages suit
+# LiFePO4.
 DEFAULT_THRESHOLDS: dict[str, float] = {
     # urgent
     "protection_hold_s": 0,
@@ -258,11 +260,14 @@ def _cold_blocked_low_soc(v: _View) -> bool | None:
 
 
 def _unrequested_off(r: BatteryReading, v: _View) -> bool | None:
+    if not r.discharge_mos_on:
+        return True  # never asked for, so no decision is needed to judge it
+    if r.charge_mos_on:
+        return False
     d = v.ctx.decision
     if d.wanted_on is None:
         return None
-    held_off = d.wanted_on and not r.charge_mos_on and not (d.cold_blocked or d.self_protecting)
-    return held_off or not r.discharge_mos_on
+    return d.wanted_on and not (d.cold_blocked or d.self_protecting)
 
 
 def _no_current(r: BatteryReading, v: _View) -> bool | None:
@@ -459,8 +464,20 @@ RULES: list[Rule] = [
 # Rules that need only the charger. They run in an engine of their own, so the
 # charger's alerts never wait for the battery, nor the battery's for the charger.
 _CHARGER_KEYS = frozenset({"charger_fault", "charger_hot", "charger_silent"})
+# Rules that rest on how one make of battery behaves: they run only for a driver
+# that names them in ``alert_rules``.
+OPTIONAL_RULES = frozenset({"balancing"})
 CHARGER_RULES = [r for r in RULES if r.key in _CHARGER_KEYS]
 BATTERY_RULES = [r for r in RULES if r.key not in _CHARGER_KEYS]
+
+
+def rules_for(rules: Sequence[Rule], opted_in: Collection[str]) -> list[Rule]:
+    """The rules without the optional ones the drivers did not ask for."""
+    unknown = sorted(set(opted_in) - OPTIONAL_RULES)
+    if unknown:
+        raise ValueError(f"driver names unknown optional alert rule: {', '.join(unknown)}")
+    return [r for r in rules if r.key not in OPTIONAL_RULES or r.key in opted_in]
+
 
 _EVENT_TIERS: dict[str, Tier] = {"calibration_timeout": Tier.WARNING}
 _EVENT_MESSAGES: dict[str, str] = {

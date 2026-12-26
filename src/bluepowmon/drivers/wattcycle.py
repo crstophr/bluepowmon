@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 import struct
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
 from wattcycle_ble import WattcycleClient
@@ -31,7 +32,15 @@ from wattcycle_ble.protocol import (
     verify_crc,
 )
 
-from bluepowmon.drivers import BATTERY_SETTINGS_DPS, BatteryDriver, DriverError
+from bluepowmon.drivers import (
+    BatteryDriver,
+    DeviceConfig,
+    DriverError,
+    Find,
+    Rows,
+    WriteRejected,
+    check_cold_limits,
+)
 from bluepowmon.readings import BatteryReading, ColdLimits
 
 __all__ = [
@@ -44,6 +53,7 @@ __all__ = [
     "DriverError",
     "WattcycleBattery",
     "WriteRejected",
+    "decode_battery_settings",
     "dp_read_frame",
     "parse_cold_limits",
     "to_reading",
@@ -52,10 +62,12 @@ __all__ = [
 log = logging.getLogger(__name__)
 
 
-class WriteRejected(DriverError):
-    """The battery answered a write with a well-formed frame that is not the ack."""
-
 T = TypeVar("T")
+
+# Data points read for the daily settings snapshot (function 0x03 reads only,
+# all seen read by the phone app). DP 1 is also the cold-limits read, which
+# stays its own call.
+BATTERY_SETTINGS_DPS = (1, 30, 50, 70, 146)
 
 # The only frames this service ever writes to the battery.
 CHARGE_MOS_OFF = bytes.fromhex("1e 00 01 06 00 82 00 01 00 1e b2 0d")
@@ -73,8 +85,6 @@ _DISCHARGE_MOS_BIT = 0x04
 _TEMP_MIN_C, _TEMP_MAX_C = -40.0, 100.0
 _ITEM_SIZE = 12  # six big-endian uint16 values per DP1 item
 _CHARGE_LOW_TEMP_ITEM = 1
-_TRIP_RANGE_C = (-30.0, 10.0)  # plausible charge low-temperature trip values
-_MAX_RECOVER_GAP_C = 10.0  # recover is at most this far above trip
 
 
 def dp_read_frame(dp: int) -> bytes:
@@ -134,13 +144,7 @@ def parse_cold_limits(dp1_payload: bytes) -> ColdLimits:
     trip_c, recover_c = (value - 2730) / 10, (recover - 2730) / 10
     # A CRC-valid frame with another layout (or an all-zero item, -273 C) must
     # not silently disable the cold rule.
-    if not _TRIP_RANGE_C[0] <= trip_c <= _TRIP_RANGE_C[1]:
-        raise DriverError(f"implausible charge low-temperature trip {trip_c:.1f} C")
-    if not trip_c <= recover_c <= trip_c + _MAX_RECOVER_GAP_C:
-        raise DriverError(
-            f"implausible charge low-temperature recover {recover_c:.1f} C (trip {trip_c:.1f} C)"
-        )
-    return ColdLimits(trip_c=trip_c, recover_c=recover_c)
+    return check_cold_limits(ColdLimits(trip_c=trip_c, recover_c=recover_c))
 
 
 def _well_formed(reply: bytes | None) -> bool:
@@ -180,6 +184,15 @@ def _payload(reply: bytes | None, func: int, dp: int) -> bytes:
 
 
 class WattcycleBattery(BatteryDriver):
+    controls_charge = True
+    # DP 1 temperature and DP 70 voltage protection; DP 50 carries live values
+    watched_settings = frozenset({1, 70})
+    alert_rules = frozenset({"balancing"})  # its board warms against the MOS sensor
+
+    @classmethod
+    def from_config(cls, cfg: DeviceConfig, find: Find) -> WattcycleBattery:
+        return cls(cfg.address, find=find)
+
     def __init__(
         self,
         address: str,
@@ -268,3 +281,77 @@ class WattcycleBattery(BatteryDriver):
             raise DriverError("Charge MOS write not acknowledged")
 
         await self._session(work)
+
+    def describe_settings(self, settings: Mapping[int, bytes]) -> Rows:
+        return decode_battery_settings(settings)
+
+
+# --- raw settings in words, for `snapshot --full` ------------------------------
+# Known items get a name and a unit; everything else is shown as raw hex.
+# Nothing here raises on odd input.
+
+def _word(b: bytes, off: int) -> int:
+    return int.from_bytes(b[off:off + 2], "big")
+
+
+def _temp(raw: int) -> str:
+    return f"{(raw - 2730) / 10:.1f} C"
+
+
+def _dp1(b: bytes) -> Rows:
+    names = ["charge high temperature", "charge low temperature",
+             "discharge high temperature", "discharge low temperature",
+             "MOS high temperature"]
+    rows: Rows = []
+    for n, name in enumerate(names):
+        off = n * 12
+        if off + 12 > len(b):
+            break
+        rows.append((name, f"trip {_temp(_word(b, off))}, recover {_temp(_word(b, off + 6))}"))
+    used = len(rows) * 12
+    if used < len(b):
+        rows.append((f"DP 1 from byte {used}", b[used:].hex()))
+    return rows
+
+
+def _dp70(b: bytes) -> Rows:
+    items = [("cell over-voltage", 1000, 3), ("cell under-voltage", 1000, 3),
+             ("pack over-voltage", 100, 2), ("pack under-voltage", 100, 2)]
+    rows: Rows = []
+    for n, (name, div, dec) in enumerate(items):
+        off = n * 15
+        if off + 15 > len(b):
+            break
+        v, r = _word(b, off), _word(b, off + 6)
+        rows.append((name, f"trip {v / div:.{dec}f} V, recover {r / div:.{dec}f} V"))
+    used = len(rows) * 15
+    if used < len(b):
+        rows.append((f"DP 70 from byte {used}", b[used:].hex()))
+    return rows
+
+
+def _dp146(b: bytes) -> Rows:
+    parts = [p.strip() for p in re.split(rb"\x00+", b) if p.strip()]
+    labels = ["firmware", "identity"]
+    return [
+        (labels[i] if i < len(labels) else f"product info {i + 1}",
+         p.decode("ascii", "replace"))
+        for i, p in enumerate(parts)
+    ]
+
+
+def decode_battery_settings(settings: Mapping[int, bytes]) -> Rows:
+    rows: Rows = []
+    for dp, data in settings.items():
+        decoded: Rows = []
+        try:
+            if dp == 1:
+                decoded = _dp1(data)
+            elif dp == 70:
+                decoded = _dp70(data)
+            elif dp == 146:
+                decoded = _dp146(data)
+        except Exception:  # unknown never raises
+            decoded = []
+        rows.extend(decoded if decoded else [(f"DP {dp}", data.hex())])
+    return rows

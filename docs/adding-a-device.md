@@ -1,0 +1,90 @@
+# Adding a battery or charger
+
+Support for a device is one class, its driver. The service, controller, alerts, database and command line use only what the driver provides, so a new device needs no change to them.
+
+[tests/example_drivers.py](../tests/example_drivers.py) is a complete small example of each kind: a battery with its own config keys that can only be read, and a charger with a watched setting. The full contract is in [src/bluepowmon/drivers/__init__.py](../src/bluepowmon/drivers/__init__.py).
+
+## Steps
+
+1. Find out how the device talks: record the frames, and write down what each value means. [protocols.md](protocols.md) shows the level of detail that helped here.
+2. Write `src/bluepowmon/drivers/<name>.py` with a class based on `BatteryDriver` or `ChargerDriver`.
+3. Register it: add one line to `BUILT_IN` in `src/bluepowmon/drivers/registry.py`.
+4. Test it with recorded replies, as `tests/test_wattcycle.py` and `tests/test_renogy.py` do. `tests/test_drivers.py` checks every registered driver against the contract by itself.
+5. Name it in `config.toml` and try `bluepowmon snapshot --full`, which only reads.
+6. Add the driver name and its keys to `config.example.toml`, and the device to the README.
+
+To keep a driver in a package of your own, skip step 3 and declare an entry point. Install the package in the same environment as bluepowmon:
+
+```toml
+[project.entry-points."bluepowmon.battery_drivers"]
+mybattery = "my_package:MyBattery"
+```
+
+`uv sync` removes packages that are not part of bluepowmon, so after an update use `uv sync --inexact` or install the driver package again. Without it the service stops with a config error.
+
+Chargers use the group `bluepowmon.charger_drivers`. A built-in name cannot be replaced. A driver runs with everything the service may do, so install only ones you trust.
+
+## Required
+
+- `from_config(cfg, find)` builds the driver. It must not connect.
+- `read()` returns a `BatteryReading` or `ChargerReading`.
+
+Rules for both:
+
+- Find the device with `await find(address)`, never with a scan of your own: BlueZ allows one scan at a time, and the other device may be using it.
+- Raise `DriverError` when anything goes wrong, and nothing else. Check length and checksum before using a reply. No reading is better than a wrong one.
+- One call has 45 seconds at most, including finding the device. After that it is cancelled and the next call may start while its cleanup still runs. A cancelled call must stop and never send anything later, so no `asyncio.shield` and no threads that carry on.
+- `current` is positive into the battery.
+- Use `None` for a temperature that is missing or implausible, `()` for cell voltages the battery does not report, and 0.0 for a charger input that does not exist.
+- Put anything else worth recording into `details`. It must be JSON-serialisable.
+- Translate the battery's protection flags to the names listed at the top of [readings.py](../src/bluepowmon/readings.py). The controller acts on them.
+
+## Config keys of its own
+
+Subclass `DeviceConfig` and name it in `config_type`:
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class MyConfig(DeviceConfig):
+    capacity_ah: float      # no default: required
+    pin: str = ""
+
+    def validate(self) -> None:
+        if not self.capacity_ah > 0:
+            raise ValueError(f"capacity_ah: must be above 0, got {self.capacity_ah}")
+```
+
+The keys go directly in `[battery]` or `[charger]`. Unknown keys and wrong types are rejected for you. Keys can be text, whole numbers, decimals or true/false.
+
+## Optional
+
+| Provide | To get |
+|---|---|
+| `read_settings` | A daily copy of the device's settings in the database |
+| `watched_settings` | A note when one of those settings changes |
+| `comparable_setting` | A clock or counter inside a setting ignored in that comparison |
+| `describe_settings`, `describe_live` | Readable names in `snapshot --full` |
+| `alert_defaults` | Alert thresholds that suit the device. The defaults suit a 12 V LiFePO4 battery. Set a threshold and its `_clear` value together. A charger may set only the `charger_` and `voltage_mismatch` names. The user's `[alerts]` section still wins |
+| `alert_rules` | An optional alert rule, such as `balancing`, which is inferred from how WattCycle's board warms up |
+| `close` | A connection held open between reads, ended cleanly at shutdown |
+
+## A battery whose charging can be switched
+
+By default a battery is only monitored: nothing is ever sent to it, storage mode cannot hold the charge band, `allow_writes = true` is rejected, and alerts that compare the charging state with what was wanted stay quiet. A discharge path that switches off still raises one.
+
+To let the service control charging, set `controls_charge = True` and provide both:
+
+- `read_cold_limits()`: the battery's **own** charge low-temperature trip and recover values. The rule against charging a cold battery depends on them. The service refuses implausible values, and sends nothing until it has good ones.
+- `set_charge_mos(on)`: switch the charging path. Return only after the battery has acknowledged. Raise `WriteRejected` if it answered with a refusal, `DriverError` otherwise.
+
+**`cell_temp_c` must be the lowest plausible cell sensor**, not the first one or an average. The rule against cold charging looks at nothing else, so any other choice can allow charging with a cold cell. Report `None` if no sensor is plausible; the service then does not switch charging on.
+
+Prove the exact frames by hand on the real battery first, and run with `allow_writes = false` until the log shows sensible decisions.
+
+## Limits
+
+- One battery and one charger at a time.
+- When you replace a battery or charger with another, start a new database (`db_path`). The old history would otherwise be compared with the new device, for example as a drop in capacity.
+- Devices that send their readings in Bluetooth advertisements, without a connection (such as Victron Instant Readout), do not fit yet: `find` returns the device, not its advertisement. That needs an addition to `drivers/scan.py`.
+- An alert rule of a new kind still has to be written in `alerts.py`, listed in `OPTIONAL_RULES`, and named by the driver in `alert_rules`.
+- Writing device settings is not part of the contract yet.

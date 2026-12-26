@@ -1,35 +1,135 @@
-"""Device drivers."""
+"""The driver contract: what a battery or charger driver must and may provide.
+
+One driver is one class for one family of devices. Everything the rest of the
+program needs to know about a device is on its driver. The one exception is an
+alert rule written for one make (alerts.OPTIONAL_RULES). docs/adding-a-device.md is the guide.
+"""
 from __future__ import annotations
 
-from typing import Protocol
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, ClassVar, Self
 
-from bluepowmon.readings import BatteryReading, ColdLimits
+from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
 
-# Data points read for the daily settings snapshot (function 0x03 reads only,
-# all seen read by the phone app). DP 1 is also the cold-limits read, which
-# stays its own call.
-BATTERY_SETTINGS_DPS = (1, 30, 50, 70, 146)
+# (label, value) lines for `snapshot --full`
+Rows = list[tuple[str, str]]
+# Looks a Bluetooth device up by address (SharedScanner.find). All drivers must
+# use the one they are given: BlueZ allows a single scan at a time.
+Find = Callable[[str], Awaitable[Any]]
 
 
 class DriverError(Exception):
     """A device read or write failed; no usable data was produced."""
 
 
-class BatteryDriver(Protocol):
-    async def read(self) -> BatteryReading:
-        """Raises DriverError."""
-        ...
+class WriteRejected(DriverError):
+    """The device received a write and refused it (as opposed to not getting it)."""
 
-    async def read_cold_limits(self) -> ColdLimits:
-        """Raises DriverError."""
-        ...
 
-    async def set_charge_mos(self, on: bool) -> None:
-        """Raises DriverError if the battery does not acknowledge."""
-        ...
+@dataclass(frozen=True)
+class DeviceConfig:
+    """The [battery] or [charger] section. A driver with keys of its own
+    subclasses this (kw_only=True) and names the subclass in ``config_type``.
+
+    Fields must be str, int, float or bool; one without a default is required.
+    """
+
+    address: str  # Bluetooth address, or whatever else the driver connects to
+    enabled: bool = True
+    driver: str = ""  # registry name; load_config fills in the default
+
+    def validate(self) -> None:
+        """Check the values; raise ValueError("<key>: what is wrong")."""
+
+
+class Driver(ABC):
+    """What batteries and chargers have in common.
+
+    The service makes one call at a time, but a call that exceeds its time limit
+    is cancelled and not waited for, so the next one may start while its cleanup
+    still runs. A cancelled call must stop: above all it must never send a
+    command later (no asyncio.shield, no threads that carry on).
+    """
+
+    config_type: ClassVar[type[DeviceConfig]] = DeviceConfig
+    # settings whose change raises an INFO note (keys of read_settings)
+    watched_settings: ClassVar[frozenset[int]] = frozenset()
+    # alert thresholds that suit this device better than alerts.DEFAULT_THRESHOLDS;
+    # the user's [alerts] section still wins. Set <key> and <key>_clear together.
+    # A charger may set only the charger_* and voltage_mismatch* names.
+    alert_defaults: ClassVar[Mapping[str, float]] = {}
+    # rules from alerts.OPTIONAL_RULES that make sense for this device
+    alert_rules: ClassVar[frozenset[str]] = frozenset()
+
+    @classmethod
+    @abstractmethod
+    def from_config(cls, cfg: Any, find: Find) -> Self:
+        """Build the driver. ``cfg`` is a ``config_type``. Must not connect."""
 
     async def read_settings(self) -> dict[int, bytes]:
-        """Payload per data point in BATTERY_SETTINGS_DPS, over one connection.
-        A data point with no valid reply is left out; raises DriverError only
-        if none answers."""
-        ...
+        """The device's settings as raw bytes, keyed by a number that stays the
+        same for the same setting (register, data point, ...). Leave out what did
+        not answer; raise DriverError only if nothing did."""
+        return {}
+
+    def comparable_setting(self, address: int, raw: bytes) -> bytes:
+        """``raw`` with parts that change by themselves (a clock) blanked out,
+        for deciding whether a watched setting changed."""
+        return raw
+
+    def describe_settings(self, settings: Mapping[int, bytes]) -> Rows:
+        """Settings in words for `snapshot --full`. Must not raise on odd data."""
+        return [(f"setting {address:#06x}", raw.hex()) for address, raw in settings.items()]
+
+    def describe_live(self, reading: Any) -> Rows:
+        """Further live values of a reading for `snapshot --full`."""
+        return []
+
+    async def close(self) -> None:
+        """End a connection the driver is holding open, if any. Never raises."""
+        return None
+
+
+class BatteryDriver(Driver):
+    # True if the driver can switch the battery's charging path. It must then
+    # provide read_cold_limits and set_charge_mos. False = monitor only: neither
+    # is ever called and storage mode cannot hold the charge band.
+    controls_charge: ClassVar[bool] = False
+
+    @abstractmethod
+    async def read(self) -> BatteryReading:
+        """Raises DriverError."""
+
+    async def read_cold_limits(self) -> ColdLimits:
+        """The battery's own charge low-temperature limits. Raises DriverError."""
+        raise DriverError("this battery driver does not read cold limits")
+
+    async def set_charge_mos(self, on: bool) -> None:
+        """Switch charging. Raises DriverError if the battery does not
+        acknowledge, WriteRejected if it answers with a refusal."""
+        raise DriverError("this battery driver cannot switch charging")
+
+
+class ChargerDriver(Driver):
+    @abstractmethod
+    async def read(self) -> ChargerReading:
+        """Raises DriverError."""
+
+
+_TRIP_RANGE_C = (-30.0, 10.0)  # plausible charge low-temperature trip values
+_MAX_RECOVER_GAP_C = 10.0  # recover is at most this far above trip
+
+
+def check_cold_limits(limits: ColdLimits) -> ColdLimits:
+    """Return the limits, or raise DriverError if they are implausible: wrong
+    values (or NaN, which compares false) would silently disable the cold rule."""
+    trip_c, recover_c = limits.trip_c, limits.recover_c
+    if not _TRIP_RANGE_C[0] <= trip_c <= _TRIP_RANGE_C[1]:
+        raise DriverError(f"implausible charge low-temperature trip {trip_c:.1f} C")
+    if not trip_c <= recover_c <= trip_c + _MAX_RECOVER_GAP_C:
+        raise DriverError(
+            f"implausible charge low-temperature recover {recover_c:.1f} C (trip {trip_c:.1f} C)"
+        )
+    return limits

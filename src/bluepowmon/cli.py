@@ -9,21 +9,16 @@ import signal
 import sqlite3
 import sys
 import time
-from dataclasses import fields, replace
+from dataclasses import fields
+from typing import cast
 
 import httpx
 
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, load_config
-from bluepowmon.decode import (
-    decode_battery_settings,
-    decode_charger_live,
-    decode_charger_settings,
-)
-from bluepowmon.drivers import BatteryDriver, DriverError
-from bluepowmon.drivers.renogy import ChargerDriver, RenogyCharger
+from bluepowmon.drivers import BatteryDriver, ChargerDriver, DeviceConfig, Driver, DriverError
+from bluepowmon.drivers.registry import load_driver
 from bluepowmon.drivers.scan import SharedScanner
-from bluepowmon.drivers.wattcycle import WattcycleBattery
 from bluepowmon.notify import HTTP_TIMEOUT_S
 from bluepowmon.service import Service, build_dispatcher
 from bluepowmon.store import open_store
@@ -36,14 +31,16 @@ log = logging.getLogger("bluepowmon")
 
 
 def build_drivers(cfg: Config) -> tuple[BatteryDriver, ChargerDriver | None]:
-    find = SharedScanner().find
-    battery = WattcycleBattery(cfg.battery.address, find=find)
-    charger = (
-        RenogyCharger(cfg.charger.address, device_id=cfg.charger.device_id, find=find,
-                      hold_open=cfg.charger.hold_open)
-        if cfg.charger.enabled
-        else None
-    )
+    find = SharedScanner().find  # one scan at a time, shared by both drivers
+
+    def build(kind: str, dev: DeviceConfig) -> Driver:
+        try:
+            return load_driver(kind, dev.driver).from_config(dev, find)
+        except Exception as exc:  # restarting would not help
+            raise ConfigError(f"{kind}: cannot set up driver {dev.driver}: {exc!r}") from exc
+
+    battery = cast(BatteryDriver, build("battery", cfg.battery))
+    charger = cast(ChargerDriver, build("charger", cfg.charger)) if cfg.charger.enabled else None
     return battery, charger
 
 
@@ -60,36 +57,42 @@ def _print_rows(title: str, rows: list[tuple[str, str]]) -> None:
 
 
 async def _snapshot(cfg: Config, full: bool = False) -> int:
-    # a one-off read must not leave a connection behind
-    cfg = replace(cfg, charger=replace(cfg.charger, hold_open=False))
     battery, charger = build_drivers(cfg)
     status = 0
-    devices: list[tuple[str, object]] = []
+    devices: list[tuple[str, Driver]] = []
     if cfg.battery.enabled:
         devices.append(("battery", battery))
     if charger is not None:
         devices.append(("charger", charger))
     for name, driver in devices:
         try:
-            reading = await driver.read()  # type: ignore[attr-defined]
-        except DriverError as exc:
-            print(f"{name}: read failed: {exc}", file=sys.stderr)
-            status = 1
-            continue
-        _print_reading(name, reading)
-        if not full:
-            continue
-        if name == "charger":
-            _print_rows("charger live", decode_charger_live(reading.registers))
-        try:
-            settings = await driver.read_settings()  # type: ignore[attr-defined]
-        except DriverError as exc:
-            print(f"{name}: settings read failed: {exc}", file=sys.stderr)
-            status = 1
-            continue
-        decode = decode_battery_settings if name == "battery" else decode_charger_settings
-        _print_rows(f"{name} settings", decode(settings))
+            if not await _snapshot_device(name, driver, full):
+                status = 1
+        finally:
+            await driver.close()  # a one-off read must not leave a connection behind
     return status
+
+
+async def _snapshot_device(name: str, driver: Driver, full: bool) -> bool:
+    """Read and print one device; False if any of it failed."""
+    try:
+        reading = await driver.read()  # type: ignore[attr-defined]
+    except DriverError as exc:
+        print(f"{name}: read failed: {exc}", file=sys.stderr)
+        return False
+    _print_reading(name, reading)
+    if not full:
+        return True
+    live = driver.describe_live(reading)
+    if live:
+        _print_rows(f"{name} live", live)
+    try:
+        settings = await driver.read_settings()
+    except DriverError as exc:
+        print(f"{name}: settings read failed: {exc}", file=sys.stderr)
+        return False
+    _print_rows(f"{name} settings", driver.describe_settings(settings))
+    return True
 
 
 async def _run(cfg: Config) -> int:
@@ -101,9 +104,9 @@ async def _run(cfg: Config) -> int:
     except (sqlite3.Error, OSError) as exc:
         print(f"error: cannot open database {cfg.db_path}: {exc}", file=sys.stderr)
         return 1
-    http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
     try:
         battery, charger = build_drivers(cfg)
+        http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         dispatcher = build_dispatcher(cfg, store, http)
         if moved is not None:
             dispatcher.enqueue([AlertEvent(
@@ -149,6 +152,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
-    if args.command == "snapshot":
-        return asyncio.run(_snapshot(cfg, args.full))
-    return asyncio.run(_run(cfg))
+    try:
+        if args.command == "snapshot":
+            return asyncio.run(_snapshot(cfg, args.full))
+        return asyncio.run(_run(cfg))
+    except ConfigError as exc:  # a driver could not be set up
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG

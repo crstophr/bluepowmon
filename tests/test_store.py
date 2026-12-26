@@ -533,3 +533,18 @@ def test_old_database_gets_settings_table(tmp_path):
         assert s.latest_settings("charger") == {0xE001: "00"}
     finally:
         s.close()
+
+
+def test_charger_details_round_trip_and_added_to_an_old_table(tmp_path):
+    path = str(tmp_path / "x.db")
+    s = Store(path)
+    s.add_charger(chg(1.0))
+    s._db.execute("ALTER TABLE charger DROP COLUMN details")
+    s._db.commit()
+    s.close()
+    s = Store(path)
+    assert s.latest_charger() == chg(1.0)  # the old row reads back as before
+    new = dataclasses.replace(chg(2.0), details={"yield_today_wh": 480})
+    s.add_charger(new)
+    assert s.latest_charger() == new
+    s.close()

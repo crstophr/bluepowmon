@@ -4,27 +4,16 @@ from __future__ import annotations
 
 import math
 import tomllib
-from dataclasses import dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
+
+from bluepowmon.drivers import BatteryDriver, DeviceConfig, Driver
+from bluepowmon.drivers.registry import DEFAULT_DRIVER, DriverLoadError, load_driver
 
 
 class ConfigError(ValueError):
     """Raised for an invalid config file; the message names the offending key."""
-
-
-@dataclass(frozen=True)
-class DeviceConfig:
-    address: str
-    enabled: bool = True
-
-
-@dataclass(frozen=True)
-class ChargerConfig:
-    address: str
-    enabled: bool = True
-    device_id: int = 96  # Modbus device id (0x60)
-    hold_open: bool = False  # keep one connection open instead of one per poll
 
 
 @dataclass(frozen=True)
@@ -67,8 +56,8 @@ class NotifyConfig:
 
 @dataclass(frozen=True)
 class Config:
-    battery: DeviceConfig
-    charger: ChargerConfig
+    battery: DeviceConfig  # the chosen driver's config_type
+    charger: DeviceConfig  # likewise
     control: ControlConfig = field(default_factory=ControlConfig)
     poll: PollConfig = field(default_factory=PollConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
@@ -108,23 +97,47 @@ def _check_type(key: str, value: Any, default: Any) -> Any:
     return value
 
 
-def _section(name: str, raw: Any, cls: type, required: tuple[str, ...] = ()) -> Any:
+def _section(name: str, raw: Any, cls: type) -> Any:
+    """Build cls from a TOML table. Fields without a default are required."""
     if not isinstance(raw, dict):
         raise ConfigError(f"{name}: expected a table")
     specs = {f.name: f for f in fields(cls)}
     for key in raw:
         if key not in specs:
             raise ConfigError(f"unknown key {name}.{key}")
-    for key in required:
-        if key not in raw:
-            raise ConfigError(f"missing required key {name}.{key}")
-    defaults = cls.__dataclass_fields__
+    hints = get_type_hints(cls)
     kwargs = {}
-    for key, value in raw.items():
-        f = defaults[key]
-        sample = "" if key in required else f.default
-        kwargs[key] = _check_type(f"{name}.{key}", value, sample)
+    for key, f in specs.items():
+        if key in raw:
+            kwargs[key] = _check_type(f"{name}.{key}", raw[key], hints[key]())
+        elif f.default is MISSING:
+            raise ConfigError(f"missing required key {name}.{key}")
     return cls(**kwargs)
+
+
+def _device(name: str, raw: Any) -> tuple[DeviceConfig, type[Driver]]:
+    """The [battery] or [charger] section, read as its driver declares it."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{name}: expected a table")
+    driver = _check_type(f"{name}.driver", raw.get("driver", DEFAULT_DRIVER[name]), "")
+    try:
+        cls = load_driver(name, driver)
+    except DriverLoadError as exc:
+        raise ConfigError(f"{name}.driver: {exc}") from exc
+    cfg = replace(_section(name, raw, cls.config_type), driver=driver)
+    if not cfg.address.strip():
+        raise ConfigError(f"{name}.address: must not be empty")
+    for f in fields(cfg):
+        value = getattr(cfg, f.name)
+        if isinstance(value, float):
+            _bounded(f"{name}.{f.name}", value)  # no NaN or infinity
+    try:
+        cfg.validate()
+    except ValueError as exc:
+        raise ConfigError(f"{name}.{exc}") from exc
+    except Exception as exc:
+        raise ConfigError(f"{name}: the {driver} driver's check failed: {exc!r}") from exc
+    return cfg, cls
 
 
 def _bounded(key: str, value: float, lo: float | None = None, hi: float | None = None) -> None:
@@ -142,12 +155,7 @@ def _above_zero(key: str, value: float) -> None:
         raise ConfigError(f"{key}: must be above 0, got {value}")
 
 
-def _validate(battery: DeviceConfig, charger: ChargerConfig, control: ControlConfig,
-              poll: PollConfig, notify: NotifyConfig) -> None:
-    for name, dev in (("battery", battery), ("charger", charger)):
-        if not dev.address.strip():
-            raise ConfigError(f"{name}.address: must not be empty")
-    _bounded("charger.device_id", charger.device_id, 1, 255)
+def _validate(control: ControlConfig, poll: PollConfig, notify: NotifyConfig) -> None:
     for key in ("low_soc", "high_soc"):
         _bounded(f"control.{key}", getattr(control, key), 0, 100)
     if not control.low_soc < control.high_soc:
@@ -211,8 +219,8 @@ def load_config(path: str | Path) -> Config:
         if dev not in raw:
             raise ConfigError(f"missing required section [{dev}] (key {dev}.address)")
 
-    battery = _section("battery", raw["battery"], DeviceConfig, required=("address",))
-    charger = _section("charger", raw["charger"], ChargerConfig, required=("address",))
+    battery, battery_driver = _device("battery", raw["battery"])
+    charger, _ = _device("charger", raw["charger"])
     control = _section("control", raw.get("control", {}), ControlConfig)
     poll = _section("poll", raw.get("poll", {}), PollConfig)
     notify = _section("notify", raw.get("notify", {}), NotifyConfig)
@@ -232,7 +240,11 @@ def load_config(path: str | Path) -> Config:
 
     if control.mode not in _MODES:
         raise ConfigError(f"control.mode must be one of {sorted(_MODES)}, got {control.mode!r}")
-    _validate(battery, charger, control, poll, notify)
+    _validate(control, poll, notify)
+    assert issubclass(battery_driver, BatteryDriver)
+    if control.allow_writes and not battery_driver.controls_charge:
+        raise ConfigError(
+            f"control.allow_writes: the {battery.driver} battery driver cannot switch charging")
     for name, value in alerts.items():
         _bounded(f"alerts.{name}", value)
 

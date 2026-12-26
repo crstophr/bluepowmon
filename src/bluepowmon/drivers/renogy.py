@@ -10,12 +10,13 @@ import asyncio
 import logging
 import struct
 import time
-from collections.abc import Awaitable, Callable
-from typing import Any, Protocol, TypeVar
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 from bleak import BleakClient
 
-from bluepowmon.drivers import DriverError
+from bluepowmon.drivers import ChargerDriver, DeviceConfig, DriverError, Find, Rows
 from bluepowmon.readings import ChargerReading
 
 __all__ = [
@@ -23,7 +24,10 @@ __all__ = [
     "ChargerDriver",
     "DriverError",
     "RenogyCharger",
+    "RenogyConfig",
     "build_read",
+    "decode_charger_live",
+    "decode_charger_settings",
     "modbus_crc",
     "parse_read_reply",
     "to_charger_reading",
@@ -47,20 +51,21 @@ _TEMP_MIN_C, _TEMP_MAX_C = -40, 100  # outside this a charger temperature is non
 CHARGER_SETTINGS_BLOCKS = ((0x000C, 8), (0x0014, 2), (0x001F, 9), (0xE001, 47), (0xE034, 5))
 
 
-class ChargerDriver(Protocol):
-    async def read(self) -> ChargerReading:
-        """Raises DriverError."""
-        ...
+# Settings changes worth a note: model, software version, the parameter blocks.
+_WATCHED_BLOCKS = frozenset({0x000C, 0x0014, 0xE001, 0xE034})
+# the charger's clock, registers 0xE022..0xE027, as bytes of the 0xE001 block
+_CLOCK_BLOCK = 0xE001
+_CLOCK_BYTES = slice(33 * 2, 39 * 2)
 
-    async def read_settings(self) -> dict[int, list[int]]:
-        """Registers per start register in CHARGER_SETTINGS_BLOCKS, over one
-        connection. A block with no valid reply is left out; raises DriverError
-        only if none answers."""
-        ...
 
-    async def close(self) -> None:
-        """End a connection the driver is holding open, if any. Never raises."""
-        ...
+@dataclass(frozen=True, kw_only=True)
+class RenogyConfig(DeviceConfig):
+    device_id: int = 96  # Modbus device id (0x60)
+    hold_open: bool = False  # keep one connection open instead of one per poll
+
+    def validate(self) -> None:
+        if not 1 <= self.device_id <= 255:
+            raise ValueError(f"device_id: must be from 1 to 255, got {self.device_id}")
 
 
 def modbus_crc(data: bytes) -> bytes:
@@ -150,6 +155,13 @@ class _Rx:
 
 
 class RenogyCharger(ChargerDriver):
+    config_type = RenogyConfig
+    watched_settings = _WATCHED_BLOCKS
+
+    @classmethod
+    def from_config(cls, cfg: RenogyConfig, find: Find) -> RenogyCharger:
+        return cls(cfg.address, device_id=cfg.device_id, find=find, hold_open=cfg.hold_open)
+
     def __init__(
         self,
         address: str,
@@ -255,15 +267,18 @@ class RenogyCharger(ChargerDriver):
 
         return await self._session(work)
 
-    async def read_settings(self) -> dict[int, list[int]]:
-        async def work(client: Any, rx: _Rx) -> dict[int, list[int]]:
-            out: dict[int, list[int]] = {}
+    async def read_settings(self) -> dict[int, bytes]:
+        """Register contents (big-endian) per start register in
+        CHARGER_SETTINGS_BLOCKS, over one connection."""
+        async def work(client: Any, rx: _Rx) -> dict[int, bytes]:
+            out: dict[int, bytes] = {}
             # a late reply from a timed-out block can spoil the next block's reply;
             # validation rejects it, so that block is skipped for the day and
             # nothing wrong is stored
             for register, count in CHARGER_SETTINGS_BLOCKS:
                 try:
-                    out[register] = await self._request(client, rx, register, count)
+                    regs = await self._request(client, rx, register, count)
+                    out[register] = struct.pack(f">{count}H", *regs)
                 except DriverError as exc:
                     log.warning("charger settings block %#06x not read: %s", register, exc)
             if not out:
@@ -271,3 +286,130 @@ class RenogyCharger(ChargerDriver):
             return out
 
         return await self._session(work)
+
+    def comparable_setting(self, address: int, raw: bytes) -> bytes:
+        if address != _CLOCK_BLOCK:
+            return raw
+        clock = raw[_CLOCK_BYTES]
+        return raw[:_CLOCK_BYTES.start] + bytes(len(clock)) + raw[_CLOCK_BYTES.stop:]
+
+    def describe_settings(self, settings: Mapping[int, bytes]) -> Rows:
+        return decode_charger_settings({
+            start: list(struct.unpack(f">{len(raw) // 2}H", raw[:len(raw) // 2 * 2]))
+            for start, raw in settings.items()
+        })
+
+    def describe_live(self, reading: ChargerReading) -> Rows:
+        return decode_charger_live(reading.registers)
+
+
+# --- raw settings and live registers in words, for `snapshot --full` ----------
+# Known items get a name and a unit; everything else is shown as raw hex.
+# Nothing here raises on odd input.
+
+_BATTERY_TYPES = {4: "lithium"}
+
+# register offset from 0xE001 -> (label, kind); kinds: a = x0.01 A, v = x0.1 V,
+# ah, s, min, days
+_E001 = {
+    0xE001: ("max charging current", "a"),
+    0xE002: ("battery capacity", "ah"),
+    0xE005: ("over voltage protection", "v"),
+    0xE006: ("charge limit voltage", "v"),
+    0xE007: ("equalization voltage", "v"),
+    0xE008: ("boost voltage", "v"),
+    0xE009: ("float voltage", "v"),
+    0xE00A: ("boost return voltage", "v"),
+    0xE00B: ("low voltage recover", "v"),
+    0xE00C: ("low voltage warning", "v"),
+    0xE00D: ("low voltage disconnect", "v"),
+    0xE00E: ("discharge limit voltage", "v"),
+    0xE010: ("over-discharge delay", "s"),
+    0xE011: ("equalization duration", "min"),
+    0xE012: ("boost duration", "min"),
+    0xE013: ("equalization interval", "days"),
+    0xE038: ("low solar current shutdown", "a"),
+}
+_CLOCK = 0xE022
+
+
+def _fmt(value: int, kind: str) -> str:
+    if kind == "a":
+        return f"{value / 100:.2f} A"
+    if kind == "v":
+        return f"{value / 10:.1f} V"
+    if kind == "ah":
+        return f"{value} Ah"
+    return f"{value} {kind}"
+
+
+def _ascii(regs: list[int]) -> str:
+    out = bytearray()
+    for r in regs:
+        out += bytes([(r >> 8) & 0xFF, r & 0xFF])
+    return out.replace(b"\x00", b" ").decode("ascii", "replace").strip()
+
+
+def _reg_row(reg: int, value: int) -> tuple[str, str]:
+    return (f"register 0x{reg:04X}", f"0x{value & 0xFFFF:04X}")
+
+
+def _decode_e001(start: int, regs: list[int]) -> Rows:
+    rows: Rows = []
+    skip: set[int] = set()
+    clock = regs[_CLOCK - start:_CLOCK - start + 6] if start <= _CLOCK else []
+    if len(clock) == 6 and clock[0] and all(isinstance(x, int) for x in clock):
+        y, mo, d, h, mi, s = clock
+        rows.append(("clock", f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:{s:02d}"))
+        skip = set(range(_CLOCK, _CLOCK + 6))
+    for i, v in enumerate(regs):
+        reg = start + i
+        if reg in skip:
+            continue
+        if reg in _E001:
+            label, kind = _E001[reg]
+            rows.append((label, _fmt(v, kind)))
+        elif reg == 0xE003:
+            rows.append(("system voltage (assumed)", f"{v >> 8} V / {v & 0xFF} V"))
+        elif reg == 0xE004:
+            rows.append(("battery type", _BATTERY_TYPES.get(v, str(v))))
+        else:
+            rows.append(_reg_row(reg, v))
+    return rows
+
+
+def decode_charger_settings(settings: dict[int, list[int]]) -> Rows:
+    rows: Rows = []
+    for start, regs in settings.items():
+        try:
+            if start == 0x000C:
+                rows.append(("model", _ascii(regs)))
+            elif start == 0x0014 and len(regs) >= 2:
+                v = regs[1]
+                rows.append(("software version", f"{regs[0]}.{v >> 8}.{v & 0xFF}"))
+                rows.extend(_reg_row(start + i, r) for i, r in enumerate(regs[2:], 2))
+            elif start == 0x001F:
+                rows.append(("serial number", _ascii(regs)))
+            elif start == 0xE001 or start == 0xE034:
+                rows.extend(_decode_e001(start, regs))
+            else:
+                rows.extend(_reg_row(start + i, r) for i, r in enumerate(regs))
+        except Exception:  # unknown never raises
+            rows.extend(_reg_row(start + i, r) for i, r in enumerate(regs))
+    return rows
+
+
+def decode_charger_live(registers: tuple[int, ...]) -> Rows:
+    named = {
+        10: ("min battery voltage today", "v"),
+        11: ("max battery voltage today", "v"),
+    }
+    rows: Rows = []
+    for i, v in enumerate(registers):
+        if i in named:
+            rows.append((named[i][0], _fmt(v, "v")))
+        elif i == 20:
+            rows.append(("working days", str(v)))
+        else:
+            rows.append((f"live register {i}", f"0x{v & 0xFFFF:04X}"))
+    return rows

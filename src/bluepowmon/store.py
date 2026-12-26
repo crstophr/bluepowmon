@@ -22,7 +22,7 @@ _CHARGER_COLUMNS = (
     ("alternator_current", "REAL NOT NULL"), ("pv_voltage", "REAL NOT NULL"),
     ("pv_current", "REAL NOT NULL"), ("charging_state", "INTEGER NOT NULL"),
     ("fault_bits", "INTEGER NOT NULL"), ("model", "TEXT NOT NULL"),
-    ("registers", "TEXT"),
+    ("registers", "TEXT"), ("details", "TEXT"),
 )
 _CHARGER_NAMES = [name for name, _ in _CHARGER_COLUMNS]
 _CHARGER_COLS = ", ".join(_CHARGER_NAMES)  # also the ChargerReading field names
@@ -130,6 +130,7 @@ class Store:
             _migrate_charger_temps(self._db)
             _add_column(self._db, "battery", "details", "TEXT")
             _add_column(self._db, "charger", "registers", "TEXT")
+            _add_column(self._db, "charger", "details", "TEXT")
             self._db.commit()
         except BaseException:
             self._db.close()  # release the file so it can be moved aside
@@ -157,12 +158,12 @@ class Store:
     def add_charger(self, r: ChargerReading) -> None:
         self._db.execute(
             f"INSERT OR REPLACE INTO charger ({_CHARGER_COLS}) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 r.ts, r.battery_voltage, r.charge_current, r.controller_temp_c,
                 r.battery_temp_c, r.alternator_voltage, r.alternator_current,
                 r.pv_voltage, r.pv_current, r.charging_state, r.fault_bits,
-                r.model, json.dumps(r.registers),
+                r.model, json.dumps(r.registers), json.dumps(r.details),
             ),
         )
         self._db.commit()
@@ -193,6 +194,7 @@ class Store:
             return None
         fields = dict(zip(_CHARGER_NAMES, row, strict=True))
         fields["registers"] = tuple(json.loads(fields["registers"] or "[]"))
+        fields["details"] = json.loads(fields["details"] or "{}")
         return ChargerReading(**fields)
 
     # --- settings snapshots (about ten rows a day; never pruned) ----------

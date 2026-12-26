@@ -1,6 +1,10 @@
 import dataclasses
+import struct
+
+import pytest
 
 from bluepowmon import cli
+from bluepowmon.drivers import DriverError
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.readings import BatteryReading, ChargerReading
 
@@ -33,8 +37,8 @@ def write_config(tmp_path):
 
 
 CHARGER_SETTINGS = {
-    0xE001: [3000, 200, 3084, 4],
-    0xE034: [0, 0, 0, 0, 700],
+    0xE001: struct.pack(">4H", 3000, 200, 3084, 4),
+    0xE034: struct.pack(">5H", 0, 0, 0, 0, 700),
 }
 
 
@@ -78,16 +82,9 @@ def test_build_drivers_passes_hold_open(tmp_path):
     assert cli.build_drivers(held)[1]._hold_open is True
 
 
-def test_snapshot_never_holds_the_charger_open(tmp_path, monkeypatch, capsys):
-    seen = []
-
-    def fake_build(cfg):
-        seen.append(cfg.charger.hold_open)
-        return FakeBattery([bat()]), FakeCharger([chg()])
-
-    path = write_config(tmp_path)
-    with open(path, "a") as f:
-        f.write("hold_open = true\n")
-    monkeypatch.setattr(cli, "build_drivers", fake_build)
-    assert cli.main(["snapshot", "--config", path]) == 0
-    assert seen == [False]
+@pytest.mark.parametrize("item", [chg(), DriverError("away")])
+def test_snapshot_closes_the_drivers(tmp_path, monkeypatch, item):
+    # with hold_open the charger driver would otherwise keep its connection
+    b, c = FakeBattery([bat()]), FakeCharger([item])
+    run(tmp_path, monkeypatch, b, c, "--full")
+    assert b.closes == 1 and c.closes == 1
