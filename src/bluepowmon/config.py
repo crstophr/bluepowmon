@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import re
 import tomllib
+from collections import Counter
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -41,6 +43,7 @@ class ControlConfig:
 class PollConfig:
     interval_s: int = 60
     verify_interval_s: int = 15
+    max_parallel: int = 4  # devices talked to at the same time
 
 
 @dataclass(frozen=True)
@@ -55,24 +58,42 @@ class NotifyConfig:
 
 
 @dataclass(frozen=True)
+class Device:
+    """One battery or charger, with everything that applies to it worked out."""
+
+    name: str  # unique among all devices
+    kind: str  # "battery" | "charger"
+    config: DeviceConfig  # the chosen driver's config_type
+    control: ControlConfig = field(default_factory=ControlConfig)  # [control] + its own (battery)
+    alerts: dict[str, float] = field(default_factory=dict)  # [alerts] + its own
+    battery: str = ""  # charger only: name of the battery it charges; "" = not known
+
+
+@dataclass(frozen=True)
 class Config:
-    battery: DeviceConfig  # the chosen driver's config_type
-    charger: DeviceConfig  # likewise
-    control: ControlConfig = field(default_factory=ControlConfig)
+    devices: tuple[Device, ...]  # in the order of the file, disabled ones included
+    control: ControlConfig = field(default_factory=ControlConfig)  # defaults for all batteries
     poll: PollConfig = field(default_factory=PollConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
     alerts: dict[str, float] = field(default_factory=dict)  # threshold overrides by name
     db_path: str = "/var/lib/bluepowmon/bluepowmon.db"
     keep_days: int = 90  # full-detail readings; older ones become hourly summaries; 0 = keep all
 
+    def enabled(self, kind: str) -> tuple[Device, ...]:
+        return tuple(d for d in self.devices if d.kind == kind and d.config.enabled)
 
-# The systemd watchdog is pinged once per poll, so the gap between pings can
-# reach poll.interval_s plus a worst-case poll (360 s). This bound keeps that
-# below WatchdogSec=510 in deploy/bluepowmon.service (tests/test_deploy.py).
+
+# With temp_max_age_s at most 300 s, a longer interval would leave control
+# without a usable temperature after one missed poll or two.
 POLL_INTERVAL_MAX_S = 110
+MAX_PARALLEL_MAX = 32
+
+KINDS = {"battery": "batteries", "charger": "chargers"}  # kind -> table of named devices
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+_RESERVED_NAMES = frozenset({"service"})
 
 _MODES = {"storage", "travel"}
-_TOP_LEVEL = frozenset(f.name for f in fields(Config))
+_TOP_LEVEL = frozenset(f.name for f in fields(Config)) - {"devices"} | {*KINDS, *KINDS.values()}
 
 
 def _check_type(key: str, value: Any, default: Any) -> Any:
@@ -115,13 +136,11 @@ def _section(name: str, raw: Any, cls: type) -> Any:
     return cls(**kwargs)
 
 
-def _device(name: str, raw: Any) -> tuple[DeviceConfig, type[Driver]]:
-    """The [battery] or [charger] section, read as its driver declares it."""
-    if not isinstance(raw, dict):
-        raise ConfigError(f"{name}: expected a table")
-    driver = _check_type(f"{name}.driver", raw.get("driver", DEFAULT_DRIVER[name]), "")
+def _driver_config(kind: str, name: str, raw: Any) -> tuple[DeviceConfig, type[Driver]]:
+    """The driver's part of a device's table. ``name`` is the table, for messages."""
+    driver = _check_type(f"{name}.driver", raw.get("driver", DEFAULT_DRIVER[kind]), "")
     try:
-        cls = load_driver(name, driver)
+        cls = load_driver(kind, driver)
     except DriverLoadError as exc:
         raise ConfigError(f"{name}.driver: {exc}") from exc
     cfg = replace(_section(name, raw, cls.config_type), driver=driver)
@@ -140,6 +159,95 @@ def _device(name: str, raw: Any) -> tuple[DeviceConfig, type[Driver]]:
     return cfg, cls
 
 
+def _alerts(name: str, raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{name}: expected a table")
+    alerts = {key: _check_type(f"{name}.{key}", value, 0.0) for key, value in raw.items()}
+    for key, value in alerts.items():
+        _bounded(f"{name}.{key}", value)
+    return alerts
+
+
+def _control(raw: Any, name: str = "control", base: ControlConfig | None = None) -> ControlConfig:
+    """A [control] table; keys it leaves out come from ``base``."""
+    own = _section(name, raw, ControlConfig)
+    control = own if base is None else replace(base, **{key: getattr(own, key) for key in raw})
+    if control.mode not in _MODES:
+        raise ConfigError(f"{name}.mode must be one of {sorted(_MODES)}, got {control.mode!r}")
+    _validate_control(name, control)
+    return control
+
+
+def _tables(raw: dict[str, Any]) -> list[tuple[str, str, str, dict[str, Any]]]:
+    """(kind, device name, table name, table) of every device in the file. [battery]
+    and [charger] are the devices of those names."""
+    found = []
+    for kind, plural in KINDS.items():
+        if kind in raw:
+            found.append((kind, kind, kind, raw[kind]))
+        named = raw.get(plural, {})
+        if not isinstance(named, dict):
+            raise ConfigError(f"{plural}: expected tables such as [{plural}.first]")
+        found += [(kind, name, f"{plural}.{name}", table) for name, table in named.items()]
+    for _, name, table_name, table in found:
+        if not isinstance(table, dict):
+            raise ConfigError(f"{table_name}: expected a table")
+        if not _NAME.fullmatch(name) or name in _RESERVED_NAMES:
+            raise ConfigError(
+                f"{table_name}: a device name is 1 to 32 letters, digits, - or _, "
+                f"and not {' or '.join(sorted(_RESERVED_NAMES))}")
+    for name, count in Counter(name for _, name, _, _ in found).items():
+        if count > 1:
+            raise ConfigError(f"device name {name!r} is used more than once")
+    return found
+
+
+def _identity(cfg: DeviceConfig) -> DeviceConfig:
+    """What tells two devices apart: everything but being enabled."""
+    return replace(cfg, address=cfg.address.upper(), enabled=True)
+
+
+def _devices(raw: dict[str, Any], control: ControlConfig,
+             alerts: dict[str, float]) -> tuple[Device, ...]:
+    tables = _tables(raw)
+    batteries = [name for kind, name, _, table in tables if kind == "battery"]
+    if not batteries:
+        raise ConfigError("missing required section [battery] or [batteries.<name>] "
+                          "(key battery.address)")
+    devices: list[Device] = []
+    controllable = False
+    for kind, name, table_name, table in tables:
+        table = dict(table)
+        own_alerts = _alerts(f"{table_name}.alerts", table.pop("alerts", {}))
+        own_control = table.pop("control", {}) if kind == "battery" else {}
+        link = table.pop("battery", "") if kind == "charger" else ""
+        cfg, driver = _driver_config(kind, table_name, table)
+        effective = control
+        if kind == "battery":
+            effective = _control(own_control, f"{table_name}.control", control)
+            assert issubclass(driver, BatteryDriver)
+            controllable = controllable or driver.controls_charge
+            if not driver.controls_charge:
+                if own_control.get("allow_writes"):
+                    raise ConfigError(f"{table_name}.control.allow_writes: the {cfg.driver} "
+                                      "battery driver cannot switch charging")
+                effective = replace(effective, allow_writes=False)
+        elif link:
+            if link not in batteries:
+                raise ConfigError(f"{table_name}.battery: there is no battery {link!r}")
+        elif len(batteries) == 1:
+            link = batteries[0]
+        for other in devices:
+            if other.kind == kind and _identity(other.config) == _identity(cfg):
+                raise ConfigError(f"{table_name}: the same device as {other.name}")
+        devices.append(Device(name, kind, cfg, effective, {**alerts, **own_alerts}, link))
+    if control.allow_writes and not controllable:
+        drivers = ", ".join(sorted({d.config.driver for d in devices if d.kind == "battery"}))
+        raise ConfigError(
+            f"control.allow_writes: the {drivers} battery driver cannot switch charging")
+    return tuple(devices)
+
+
 def _bounded(key: str, value: float, lo: float | None = None, hi: float | None = None) -> None:
     if isinstance(value, float) and not math.isfinite(value):
         raise ConfigError(f"{key}: must be a finite number, got {value}")
@@ -155,36 +263,40 @@ def _above_zero(key: str, value: float) -> None:
         raise ConfigError(f"{key}: must be above 0, got {value}")
 
 
-def _validate(control: ControlConfig, poll: PollConfig, notify: NotifyConfig) -> None:
+def _validate_control(name: str, control: ControlConfig) -> None:
     for key in ("low_soc", "high_soc"):
-        _bounded(f"control.{key}", getattr(control, key), 0, 100)
+        _bounded(f"{name}.{key}", getattr(control, key), 0, 100)
     if not control.low_soc < control.high_soc:
         raise ConfigError(
-            f"control.low_soc ({control.low_soc}) must be below "
-            f"control.high_soc ({control.high_soc})"
+            f"{name}.low_soc ({control.low_soc}) must be below "
+            f"{name}.high_soc ({control.high_soc})"
         )
-    _bounded("control.calibration_days", control.calibration_days, 0)
-    _bounded("control.calibration_max_hours", control.calibration_max_hours, 0)
-    _above_zero("control.discharge_guard_a", control.discharge_guard_a)
-    _above_zero("control.discharge_release_a", control.discharge_release_a)
+    _bounded(f"{name}.calibration_days", control.calibration_days, 0)
+    _bounded(f"{name}.calibration_max_hours", control.calibration_max_hours, 0)
+    _above_zero(f"{name}.discharge_guard_a", control.discharge_guard_a)
+    _above_zero(f"{name}.discharge_release_a", control.discharge_release_a)
     if not control.discharge_release_a < control.discharge_guard_a:
         raise ConfigError(
-            f"control.discharge_release_a ({control.discharge_release_a}) must be below "
-            f"control.discharge_guard_a ({control.discharge_guard_a})"
+            f"{name}.discharge_release_a ({control.discharge_release_a}) must be below "
+            f"{name}.discharge_guard_a ({control.discharge_guard_a})"
         )
-    _bounded("control.temp_max_age_s", control.temp_max_age_s, 1, 300)
-    _bounded("control.write_attempts", control.write_attempts, 1, 10)
+    _bounded(f"{name}.temp_max_age_s", control.temp_max_age_s, 1, 300)
+    _bounded(f"{name}.write_attempts", control.write_attempts, 1, 10)
     for f in fields(control):
         if f.name.endswith("_s") and f.name != "temp_max_age_s":
-            _bounded(f"control.{f.name}", getattr(control, f.name), 1)
+            _bounded(f"{name}.{f.name}", getattr(control, f.name), 1)
     if control.write_failed_retry_max_s < control.write_failed_retry_s:
         raise ConfigError(
-            f"control.write_failed_retry_max_s ({control.write_failed_retry_max_s}) must not "
+            f"{name}.write_failed_retry_max_s ({control.write_failed_retry_max_s}) must not "
             f"be below control.write_failed_retry_s ({control.write_failed_retry_s})"
         )
+
+
+def _validate(poll: PollConfig, notify: NotifyConfig) -> None:
     # poll.*_s and notify.*_s are listed explicitly: a new key there needs its own rule
     _bounded("poll.interval_s", poll.interval_s, 5, POLL_INTERVAL_MAX_S)
     _bounded("poll.verify_interval_s", poll.verify_interval_s, 1)
+    _bounded("poll.max_parallel", poll.max_parallel, 1, MAX_PARALLEL_MAX)
     if poll.verify_interval_s > poll.interval_s:
         raise ConfigError(
             f"poll.verify_interval_s ({poll.verify_interval_s}) must not exceed "
@@ -215,42 +327,22 @@ def load_config(path: str | Path) -> Config:
         if key not in _TOP_LEVEL:
             raise ConfigError(f"unknown key {key}")
 
-    for dev in ("battery", "charger"):
-        if dev not in raw:
-            raise ConfigError(f"missing required section [{dev}] (key {dev}.address)")
-
-    battery, battery_driver = _device("battery", raw["battery"])
-    charger, _ = _device("charger", raw["charger"])
-    control = _section("control", raw.get("control", {}), ControlConfig)
+    control = _control(raw.get("control", {}))
     poll = _section("poll", raw.get("poll", {}), PollConfig)
     notify = _section("notify", raw.get("notify", {}), NotifyConfig)
 
-    raw_alerts = raw.get("alerts", {})
-    if not isinstance(raw_alerts, dict):
-        raise ConfigError("alerts: expected a table")
-    alerts = {
-        name: _check_type(f"alerts.{name}", value, 0.0)
-        for name, value in raw_alerts.items()
-    }
+    alerts = _alerts("alerts", raw.get("alerts", {}))
+    devices = _devices(raw, control, alerts)
 
     db_path = raw.get("db_path", Config.db_path)
     db_path = _check_type("db_path", db_path, "")
     keep_days = _check_type("keep_days", raw.get("keep_days", Config.keep_days), 0)
     _bounded("keep_days", keep_days, 0, 36500)
 
-    if control.mode not in _MODES:
-        raise ConfigError(f"control.mode must be one of {sorted(_MODES)}, got {control.mode!r}")
-    _validate(control, poll, notify)
-    assert issubclass(battery_driver, BatteryDriver)
-    if control.allow_writes and not battery_driver.controls_charge:
-        raise ConfigError(
-            f"control.allow_writes: the {battery.driver} battery driver cannot switch charging")
-    for name, value in alerts.items():
-        _bounded(f"alerts.{name}", value)
+    _validate(poll, notify)
 
     return Config(
-        battery=battery,
-        charger=charger,
+        devices=devices,
         control=control,
         poll=poll,
         notify=notify,

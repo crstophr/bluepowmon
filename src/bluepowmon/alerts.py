@@ -39,6 +39,7 @@ class AlertEvent:
     tier: Tier
     kind: str  # "raised" | "cleared" | "repeat" | "note"
     message: str
+    device: str = ""  # name of the device it is about; "" = the service itself
 
 
 @dataclass(frozen=True)
@@ -461,9 +462,10 @@ RULES: list[Rule] = [
                     f"cells {SPREAD(v) * 1000:.0f} mV apart, highest {MAX_CELL(v):.3f} V"),
 ]
 
-# Rules that need only the charger. They run in an engine of their own, so the
-# charger's alerts never wait for the battery, nor the battery's for the charger.
-_CHARGER_KEYS = frozenset({"charger_fault", "charger_hot", "charger_silent"})
+# The rules about a charger. Every device has an engine of its own, so no device's
+# alerts wait for another. voltage_mismatch needs a reading of the battery too.
+_CHARGER_KEYS = frozenset({"charger_fault", "charger_hot", "charger_silent",
+                           "voltage_mismatch"})
 # Rules that rest on how one make of battery behaves: they run only for a driver
 # that names them in ``alert_rules``.
 OPTIONAL_RULES = frozenset({"balancing"})

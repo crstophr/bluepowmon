@@ -21,6 +21,8 @@ BUILT_IN: dict[str, dict[str, str]] = {
 DEFAULT_DRIVER = {"battery": "wattcycle", "charger": "renogy"}
 
 _BASE: dict[str, type[Driver]] = {"battery": BatteryDriver, "charger": ChargerDriver}
+# keys of a device's table that are the program's, not the driver's
+_CORE_KEYS = ("alerts", "control", "battery")
 _CONTROL_METHODS = ("read_cold_limits", "set_charge_mos")
 
 
@@ -70,6 +72,8 @@ def _check(kind: str, name: str, cls: object) -> None:
     except Exception as exc:
         raise DriverLoadError(f"{kind} driver {name!r}: bad config_type: {exc!r}") from exc
     for key, hint in hints.items():
+        if key in _CORE_KEYS:
+            raise DriverLoadError(f"{kind} driver {name!r}: config key {key} is reserved")
         if hint not in (str, int, float, bool):
             raise DriverLoadError(
                 f"{kind} driver {name!r}: config key {key} must be str, int, float or bool")

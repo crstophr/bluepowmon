@@ -6,6 +6,7 @@ to be used from a single thread.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -15,48 +16,48 @@ from bluepowmon.readings import BatteryReading, ChargerReading
 
 log = logging.getLogger(__name__)
 
-_CHARGER_COLUMNS = (
-    ("ts", "REAL PRIMARY KEY"), ("battery_voltage", "REAL NOT NULL"),
-    ("charge_current", "REAL NOT NULL"), ("controller_temp_c", "INTEGER"),
-    ("battery_temp_c", "INTEGER"), ("alternator_voltage", "REAL NOT NULL"),
-    ("alternator_current", "REAL NOT NULL"), ("pv_voltage", "REAL NOT NULL"),
-    ("pv_current", "REAL NOT NULL"), ("charging_state", "INTEGER NOT NULL"),
-    ("fault_bits", "INTEGER NOT NULL"), ("model", "TEXT NOT NULL"),
-    ("registers", "TEXT"), ("details", "TEXT"),
-)
-_CHARGER_NAMES = [name for name, _ in _CHARGER_COLUMNS]
-_CHARGER_COLS = ", ".join(_CHARGER_NAMES)  # also the ChargerReading field names
-_CHARGER_TABLE = (
-    "CREATE TABLE {if_not_exists}charger ("
-    + ", ".join(f"{name} {decl}" for name, decl in _CHARGER_COLUMNS)
-    + ");"
-)
+# Every row of a reading carries the name of its device. The defaults are the names
+# that [battery] and [charger] have, and that all rows had before 2026-12-26; with
+# them the version before that can still write to the database.
+_TABLES = {
+    "battery": """
+        device TEXT NOT NULL DEFAULT 'battery', ts REAL NOT NULL,
+        soc INTEGER NOT NULL, voltage REAL NOT NULL,
+        current REAL NOT NULL, cell_voltages TEXT NOT NULL, cell_temp_c REAL,
+        mos_temp_c REAL, pcb_temp_c REAL, remaining_ah REAL NOT NULL,
+        full_ah REAL NOT NULL, design_ah REAL NOT NULL, cycles INTEGER NOT NULL,
+        charge_mos_on INTEGER NOT NULL, discharge_mos_on INTEGER NOT NULL,
+        protections TEXT NOT NULL, faults TEXT NOT NULL, warnings TEXT NOT NULL,
+        details TEXT, PRIMARY KEY (device, ts)""",
+    "charger": """
+        device TEXT NOT NULL DEFAULT 'charger', ts REAL NOT NULL,
+        battery_voltage REAL NOT NULL, charge_current REAL NOT NULL,
+        controller_temp_c INTEGER, battery_temp_c INTEGER,
+        alternator_voltage REAL NOT NULL, alternator_current REAL NOT NULL,
+        pv_voltage REAL NOT NULL, pv_current REAL NOT NULL,
+        charging_state INTEGER NOT NULL, fault_bits INTEGER NOT NULL,
+        model TEXT NOT NULL, registers TEXT, details TEXT, PRIMARY KEY (device, ts)""",
+    "battery_hourly": """
+        device TEXT NOT NULL DEFAULT 'battery', hour INTEGER NOT NULL, n INTEGER NOT NULL,
+        soc_avg REAL, soc_min INTEGER, soc_max INTEGER,
+        voltage_avg REAL, voltage_min REAL, voltage_max REAL,
+        current_avg REAL, current_min REAL, current_max REAL,
+        cell_temp_min REAL, cell_temp_max REAL, full_ah_max REAL,
+        PRIMARY KEY (device, hour)""",
+    "charger_hourly": """
+        device TEXT NOT NULL DEFAULT 'charger', hour INTEGER NOT NULL, n INTEGER NOT NULL,
+        voltage_avg REAL, voltage_min REAL, voltage_max REAL,
+        current_avg REAL, current_max REAL, PRIMARY KEY (device, hour)""",
+}
 
-_SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS battery (
-    ts REAL PRIMARY KEY, soc INTEGER NOT NULL, voltage REAL NOT NULL,
-    current REAL NOT NULL, cell_voltages TEXT NOT NULL, cell_temp_c REAL,
-    mos_temp_c REAL, pcb_temp_c REAL, remaining_ah REAL NOT NULL,
-    full_ah REAL NOT NULL, design_ah REAL NOT NULL, cycles INTEGER NOT NULL,
-    charge_mos_on INTEGER NOT NULL, discharge_mos_on INTEGER NOT NULL,
-    protections TEXT NOT NULL, faults TEXT NOT NULL, warnings TEXT NOT NULL,
-    details TEXT
-);
+_SCHEMA = "".join(
+    f"CREATE TABLE IF NOT EXISTS {name} ({columns});\n" for name, columns in _TABLES.items()
+) + """
 -- max_full_ah() at start-up must not scan years of readings
-CREATE INDEX IF NOT EXISTS battery_full_ah ON battery (full_ah);
-{_CHARGER_TABLE.format(if_not_exists="IF NOT EXISTS ")}
-CREATE TABLE IF NOT EXISTS battery_hourly (
-    hour INTEGER PRIMARY KEY, n INTEGER NOT NULL,
-    soc_avg REAL, soc_min INTEGER, soc_max INTEGER,
-    voltage_avg REAL, voltage_min REAL, voltage_max REAL,
-    current_avg REAL, current_min REAL, current_max REAL,
-    cell_temp_min REAL, cell_temp_max REAL, full_ah_max REAL
-);
-CREATE TABLE IF NOT EXISTS charger_hourly (
-    hour INTEGER PRIMARY KEY, n INTEGER NOT NULL,
-    voltage_avg REAL, voltage_min REAL, voltage_max REAL,
-    current_avg REAL, current_max REAL
-);
+CREATE INDEX IF NOT EXISTS battery_device_full_ah ON battery (device, full_ah);
+-- prune() looks for old rows of all devices
+CREATE INDEX IF NOT EXISTS battery_ts ON battery (ts);
+CREATE INDEX IF NOT EXISTS charger_ts ON charger (ts);
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS device_settings (
     ts REAL NOT NULL, device TEXT NOT NULL, address INTEGER NOT NULL,
@@ -68,32 +69,37 @@ CREATE TABLE IF NOT EXISTS outbox (
 """
 
 
-def _add_column(db: sqlite3.Connection, table: str, column: str, decl: str) -> None:
-    """Add a column when an older database lacks it. Arguments are interpolated
-    into SQL: pass internal constants only."""
-    if not any(col[1] == column for col in db.execute(f"PRAGMA table_info({table})")):
-        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+def _columns(db: sqlite3.Connection, table: str) -> list[str]:
+    return [col[1] for col in db.execute(f"PRAGMA table_info({table})")]
 
 
-def _migrate_charger_temps(db: sqlite3.Connection) -> None:
-    """Databases made before charger temperatures could be unknown have NOT NULL
-    on those two columns; rebuild the table, keeping every row."""
-    info = db.execute("PRAGMA table_info(charger)").fetchall()
-    if not any(col[1] in ("controller_temp_c", "battery_temp_c") and col[3] for col in info):
+def _migrate(db: sqlite3.Connection) -> None:
+    """Rebuild the reading tables of a database from before readings carried a
+    device name, keeping every row. All tables or, on any failure, none."""
+    old = {t: cols for t in _TABLES if (cols := _columns(db, t)) and "device" not in cols}
+    if not old:
         return
+    log.info("converting the database to readings per device; this can take a while")
+    script = ["BEGIN;"]
+    for table, have in old.items():
+        script.append(f"ALTER TABLE {table} RENAME TO {table}_old;")
+        script.append(f"CREATE TABLE {table} ({_TABLES[table]});")
+        keep = ", ".join(c for c in _columns_of(table) if c in have)
+        script.append(f"INSERT INTO {table} ({keep}) SELECT {keep} FROM {table}_old;")
+        script.append(f"DROP TABLE {table}_old;")
     try:
-        have = {col[1] for col in info}
-        keep = ", ".join(n for n in _CHARGER_NAMES if n in have)
-        db.executescript(
-            "BEGIN; ALTER TABLE charger RENAME TO charger_old;"
-            + _CHARGER_TABLE.format(if_not_exists="")
-            + f"INSERT INTO charger ({keep}) "
-            + f"SELECT {keep} FROM charger_old; DROP TABLE charger_old; COMMIT;"
-        )
+        db.executescript("\n".join([*script, "COMMIT;"]))
     except BaseException:
         if db.in_transaction:
-            db.rollback()  # the rename must not survive a failed rebuild
+            db.rollback()  # the renames must not survive a failed rebuild
         raise
+
+
+def _columns_of(table: str) -> list[str]:
+    """Column names of a current table, from its definition."""
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute(f"CREATE TABLE {table} ({_TABLES[table]})")
+        return _columns(db, table)
 
 
 _BATTERY_COLS = (
@@ -101,6 +107,12 @@ _BATTERY_COLS = (
     "pcb_temp_c, remaining_ah, full_ah, design_ah, cycles, charge_mos_on, "
     "discharge_mos_on, protections, faults, warnings, details"
 )
+_CHARGER_NAMES = [  # also the ChargerReading field names
+    "ts", "battery_voltage", "charge_current", "controller_temp_c", "battery_temp_c",
+    "alternator_voltage", "alternator_current", "pv_voltage", "pv_current",
+    "charging_state", "fault_bits", "model", "registers", "details",
+]
+_CHARGER_COLS = ", ".join(_CHARGER_NAMES)
 
 
 def _lo(col: str) -> str:
@@ -126,11 +138,8 @@ class Store:
                 # NORMAL is safe in WAL mode (a power cut can lose the last
                 # commits, never corrupt) and avoids an fsync per commit
                 self._db.execute("PRAGMA synchronous=NORMAL")
+            _migrate(self._db)
             self._db.executescript(_SCHEMA)
-            _migrate_charger_temps(self._db)
-            _add_column(self._db, "battery", "details", "TEXT")
-            _add_column(self._db, "charger", "registers", "TEXT")
-            _add_column(self._db, "charger", "details", "TEXT")
             self._db.commit()
         except BaseException:
             self._db.close()  # release the file so it can be moved aside
@@ -141,12 +150,12 @@ class Store:
 
     # --- readings ---------------------------------------------------------
 
-    def add_battery(self, r: BatteryReading) -> None:
+    def add_battery(self, device: str, r: BatteryReading) -> None:
         self._db.execute(
-            f"INSERT OR REPLACE INTO battery ({_BATTERY_COLS}) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            f"INSERT OR REPLACE INTO battery (device, {_BATTERY_COLS}) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                r.ts, r.soc, r.voltage, r.current, json.dumps(r.cell_voltages),
+                device, r.ts, r.soc, r.voltage, r.current, json.dumps(r.cell_voltages),
                 r.cell_temp_c, r.mos_temp_c, r.pcb_temp_c, r.remaining_ah,
                 r.full_ah, r.design_ah, r.cycles, int(r.charge_mos_on),
                 int(r.discharge_mos_on), json.dumps(r.protections),
@@ -155,12 +164,12 @@ class Store:
         )
         self._db.commit()
 
-    def add_charger(self, r: ChargerReading) -> None:
+    def add_charger(self, device: str, r: ChargerReading) -> None:
         self._db.execute(
-            f"INSERT OR REPLACE INTO charger ({_CHARGER_COLS}) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            f"INSERT OR REPLACE INTO charger (device, {_CHARGER_COLS}) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                r.ts, r.battery_voltage, r.charge_current, r.controller_temp_c,
+                device, r.ts, r.battery_voltage, r.charge_current, r.controller_temp_c,
                 r.battery_temp_c, r.alternator_voltage, r.alternator_current,
                 r.pv_voltage, r.pv_current, r.charging_state, r.fault_bits,
                 r.model, json.dumps(r.registers), json.dumps(r.details),
@@ -168,9 +177,10 @@ class Store:
         )
         self._db.commit()
 
-    def latest_battery(self) -> BatteryReading | None:
+    def latest_battery(self, device: str) -> BatteryReading | None:
         row = self._db.execute(
-            f"SELECT {_BATTERY_COLS} FROM battery ORDER BY ts DESC LIMIT 1"
+            f"SELECT {_BATTERY_COLS} FROM battery WHERE device = ? ORDER BY ts DESC LIMIT 1",
+            (device,),
         ).fetchone()
         if row is None:
             return None
@@ -186,9 +196,10 @@ class Store:
             details=json.loads(row[17]) if row[17] else {},
         )
 
-    def latest_charger(self) -> ChargerReading | None:
+    def latest_charger(self, device: str) -> ChargerReading | None:
         row = self._db.execute(
-            f"SELECT {_CHARGER_COLS} FROM charger ORDER BY ts DESC LIMIT 1"
+            f"SELECT {_CHARGER_COLS} FROM charger WHERE device = ? ORDER BY ts DESC LIMIT 1",
+            (device,),
         ).fetchone()
         if row is None:
             return None
@@ -220,27 +231,32 @@ class Store:
 
     # --- queries for the alert engine -------------------------------------
 
-    def soc_at_or_before(self, ts: float, max_gap_s: float | None = None) -> int | None:
+    def soc_at_or_before(
+        self, device: str, ts: float, max_gap_s: float | None = None
+    ) -> int | None:
         """SOC of the newest reading at or before ``ts``; None if there is none,
         or (with ``max_gap_s``) if it is older than ``ts - max_gap_s``."""
         row = self._db.execute(
-            "SELECT ts, soc FROM battery WHERE ts <= ? ORDER BY ts DESC LIMIT 1", (ts,)
+            "SELECT ts, soc FROM battery WHERE device = ? AND ts <= ? "
+            "ORDER BY ts DESC LIMIT 1", (device, ts),
         ).fetchone()
         if row is None or (max_gap_s is not None and row[0] < ts - max_gap_s):
             return None
         return row[1]
 
-    def cell_temp_at_or_before(self, ts: float) -> float | None:
+    def cell_temp_at_or_before(self, device: str, ts: float) -> float | None:
         row = self._db.execute(
-            "SELECT cell_temp_c FROM battery WHERE ts <= ? ORDER BY ts DESC LIMIT 1",
-            (ts,),
+            "SELECT cell_temp_c FROM battery WHERE device = ? AND ts <= ? "
+            "ORDER BY ts DESC LIMIT 1",
+            (device, ts),
         ).fetchone()
         return None if row is None else row[0]
 
-    def max_full_ah(self) -> float | None:
+    def max_full_ah(self, device: str) -> float | None:
         row = self._db.execute(
-            "SELECT MAX(m) FROM (SELECT MAX(full_ah) AS m FROM battery "
-            "UNION ALL SELECT MAX(full_ah_max) FROM battery_hourly)"
+            "SELECT MAX(m) FROM (SELECT MAX(full_ah) AS m FROM battery WHERE device = ? "
+            "UNION ALL SELECT MAX(full_ah_max) FROM battery_hourly WHERE device = ?)",
+            (device, device),
         ).fetchone()
         return row[0]
 
@@ -293,15 +309,15 @@ class Store:
         db = self._db
         with db:  # single transaction
             db.execute(
-                "INSERT INTO battery_hourly (hour, n, soc_avg, soc_min, soc_max, "
+                "INSERT INTO battery_hourly (device, hour, n, soc_avg, soc_min, soc_max, "
                 "voltage_avg, voltage_min, voltage_max, current_avg, current_min, "
                 "current_max, cell_temp_min, cell_temp_max, full_ah_max) "
-                "SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
+                "SELECT device, CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
                 "AVG(soc), MIN(soc), MAX(soc), AVG(voltage), MIN(voltage), "
                 "MAX(voltage), AVG(current), MIN(current), MAX(current), "
                 "MIN(cell_temp_c), MAX(cell_temp_c), MAX(full_ah) "
-                "FROM battery WHERE ts < ? GROUP BY h "
-                "ON CONFLICT(hour) DO UPDATE SET "
+                "FROM battery WHERE ts < ? GROUP BY device, h "
+                "ON CONFLICT(device, hour) DO UPDATE SET "
                 f"soc_avg = {_avg('soc_avg')}, soc_min = {_lo('soc_min')}, "
                 f"soc_max = {_hi('soc_max')}, "
                 f"voltage_avg = {_avg('voltage_avg')}, "
@@ -316,13 +332,13 @@ class Store:
             )
             db.execute("DELETE FROM battery WHERE ts < ?", (cutoff,))
             db.execute(
-                "INSERT INTO charger_hourly (hour, n, voltage_avg, voltage_min, "
+                "INSERT INTO charger_hourly (device, hour, n, voltage_avg, voltage_min, "
                 "voltage_max, current_avg, current_max) "
-                "SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
+                "SELECT device, CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
                 "AVG(battery_voltage), MIN(battery_voltage), MAX(battery_voltage), "
                 "AVG(charge_current), MAX(charge_current) "
-                "FROM charger WHERE ts < ? GROUP BY h "
-                "ON CONFLICT(hour) DO UPDATE SET "
+                "FROM charger WHERE ts < ? GROUP BY device, h "
+                "ON CONFLICT(device, hour) DO UPDATE SET "
                 f"voltage_avg = {_avg('voltage_avg')}, "
                 f"voltage_min = {_lo('voltage_min')}, voltage_max = {_hi('voltage_max')}, "
                 f"current_avg = {_avg('current_avg')}, "

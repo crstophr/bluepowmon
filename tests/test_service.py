@@ -1,5 +1,4 @@
 import asyncio
-import dataclasses
 import gc
 import json
 import logging
@@ -9,11 +8,12 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from bluepowmon import cli, service
+from bluepowmon import cli, delivery, monitor
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import (
     Config,
     ControlConfig,
+    Device,
     DeviceConfig,
     NotifyConfig,
 )
@@ -66,10 +66,16 @@ def chg(volts=13.2):
 
 
 def config(mode="storage", allow_writes=True, charger=False, **notify):
+    control = ControlConfig(mode=mode, allow_writes=allow_writes)
     return Config(
-        battery=DeviceConfig("AA:BB:CC:DD:EE:01", driver="wattcycle"),
-        charger=RenogyConfig("AA:BB:CC:DD:EE:02", enabled=charger, driver="renogy"),
-        control=ControlConfig(mode=mode, allow_writes=allow_writes),
+        devices=(
+            Device("battery", "battery",
+                   DeviceConfig("AA:BB:CC:DD:EE:01", driver="wattcycle"), control),
+            Device("charger", "charger",
+                   RenogyConfig("AA:BB:CC:DD:EE:02", enabled=charger, driver="renogy"),
+                   battery="battery"),
+        ),
+        control=control,
         notify=NotifyConfig(**notify),
         db_path=":memory:",
     )
@@ -110,7 +116,7 @@ class Rig:
     """A Service wired to fakes, a recording notifier and a mock HTTP client."""
 
     def __init__(self, clock, store, cfg, battery, charger=None, notifiers=None, status=None,
-                 driver_timeout_s=service.DRIVER_TIMEOUT_S):
+                 driver_timeout_s=monitor.DRIVER_TIMEOUT_S):
         self.clock, self.store, self.battery = clock, store, battery
         self.requests = []
         self.http = mock_http(self.requests, status or (lambda req: 200))
@@ -120,10 +126,14 @@ class Rig:
         else:
             dispatcher = build_dispatcher(cfg, store, self.http, wall=clock.wall,
                                           mono=clock.mono)
-        self.svc = Service(cfg, battery, charger, store, dispatcher, mono=clock.mono,
+        drivers = {"battery": battery}
+        if charger is not None:
+            drivers["charger"] = charger
+        self.svc = Service(cfg, drivers, store, dispatcher, mono=clock.mono,
                            wall=clock.wall, sleep=self.fake_sleep, http=self.http,
                            driver_timeout_s=driver_timeout_s)
         self.sleeps = []
+        self.bat = self.svc.devices["battery"]
 
     async def fake_sleep(self, s):
         self.sleeps.append(s)
@@ -255,7 +265,7 @@ async def test_phone_app_blocks_writes_for_10_min_then_on_is_sent(clock, store):
     rig = Rig(clock, store, config(), b)
     await rig.polls(31)  # 0 .. 30 min, one poll a minute
     assert b.writes == [True] * 10
-    assert store.latest_battery().charge_mos_on is True
+    assert store.latest_battery("battery").charge_mos_on is True
     assert rig.raised("write_failed") == []
     assert [e for e in rig.rec.events if e.tier is Tier.URGENT] == []
 
@@ -275,15 +285,15 @@ async def test_cold_limits_reread_daily(clock, store):
     rig = Rig(clock, store, config(), b)
     await rig.polls(3)
     assert b.limit_reads == 1
-    assert rig.svc._controller._limits == ColdLimits(0.0, 2.0)
+    assert rig.bat.controller._limits == ColdLimits(0.0, 2.0)
     b._limits = ColdLimits(trip_c=-5.0, recover_c=-3.0)
-    clock.advance(service.LIMITS_REFRESH_S - 180)  # 2 min polled so far: 60 s short
+    clock.advance(monitor.LIMITS_REFRESH_S - 180)  # 2 min polled so far: 60 s short
     await rig.svc.poll_once()
     assert b.limit_reads == 1
     clock.advance(60)
     await rig.svc.poll_once()
     assert b.limit_reads == 2
-    assert rig.svc._controller._limits == ColdLimits(-5.0, -3.0)
+    assert rig.bat.controller._limits == ColdLimits(-5.0, -3.0)
 
 
 async def test_cold_limits_reread_failure_keeps_old_limits(clock, store):
@@ -292,13 +302,13 @@ async def test_cold_limits_reread_failure_keeps_old_limits(clock, store):
     await rig.polls(2)
     b._limit_failures = 10_000  # every further read fails
     b._limits = ColdLimits(trip_c=-5.0, recover_c=-3.0)
-    clock.advance(service.LIMITS_REFRESH_S)
+    clock.advance(monitor.LIMITS_REFRESH_S)
     await rig.svc.poll_once()
     assert b.limit_reads == 2
-    assert rig.svc._controller._limits == ColdLimits(0.0, 2.0)
+    assert rig.bat.controller._limits == ColdLimits(0.0, 2.0)
     assert b.reads == 3  # the poll carried on
     assert rig.raised("internal_error") == []
-    assert rig.svc._stage_failures.get("controller", 0) == 0
+    assert rig.bat.stages.failures.get("controller", 0) == 0
 
 
 async def test_cold_limits_reread_failure_is_retried_hourly(clock, store):
@@ -306,7 +316,7 @@ async def test_cold_limits_reread_failure_is_retried_hourly(clock, store):
     rig = Rig(clock, store, config(), b)
     await rig.polls(2)
     b._limit_failures = 10_000  # every further read fails
-    clock.advance(service.LIMITS_REFRESH_S)
+    clock.advance(monitor.LIMITS_REFRESH_S)
     await rig.svc.poll_once()
     assert b.limit_reads == 2
     await rig.polls(60)  # 59 more minutes, one poll a minute: no retry yet
@@ -314,14 +324,14 @@ async def test_cold_limits_reread_failure_is_retried_hourly(clock, store):
     clock.advance(60)  # an hour after the failed re-read
     await rig.svc.poll_once()
     assert b.limit_reads == 3
-    assert service.LIMITS_RETRY_S == 3600
+    assert monitor.LIMITS_RETRY_S == 3600
     b._limit_failures = 0
     b._limits = ColdLimits(trip_c=-5.0, recover_c=-3.0)
-    clock.advance(service.LIMITS_RETRY_S)
+    clock.advance(monitor.LIMITS_RETRY_S)
     await rig.svc.poll_once()
     assert b.limit_reads == 4
-    assert rig.svc._controller._limits == ColdLimits(-5.0, -3.0)
-    clock.advance(service.LIMITS_RETRY_S)  # good read: next one is a day later
+    assert rig.bat.controller._limits == ColdLimits(-5.0, -3.0)
+    clock.advance(monitor.LIMITS_RETRY_S)  # good read: next one is a day later
     await rig.svc.poll_once()
     assert b.limit_reads == 4
 
@@ -373,8 +383,8 @@ async def test_shutdown_and_verify_polls_unaffected(clock, store):
     await rig.svc.poll_once()
     clock.advance(15)
     seen = []
-    orig = rig.svc._engine.evaluate
-    rig.svc._engine.evaluate = lambda ctx: (seen.append(ctx), orig(ctx))[1]
+    orig = rig.bat.engine.evaluate
+    rig.bat.engine.evaluate = lambda ctx: (seen.append(ctx), orig(ctx))[1]
     await rig.svc.poll_once()  # a verify poll: fresh reading obtained, so passed on
     assert seen[-1].battery is not None and seen[-1].battery.soc == 58
 
@@ -407,14 +417,14 @@ async def test_charger_error_does_not_block_battery_logic(clock, store):
     await rig.polls(2, every=15)
     assert c.reads == 2
     assert b.writes == [False]
-    assert store.latest_battery() is not None
+    assert store.latest_battery("battery") is not None
 
 
 async def test_charger_reading_is_stored(clock, store):
     rig = Rig(clock, store, config(charger=True), FakeBattery([bat(55)]),
               charger=FakeCharger([chg()]))
     await rig.polls(1)
-    assert store.latest_charger() is not None
+    assert store.latest_charger("charger") is not None
 
 
 # --- notifications -----------------------------------------------------------
@@ -494,7 +504,7 @@ async def test_temp_rise_is_per_minute(clock, store):
     b = FakeBattery([bat(55, temp=20.0), bat(55, temp=21.0)] + [bat(55, temp=21.0)] * 5)
     rig = Rig(clock, store, config(mode="travel"), b)
     await rig.polls(2, every=120)
-    assert rig.svc._context(clock.mono(), clock.wall(), rig.svc._held_decision()) \
+    assert rig.bat._context(clock.mono(), clock.wall(), rig.bat._held_decision()) \
         .cell_temp_rise_per_min == pytest.approx(0.5)
     await rig.polls(4, every=120)
     assert rig.raised("temp_rising") == []
@@ -524,7 +534,7 @@ async def test_temp_rising_ignores_reading_15_s_ago(clock, store):
     b = FakeBattery([bat(55, temp=20.0), bat(55, temp=22.0)])
     rig = Rig(clock, store, config(mode="travel"), b)
     await rig.polls(2, every=15)
-    ctx = rig.svc._context(clock.mono(), clock.wall(), rig.svc._held_decision())
+    ctx = rig.bat._context(clock.mono(), clock.wall(), rig.bat._held_decision())
     assert ctx.cell_temp_rise_per_min is None
 
 
@@ -549,7 +559,7 @@ async def test_failing_notifier_flush_does_not_stop_poll(clock, store):
 
     b = FakeBattery([bat(61)])
     cfg = config()
-    svc = Service(cfg, b, None, store, Dispatcher(store, [Broken()], wall=clock.wall),
+    svc = Service(cfg, {"battery": b}, store, Dispatcher(store, [Broken()], wall=clock.wall),
                   mono=clock.mono, wall=clock.wall, http=mock_http([]))
     for _ in range(3):
         await svc.poll_once()
@@ -609,9 +619,7 @@ async def test_shutdown_on_gives_up_after_3_tries(clock, store):
 
 # --- run loop and systemd notify ----------------------------------------------
 
-async def test_run_uses_verify_interval_until_confirmed_and_notifies(clock, store, monkeypatch):
-    sent = []
-    monkeypatch.setattr(service, "sd_notify", lambda msg: sent.append(msg))
+async def test_loop_uses_verify_interval_until_confirmed(clock, store):
     b = FakeBattery([bat(61), bat(58)])
     rig = Rig(clock, store, config(), b)
     stop = asyncio.Event()
@@ -621,11 +629,10 @@ async def test_run_uses_verify_interval_until_confirmed_and_notifies(clock, stor
         if len(rig.sleeps) == 2:
             stop.set()
 
-    rig.svc._sleep = sleep
-    await rig.svc.run(stop)
+    rig.svc._rt.sleep = sleep
+    await rig.bat.loop(stop)
     assert rig.sleeps == [15, 60]  # verifying the off command, then normal cadence
     assert b.writes == [False]
-    assert sent == ["READY=1", "WATCHDOG=1", "WATCHDOG=1"]
 
 
 async def test_run_returns_promptly_when_stopped(clock, store):
@@ -686,7 +693,7 @@ def write_config(tmp_path, extra=""):
 def test_cli_snapshot_is_read_only(tmp_path, monkeypatch, capsys):
     b = FakeBattery([bat(61)])
     c = FakeCharger([chg()])
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (b, c))
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": b, "charger": c})
     assert cli.main(["snapshot", "--config", write_config(tmp_path)]) == 0
     assert b.writes == [] and b.limit_reads == 0
     assert b.reads == 1 and c.reads == 1
@@ -697,7 +704,8 @@ def test_cli_snapshot_is_read_only(tmp_path, monkeypatch, capsys):
 
 def test_cli_snapshot_read_failure_exits_1(tmp_path, monkeypatch):
     b = FakeBattery([DriverError("away")])
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (b, None))
+    drivers = {"battery": b, "charger": FakeCharger([chg()])}
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
     assert cli.main(["snapshot", "--config", write_config(tmp_path)]) == 1
 
 
@@ -709,14 +717,14 @@ def test_config_error_exits_78(tmp_path, capsys):
 
 
 def test_unknown_alert_key_exits_78(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (FakeBattery([bat()]), None))
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
     path = write_config(tmp_path, "[alerts]\nno_such_alert = 3.0\n")
     assert cli.main(["run", "--config", path]) == 78
     assert "no_such_alert" in capsys.readouterr().err
 
 
 def test_battery_disabled_exits_78(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (FakeBattery([bat()]), None))
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
     path = tmp_path / "config.toml"
     path.write_text(
         f'db_path = "{(tmp_path / "x.db").as_posix()}"\n'
@@ -728,7 +736,7 @@ def test_battery_disabled_exits_78(tmp_path, monkeypatch, capsys):
 
 
 def test_unopenable_database_exits_1(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (FakeBattery([bat()]), None))
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
     path = tmp_path / "config.toml"
     path.write_text(
         f'db_path = "{(tmp_path / "no" / "such" / "dir" / "x.db").as_posix()}"\n'
@@ -740,16 +748,17 @@ def test_unopenable_database_exits_1(tmp_path, monkeypatch, capsys):
 
 
 def test_build_drivers_passes_charger_device_id():
-    cfg = config(charger=True)
-    cfg = dataclasses.replace(cfg, charger=RenogyConfig(
-        "AA:BB:CC:DD:EE:02", driver="renogy", device_id=17))
-    _, charger = cli.build_drivers(cfg)
-    assert charger._device_id == 17
+    battery, charger = config(charger=True).devices
+    charger = replace(charger, config=replace(charger.config, device_id=17))
+    drivers = cli.build_drivers(replace(config(), devices=(battery, charger)))
+    assert list(drivers) == ["battery", "charger"]
+    assert drivers["charger"]._device_id == 17
 
 
 def test_cli_run_stops_and_shuts_down(tmp_path, monkeypatch):
     b = FakeBattery([bat(55, on=False)])
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (b, None))
+    drivers = {"battery": b, "charger": FakeCharger([chg()])}
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
 
     async def run_once(self, stop):
         await self.poll_once()
@@ -764,7 +773,8 @@ def test_cli_run_with_corrupt_database_starts_and_alerts(tmp_path, monkeypatch, 
     caplog.set_level(logging.INFO)
     (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
     b = FakeBattery([bat(55)])
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: (b, None))
+    drivers = {"battery": b, "charger": FakeCharger([chg()])}
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
 
     async def run_once(self, stop):
         await self.poll_once()
@@ -793,10 +803,10 @@ async def test_skipped_poll_keeps_last_decision_for_alerts(clock, store):
 @pytest.mark.parametrize("keep_days, kept", [(0, True), (7, False), (30, True)])
 async def test_keep_days_from_the_config_sets_what_is_pruned(clock, store, keep_days, kept):
     old = WALL0 - 20 * 86400
-    store.add_battery(replace(bat(33), ts=old))
+    store.add_battery("battery", replace(bat(33), ts=old))
     rig = Rig(clock, store, replace(config(), keep_days=keep_days), FakeBattery([bat(55)]))
     await rig.polls(1)
-    assert (store.soc_at_or_before(old) == 33) is kept
+    assert (store.soc_at_or_before("battery", old) == 33) is kept
 
 
 # --- internal failures ---------------------------------------------------------
@@ -835,7 +845,7 @@ def break_controller(monkeypatch):
     def boom(self, *args, **kwargs):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(service.ChargeController, "step", boom)
+    monkeypatch.setattr(monitor.ChargeController, "step", boom)
 
 
 async def test_controller_exception_raises_internal_error_after_3_polls(
@@ -878,7 +888,7 @@ async def test_internal_error_clears_when_stage_recovers(clock, store, monkeypat
 
 async def test_one_off_stage_failure_is_only_logged(clock, store, monkeypatch, caplog):
     rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
-    real = service.ChargeController.step
+    real = monitor.ChargeController.step
     calls = {"n": 0}
 
     def flaky(self, *args, **kwargs):
@@ -887,7 +897,7 @@ async def test_one_off_stage_failure_is_only_logged(clock, store, monkeypatch, c
             raise RuntimeError("once")
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(service.ChargeController, "step", flaky)
+    monkeypatch.setattr(monitor.ChargeController, "step", flaky)
     await rig.polls(8)
     assert internal(rig) == []
     assert "controller failed" in caplog.text
@@ -905,7 +915,7 @@ async def test_alert_reaches_notifier_when_store_is_broken(clock, store):
     assert soc.tier is Tier.URGENT
     assert store.outbox_pending() == []  # it never reached the outbox: sent directly
     assert [e.kind for e in internal(rig)] == ["raised"]
-    assert all(e.key != "soc_urgent" for e in rig.svc._unqueued)  # delivered: not kept
+    assert all(e.key != "soc_urgent" for e in rig.svc.delivery._unqueued)  # delivered: not kept
 
 
 def refuse(rig, key):
@@ -925,11 +935,11 @@ async def test_unqueued_events_are_queued_when_store_recovers(clock, store):
     await rig.polls(1)
     refuse(rig, "soc_urgent")  # the direct send fails: the event must be kept
     note = AlertEvent(wall=WALL0, key="a_note", tier=Tier.INFO, kind="note", message="n")
-    rig.svc._unqueued = [note]  # INFO: never sent directly, always kept
+    rig.svc.delivery._unqueued = [note]  # INFO: never sent directly, always kept
     spy.broken = True
     clock.advance(60)
     await rig.svc.poll_once()  # soc_urgent raised; enqueue fails; direct send refused
-    held = [(e.key, e.kind) for e in rig.svc._unqueued]
+    held = [(e.key, e.kind) for e in rig.svc.delivery._unqueued]
     assert held[0] == ("a_note", "note")
     assert ("soc_urgent", "raised") in held
     assert ("soc_low", "raised") in held  # over the one-per-poll budget: kept
@@ -941,7 +951,7 @@ async def test_unqueued_events_are_queued_when_store_recovers(clock, store):
     clock.advance(60)
     await rig.svc.poll_once()
     assert [(q["key"], q["kind"]) for q in queued] == held  # queued once each, in order
-    assert rig.svc._unqueued == []
+    assert rig.svc.delivery._unqueued == []
     assert store.outbox_pending() == []  # and delivered by the flush
 
 
@@ -953,7 +963,7 @@ async def test_event_sent_directly_is_not_delivered_again_after_recovery(clock, 
     clock.advance(60)
     await rig.svc.poll_once()  # soc_urgent raised and sent directly
     assert len(rig.raised("soc_urgent")) == 1
-    assert [e.key for e in rig.svc._unqueued] == ["soc_low"]  # over the budget: kept
+    assert [e.key for e in rig.svc.delivery._unqueued] == ["soc_low"]  # over the budget: kept
     spy.broken = False
     await rig.polls(4)
     assert len(rig.raised("soc_urgent")) == 1
@@ -968,7 +978,7 @@ async def test_internal_error_sent_directly_is_not_kept(clock, store, monkeypatc
     spy.broken = True
     await rig.polls(4)
     assert [e.kind for e in internal(rig)] == ["raised"]
-    assert all(e.key != "internal_error" for e in rig.svc._unqueued)
+    assert all(e.key != "internal_error" for e in rig.svc.delivery._unqueued)
     spy.broken = False
     await rig.polls(2)
     assert [e.kind for e in internal(rig)] == ["raised"]  # not delivered a second time
@@ -979,11 +989,11 @@ async def test_unqueued_events_are_capped(clock, store):
     rig = Rig(clock, spy, config(mode="travel"), FakeBattery([bat(55)]))
     old = [AlertEvent(wall=WALL0, key=f"k{i}", tier=Tier.INFO, kind="note", message="x")
            for i in range(250)]
-    rig.svc._unqueued = list(old)
+    rig.svc.delivery._unqueued = list(old)
     spy.broken = True
     await rig.svc.poll_once()
-    assert len(rig.svc._unqueued) == service.UNQUEUED_MAX == 200
-    assert rig.svc._unqueued[0].key == "k50"  # oldest dropped
+    assert len(rig.svc.delivery._unqueued) == delivery.UNQUEUED_MAX == 200
+    assert rig.svc.delivery._unqueued[0].key == "k50"  # oldest dropped
 
 
 def _ev(key, tier):
@@ -994,19 +1004,19 @@ async def test_one_direct_send_per_poll_urgent_first_then_oldest(clock, store):
     spy = SpyStore(store)
     rig = Rig(clock, spy, config(), FakeBattery([bat(55)]))
     await rig.polls(1)
-    assert service.DIRECT_SENDS_PER_POLL == 1
+    assert delivery.DIRECT_SENDS_PER_ROUND == 1
     w1, note, u1 = _ev("w1", Tier.WARNING), _ev("note", Tier.INFO), _ev("u1", Tier.URGENT)
     w2, u2 = _ev("w2", Tier.WARNING), _ev("u2", Tier.URGENT)
-    rig.svc._unqueued = [w1, note, u1, w2, u2]  # held from earlier polls: eligible
+    rig.svc.delivery._unqueued = [w1, note, u1, w2, u2]  # held from earlier polls: eligible
     spy.broken = True
     sent = []
-    real = rig.svc._dispatcher.send_now
+    real = rig.svc.delivery._dispatcher.send_now
 
     async def send_now(event):
         sent.append(event.key)
         return await real(event)
 
-    rig.svc._dispatcher.send_now = send_now
+    rig.svc.delivery._dispatcher.send_now = send_now
     expected = [
         ["u1"],
         ["u1", "u2"],
@@ -1021,7 +1031,7 @@ async def test_one_direct_send_per_poll_urgent_first_then_oldest(clock, store):
         clock.advance(60)
         await rig.svc.poll_once()
         assert sent == want
-    assert [e.key for e in rig.svc._unqueued] == ["note"]
+    assert [e.key for e in rig.svc.delivery._unqueued] == ["note"]
 
 
 async def test_refused_direct_send_is_retried_next_poll(clock, store):
@@ -1029,18 +1039,18 @@ async def test_refused_direct_send_is_retried_next_poll(clock, store):
     rig = Rig(clock, spy, config(), FakeBattery([bat(55)]))
     await rig.polls(1)
     u1, w1 = _ev("u1", Tier.URGENT), _ev("w1", Tier.WARNING)
-    rig.svc._unqueued = [u1, w1]
+    rig.svc.delivery._unqueued = [u1, w1]
     refuse(rig, "u1")
     spy.broken = True
     clock.advance(60)
     await rig.svc.poll_once()
     assert [e.key for e in rig.rec.events] == ["u1"]  # refused: w1 waits its turn
-    assert [e.key for e in rig.svc._unqueued] == ["u1", "w1"]
+    assert [e.key for e in rig.svc.delivery._unqueued] == ["u1", "w1"]
     rig.rec.send = Recorder.send.__get__(rig.rec)
     clock.advance(60)
     await rig.svc.poll_once()
     assert [e.key for e in rig.rec.events] == ["u1", "u1"]
-    assert [e.key for e in rig.svc._unqueued] == ["w1"]
+    assert [e.key for e in rig.svc.delivery._unqueued] == ["w1"]
 
 
 async def test_events_are_queued_before_alert_state_is_saved(clock, store):
@@ -1089,11 +1099,11 @@ def timed_rig(clock, store, cfg, battery, charger=None):
 
 
 def test_driver_timeout_default_and_keyword(clock, store):
-    assert service.DRIVER_TIMEOUT_S == 45.0
-    svc = Service(config(), FakeBattery([bat()]), None, store,
+    assert monitor.DRIVER_TIMEOUT_S == 45.0
+    svc = Service(config(), {"battery": FakeBattery([bat()])}, store,
                   Dispatcher(store, [], wall=clock.wall), mono=clock.mono,
                   wall=clock.wall, driver_timeout_s=1.5)
-    assert svc._driver_timeout_s == 1.5
+    assert svc._rt.driver_timeout_s == 1.5
 
 
 async def test_hung_battery_read_times_out_and_poll_continues(clock, store):
@@ -1107,11 +1117,11 @@ async def test_hung_battery_read_times_out_and_poll_continues(clock, store):
         await rig.svc.poll_once()  # returns despite the hung battery read
         assert hang.calls == 1
         assert c.reads == 1  # the charger is still read
-        assert store.latest_battery() is None
+        assert store.latest_battery("battery") is None
         b.read = real_read
         clock.advance(60)
         await rig.svc.poll_once()
-        assert store.latest_battery() is not None
+        assert store.latest_battery("battery") is not None
         await hang.settle()
 
     await asyncio.wait_for(body(), 2)
@@ -1126,12 +1136,12 @@ async def test_hung_cold_limits_read_times_out_and_is_retried(clock, store):
         b.read_cold_limits = hang
         await rig.svc.poll_once()
         assert hang.calls == 1
-        assert rig.svc._controller is None
-        assert store.latest_battery() is not None  # the reading is still stored
+        assert rig.bat.controller is None
+        assert store.latest_battery("battery") is not None  # the reading is still stored
         b.read_cold_limits = real_limits
         clock.advance(60)
         await rig.svc.poll_once()
-        assert rig.svc._controller is not None
+        assert rig.bat.controller is not None
         await hang.settle()
 
     await asyncio.wait_for(body(), 2)
@@ -1147,7 +1157,7 @@ async def test_hung_charger_read_does_not_block_battery_logic(clock, store):
         await rig.polls(2, every=15)
         assert hang.calls == 2
         assert b.writes == [False]
-        assert store.latest_battery() is not None
+        assert store.latest_battery("battery") is not None
         await hang.settle()
 
     await asyncio.wait_for(body(), 2)
@@ -1186,8 +1196,8 @@ async def test_hung_shutdown_write_gives_up(clock, store):
         hang = Hang()
         b.set_charge_mos = hang
         await rig.svc.shutdown()
-        assert hang.calls == service.SHUTDOWN_WRITE_ATTEMPTS
-        assert rig.sleeps == [service.SHUTDOWN_RETRY_S] * (service.SHUTDOWN_WRITE_ATTEMPTS - 1)
+        assert hang.calls == monitor.SHUTDOWN_WRITE_ATTEMPTS
+        assert rig.sleeps == [monitor.SHUTDOWN_RETRY_S] * (monitor.SHUTDOWN_WRITE_ATTEMPTS - 1)
         assert rig.http.is_closed
         await hang.settle()
 
@@ -1202,10 +1212,10 @@ async def test_hung_cleanup_does_not_block(clock, store):
         loop = asyncio.get_running_loop()
         started = loop.time()
         with pytest.raises(DriverError, match=r"timed out after 0\.05 s"):
-            await rig.svc._bounded(hang())
+            await rig.bat._bounded(hang())
         assert loop.time() - started < 1.0
         await rig.svc.poll_once()  # the loop carries on meanwhile
-        assert store.latest_battery() is not None
+        assert store.latest_battery("battery") is not None
         await hang.settle()  # now let the abandoned cleanup finish
 
     await asyncio.wait_for(body(), 2)
@@ -1223,16 +1233,16 @@ async def test_abandoned_call_is_not_garbage_collected(clock, store, caplog):
     async def body():
         rig = timed_rig(clock, store, config(), FakeBattery([bat()]))
         with pytest.raises(DriverError):
-            await rig.svc._bounded(hung_private())
+            await rig.bat._bounded(hung_private())
         for _ in range(3):
             await asyncio.sleep(0)  # let the cancellation reach the finally: block
         gc.collect()
         assert "destroyed but it is pending" not in caplog.text
-        [task] = rig.svc._abandoned
+        [task] = rig.bat._abandoned
         task.cancel()  # interrupt the hung cleanup so nothing is left pending
         for _ in range(3):
             await asyncio.sleep(0)
-        assert rig.svc._abandoned == set()
+        assert rig.bat._abandoned == set()
 
     caplog.set_level(logging.ERROR, logger="asyncio")
     await asyncio.wait_for(body(), 2)
@@ -1242,7 +1252,7 @@ async def test_cancelling_caller_of_bounded_cancels_driver_call(clock, store):
     async def body():
         rig = Rig(clock, store, config(), FakeBattery([bat()]))  # 45 s limit: no timeout
         hang = Hang()
-        caller = asyncio.ensure_future(rig.svc._bounded(hang()))
+        caller = asyncio.ensure_future(rig.bat._bounded(hang()))
         for _ in range(3):
             await asyncio.sleep(0)
         assert hang.calls == 1
@@ -1259,7 +1269,7 @@ async def test_cancelling_caller_of_bounded_cancels_driver_call(clock, store):
 
 async def test_soc_falling_not_raised_after_long_gap(clock, store):
     old = replace(bat(soc=60, on=False), ts=WALL0 - 30 * 86400)
-    store.add_battery(old)
+    store.add_battery("battery", old)
     rig = Rig(clock, store, config(mode="storage"), FakeBattery([bat(soc=55, on=False)]))
     await rig.polls(3)
     assert rig.raised("soc_falling") == []
@@ -1271,11 +1281,11 @@ async def test_max_full_ah_queried_once(clock, store):
     rig = Rig(clock, spy, config(), battery)
     await rig.polls(5)
     assert spy.calls["max_full_ah"] == 1
-    assert rig.svc._max_full_ah == 100.0
+    assert rig.bat._max_full_ah == 100.0
     await rig.polls(1)
     assert spy.calls["max_full_ah"] == 1
-    assert rig.svc._max_full_ah == 104.0
-    assert rig.svc._context(clock.mono(), clock.wall(), service.NO_DECISION).max_full_ah == 104.0
+    assert rig.bat._max_full_ah == 104.0
+    assert rig.bat._context(clock.mono(), clock.wall(), monitor.NO_DECISION).max_full_ah == 104.0
 
 
 # --- Task 8: stuck alerts fail the dead-man check -----------------------------
@@ -1337,7 +1347,7 @@ async def test_deadman_fail_after_permanent_drop_until_fail_after_passes(clock, 
     rig = Rig(clock, store, cfg, FakeBattery([bat(10)]), notifiers="real",
               status=lambda req: 200 if str(req.url).startswith(DEADMAN) else ntfy["status"])
     await rig.polls(2)  # soc_urgent raised at t=60 and dropped with 403
-    assert rig.svc._dispatcher.last_drop_at == clock.mono()
+    assert rig.svc.delivery._dispatcher.last_drop_at == clock.mono()
     assert store.outbox_count() == 0  # the outbox is empty: backlog alone would not fail
     assert _deadman_urls(rig) == [DEADMAN]  # t=0 ping came before the drop
     ntfy["status"] = 200
@@ -1370,7 +1380,7 @@ async def test_deadman_fail_when_non_info_event_held_unqueued(clock, store):
     rig = Rig(clock, spy, config(mode="travel", deadman_url=DEADMAN), FakeBattery([bat(10)]))
     _hold_unqueued(rig, spy)
     await rig.polls(60)  # 0 .. 3540 s: held for less than an hour
-    assert any(e.key == "soc_urgent" for e in rig.svc._unqueued)
+    assert any(e.key == "soc_urgent" for e in rig.svc.delivery._unqueued)
     assert set(_deadman_urls(rig)) == {DEADMAN}
     rig.requests.clear()
     clock.advance(60)
@@ -1381,7 +1391,7 @@ async def test_deadman_fail_when_non_info_event_held_unqueued(clock, store):
     rig.requests.clear()
     clock.advance(60)
     await rig.polls(6)
-    assert rig.svc._unqueued == []
+    assert rig.svc.delivery._unqueued == []
     assert _deadman_urls(rig)[-1] == DEADMAN
 
 
@@ -1389,10 +1399,10 @@ async def test_deadman_held_info_events_do_not_fail(clock, store):
     spy = SpyStore(store)
     rig = Rig(clock, spy, config(deadman_url=DEADMAN), FakeBattery([bat(55)]))
     note = AlertEvent(wall=WALL0, key="a_note", tier=Tier.INFO, kind="note", message="n")
-    rig.svc._unqueued = [note]
+    rig.svc.delivery._unqueued = [note]
     spy.broken = True
     await rig.polls(80)
-    assert any(e.key == "a_note" for e in rig.svc._unqueued)
+    assert any(e.key == "a_note" for e in rig.svc.delivery._unqueued)
     assert set(_deadman_urls(rig)) == {DEADMAN}
 
 
@@ -1402,7 +1412,7 @@ async def test_deadman_held_unqueued_ignored_when_suffix_empty(clock, store):
     rig = Rig(clock, spy, cfg, FakeBattery([bat(10)]))
     _hold_unqueued(rig, spy)
     await rig.polls(80)
-    assert any(e.key == "soc_urgent" for e in rig.svc._unqueued)
+    assert any(e.key == "soc_urgent" for e in rig.svc.delivery._unqueued)
     assert set(_deadman_urls(rig)) == {DEADMAN}
 
 
@@ -1414,7 +1424,7 @@ async def test_alerts_still_run_when_history_read_fails(clock, store, caplog):
     rig = Rig(clock, store, config(mode="travel"), FakeBattery([bat(10)]))
     await rig.polls(2)  # soc_urgent has a 60 s hold
     assert len(rig.raised("soc_urgent")) == 1
-    assert rig.svc._stage_failures.get("alerts") == 0
+    assert rig.bat.stages.failures.get("alerts") == 0
     assert "SoC of 24 h ago" in caplog.text
 
 
@@ -1434,10 +1444,10 @@ async def test_settings_read_at_start_and_daily(clock, store):
     clock.advance(3600)
     await rig.svc.poll_once()
     assert b.settings_reads == 1 and c.settings_reads == 1
-    clock.advance(service.SETTINGS_REFRESH_S - 3600)
+    clock.advance(monitor.SETTINGS_REFRESH_S - 3600)
     await rig.svc.poll_once()
     assert b.settings_reads == 2 and c.settings_reads == 2
-    assert service.SETTINGS_REFRESH_S == 86400 and service.SETTINGS_RETRY_S == 3600
+    assert monitor.SETTINGS_REFRESH_S == 86400 and monitor.SETTINGS_RETRY_S == 3600
 
 
 async def test_settings_not_read_from_disabled_charger(clock, store):
@@ -1486,7 +1496,8 @@ async def test_failing_settings_read_does_not_delay_control_in_that_poll(clock, 
     await rig.polls(1)
     assert b.settings_reads == 1 and c.settings_reads == 1
     assert b.writes == [False]  # the controller sent in the same poll
-    assert store.latest_battery() is not None and store.latest_charger() is not None
+    assert store.latest_battery("battery") is not None
+    assert store.latest_charger("charger") is not None
     assert internal(rig) == []
 
 
@@ -1499,7 +1510,7 @@ async def test_hung_settings_read_does_not_delay_control_in_that_poll(clock, sto
         await rig.svc.poll_once()
         assert hang.calls == 1
         assert b.writes == [False]
-        assert store.latest_battery() is not None
+        assert store.latest_battery("battery") is not None
         assert internal(rig) == []
         await hang.settle()
 
@@ -1518,7 +1529,7 @@ async def test_changed_setting_raises_info_note(clock, store):
     rig = Rig(clock, store, config(), b)
     await rig.polls(1)
     b.settings = {**b.settings, 70: b"\x99\x98"}
-    clock.advance(service.SETTINGS_REFRESH_S)
+    clock.advance(monitor.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     [note] = settings_notes(rig)
     assert note.tier is Tier.INFO and note.kind == "note"
@@ -1544,14 +1555,14 @@ async def test_charger_clock_change_is_not_a_settings_change(clock, store):
     block = bytearray(c.settings[0xE001])
     block[33 * 2:39 * 2] = bytes(range(100, 112))
     c.settings = {**c.settings, 0xE001: bytes(block)}
-    clock.advance(service.SETTINGS_REFRESH_S)
+    clock.advance(monitor.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     assert settings_notes(rig) == []
     stored = store.latest_settings("charger")[0xE001]
     assert stored == block.hex()  # stored as read
     block[33 * 2 - 1] += 1  # just outside the clock
     c.settings = {**c.settings, 0xE001: bytes(block)}
-    clock.advance(service.SETTINGS_REFRESH_S)
+    clock.advance(monitor.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     [note] = settings_notes(rig)
     assert note.message == "charger setting 0xe001 changed"
@@ -1564,7 +1575,7 @@ async def test_unwatched_change_is_stored_without_note(clock, store):
     await rig.polls(1)
     b.settings = {**b.settings, 50: b"\x50\x51", 30: b"\x30", 146: b"\x92"}
     c.settings = {**c.settings, 0x001F: b"\x00\x09" * 9}
-    clock.advance(service.SETTINGS_REFRESH_S)
+    clock.advance(monitor.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     assert settings_notes(rig) == []
     assert store.latest_settings("battery")[50] == "5051"
@@ -1580,7 +1591,7 @@ async def test_settings_failure_does_not_block_control_or_count(clock, store):
     assert b.writes == [False]  # the controller stepped (61 % in storage: charge off)
     assert internal(rig) == []
     assert store.latest_settings("battery") == {}
-    clock.advance(service.SETTINGS_RETRY_S - 4 * 60 - 1)
+    clock.advance(monitor.SETTINGS_RETRY_S - 4 * 60 - 1)
     await rig.svc.poll_once()
     assert b.settings_reads == 1
     clock.advance(1)
@@ -1596,7 +1607,7 @@ async def test_charger_settings_failure_does_not_stop_battery_settings(clock, st
     assert store.latest_settings("battery") != {}
     assert store.latest_settings("charger") == {}
     assert c.reads == 1
-    clock.advance(service.SETTINGS_RETRY_S)
+    clock.advance(monitor.SETTINGS_RETRY_S)
     await rig.svc.poll_once()
     assert c.settings_reads == 2 and b.settings_reads == 1
     assert store.latest_settings("charger") != {}
@@ -1612,11 +1623,11 @@ async def test_settings_store_failure_is_logged_and_retried(clock, store, caplog
 
     store.add_settings = broken
     await rig.polls(1)
-    assert b.writes == [False] and store.latest_battery() is not None
+    assert b.writes == [False] and store.latest_battery("battery") is not None
     assert internal(rig) == []
     assert "settings" in caplog.text
     store.add_settings = real
-    clock.advance(service.SETTINGS_RETRY_S)
+    clock.advance(monitor.SETTINGS_RETRY_S)
     await rig.svc.poll_once()
     assert b.settings_reads == 2
     assert store.latest_settings("battery") != {}
