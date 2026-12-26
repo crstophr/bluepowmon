@@ -42,6 +42,7 @@ from bluepowmon.drivers import (
     check_cold_limits,
 )
 from bluepowmon.readings import BatteryReading, ColdLimits
+from bluepowmon.settings import Setting, Value
 
 __all__ = [
     "BATTERY_SETTINGS_DPS",
@@ -53,10 +54,12 @@ __all__ = [
     "DriverError",
     "WattcycleBattery",
     "WriteRejected",
+    "build_write",
     "decode_battery_settings",
     "dp_read_frame",
     "parse_cold_limits",
     "to_reading",
+    "write_ack",
 ]
 
 log = logging.getLogger(__name__)
@@ -69,7 +72,8 @@ T = TypeVar("T")
 # stays its own call.
 BATTERY_SETTINGS_DPS = (1, 30, 50, 70, 146)
 
-# The only frames this service ever writes to the battery.
+# The only writes to the battery are the two Charge MOS frames below, which the
+# controller sends, and the settings listed in _SETTINGS, on request.
 CHARGE_MOS_OFF = bytes.fromhex("1e 00 01 06 00 82 00 01 00 1e b2 0d")
 CHARGE_MOS_ON = bytes.fromhex("1e 00 01 06 00 82 00 01 01 de 73 0d")
 WRITE_ACK = bytes.fromhex("7e 00 01 06 00 82 00 00 5a ef 0d")
@@ -78,6 +82,7 @@ WRITE_ACK = bytes.fromhex("7e 00 01 06 00 82 00 00 5a ef 0d")
 CURRENT_SIGN = 1
 
 _FRAME_HEAD = 0x1E
+_FUNC_WRITE = 0x06
 _COLD_LIMITS_DP = 1
 _COLD_LIMITS_READ = bytes.fromhex("1e 00 01 03 00 01 00 00 9a d4 0d")
 _CHARGE_MOS_BIT = 0x02
@@ -86,12 +91,105 @@ _TEMP_MIN_C, _TEMP_MAX_C = -40.0, 100.0
 _ITEM_SIZE = 12  # six big-endian uint16 values per DP1 item
 _CHARGE_LOW_TEMP_ITEM = 1
 
+# --- writable settings ----------------------------------------------------------
+# The ranges end at the factory value on the dangerous side: protection can be
+# made stricter here, never looser.
+
+_SETTINGS = (
+    Setting(key="charge_voltage_limit", title="Charge voltage limit", kind="number",
+            unit="V", lo=13.8, hi=14.6, step=0.1),
+    Setting(key="charge_current_limit", title="Charge current limit", kind="number",
+            unit="A", lo=10, hi=210, step=1),
+    Setting(key="discharge_current_limit", title="Discharge current limit", kind="number",
+            unit="A", lo=10, hi=210, step=1),
+    Setting(key="discharge_cutoff_voltage", title="Discharge cut-off voltage",
+            kind="number", unit="V", lo=10.0, hi=12.0, step=0.1),
+    Setting(key="charge_high_temp", title="Charge high temperature limit", kind="number",
+            unit="C", lo=40, hi=55, step=1),
+    Setting(key="charge_low_temp", title="Charge low temperature limit", kind="number",
+            unit="C", lo=0, hi=10, step=1),
+    Setting(key="discharge_high_temp", title="Discharge high temperature limit",
+            kind="number", unit="C", lo=45, hi=60, step=1),
+    Setting(key="discharge_low_temp", title="Discharge low temperature limit",
+            kind="number", unit="C", lo=-20, hi=5, step=1),
+    Setting(key="sleep_timeout", title="Sleep timeout", kind="number",
+            unit="min", lo=5, hi=60, step=1),
+    Setting(key="parallel_mode", title="Parallel mode", kind="switch",
+            warning="Writes several protection voltages; it also resets the charge "
+                    "voltage limit to 14.6 V."),
+    Setting(key="discharge", title="Discharge", kind="switch", live=True,
+            warning="Off cuts power to everything on the battery, including the charger "
+                    "and possibly this Pi; after that only the phone app can restore it."),
+)
+
+# setting key -> data point; how the value is encoded is in _writes
+_SETTING_DPS = {
+    "charge_voltage_limit": 77,
+    "charge_current_limit": 84,
+    "discharge_current_limit": 86,
+    "discharge_cutoff_voltage": 80,
+    "charge_high_temp": 2,
+    "charge_low_temp": 4,
+    "discharge_high_temp": 6,
+    "discharge_low_temp": 8,
+    "sleep_timeout": 56,
+}
+_DISCHARGE_MOS_DP = 131
+# Parallel Mode is not a switch on the battery: the app writes these fixed values
+# (cell over-voltage and recovery in mV, pack over-voltage and recovery in V x 100),
+# in this order.
+_PARALLEL_ON = ((71, 3650), (72, 3540), (77, 1460))
+_PARALLEL_OFF = ((71, 3650), (72, 3350), (77, 1460), (78, 1340))
+_CHARGE_CURRENT_FLAG, _DISCHARGE_CURRENT_FLAG = 0x4000, 0xC000
+_CURRENT_MASK = 0x3FFF  # DP 70 reads the current limits back under the same flags
+
+# DP 1 holds these in order, one item each
+_DP1_TEMP_KEYS = (
+    "charge_high_temp", "charge_low_temp", "discharge_high_temp", "discharge_low_temp"
+)
+_HIGH_TRIPS = frozenset({"charge_high_temp", "discharge_high_temp"})  # above recover
+_LOW_TRIPS = frozenset({"charge_low_temp", "discharge_low_temp"})  # at or below recover
+_CUTOFF = "discharge_cutoff_voltage"  # below recover
+
+
+def _writes(key: str, value: Value) -> list[tuple[int, bytes]]:
+    """The (data point, payload) writes that set ``key`` to a parsed value."""
+    if key == "parallel_mode":
+        return [(dp, struct.pack(">H", v))
+                for dp, v in (_PARALLEL_ON if value else _PARALLEL_OFF)]
+    if key == "discharge":
+        return [(_DISCHARGE_MOS_DP, bytes([1 if value else 0]))]
+    if key in ("charge_voltage_limit", _CUTOFF):
+        word = round(value * 100)
+    elif key == "charge_current_limit":
+        word = int(value) | _CHARGE_CURRENT_FLAG
+    elif key == "discharge_current_limit":
+        word = int(value) | _DISCHARGE_CURRENT_FLAG
+    elif key == "sleep_timeout":
+        word = int(value)
+    else:  # temperatures
+        word = round(value * 10) + 2730
+    return [(_SETTING_DPS[key], struct.pack(">H", word))]
+
 
 def dp_read_frame(dp: int) -> bytes:
     """Function 0x03 read of one data point: the layout of _COLD_LIMITS_READ
     (head 0x1E, version 0, address 1, DP and a zero length big-endian, the
     library's CRC big-endian, tail 0x0D)."""
     body = struct.pack(">BBBBHH", _FRAME_HEAD, 0x00, 0x01, FUNC_READ, dp, 0)
+    return body + struct.pack(">H", modbus_crc16(body)) + bytes([FRAME_TAIL])
+
+
+def build_write(dp: int, payload: bytes) -> bytes:
+    """Function 0x06 write of one data point (docs/app-commands.md, section 1)."""
+    body = struct.pack(">BBBBHH", _FRAME_HEAD, 0x00, 0x01, _FUNC_WRITE, dp, len(payload))
+    body += payload
+    return body + struct.pack(">H", modbus_crc16(body)) + bytes([FRAME_TAIL])
+
+
+def write_ack(dp: int) -> bytes:
+    """The acknowledgement of a write to dp: the same for any value written."""
+    body = struct.pack(">BBBBHH", FRAME_HEAD, 0x00, 0x01, _FUNC_WRITE, dp, 0)
     return body + struct.pack(">H", modbus_crc16(body)) + bytes([FRAME_TAIL])
 
 
@@ -183,11 +281,25 @@ def _payload(reply: bytes | None, func: int, dp: int) -> bytes:
     return reply[8 : 8 + data_len]
 
 
+async def _send_write(client: Any, frame: bytes, ack: bytes, what: str) -> None:
+    """Send one write frame, once, and require its exact acknowledgement."""
+    reply = await client.send_command(frame)
+    if reply == ack:
+        return
+    if _well_formed(reply):
+        raise WriteRejected(f"{what} write rejected: {reply.hex(' ')}")
+    raise DriverError(f"{what} write not acknowledged")
+
+
 class WattcycleBattery(BatteryDriver):
     controls_charge = True
     # DP 1 temperature and DP 70 voltage protection; DP 50 carries live values
     watched_settings = frozenset({1, 70})
     alert_rules = frozenset({"balancing"})  # its board warms against the MOS sensor
+    settings = _SETTINGS
+    # DP 146 text after the firmware: the identity string and anything after it
+    # (a reply is too short to hold more parts than this)
+    private_labels = frozenset({"identity", *(f"product info {n}" for n in range(3, 129))})
 
     @classmethod
     def from_config(cls, cfg: DeviceConfig, find: Find) -> WattcycleBattery:
@@ -273,12 +385,70 @@ class WattcycleBattery(BatteryDriver):
         frame = CHARGE_MOS_ON if on else CHARGE_MOS_OFF
 
         async def work(client: Any) -> None:
-            reply = await client.send_command(frame)
-            if reply == WRITE_ACK:
-                return
-            if _well_formed(reply):
-                raise WriteRejected(f"Charge MOS write rejected: {reply.hex(' ')}")
-            raise DriverError("Charge MOS write not acknowledged")
+            await _send_write(client, frame, WRITE_ACK, "Charge MOS")
+
+        await self._session(work)
+
+    def setting_values(
+        self, raw: Mapping[int, bytes], reading: Any = None
+    ) -> dict[str, Value]:
+        out: dict[str, Value] = {}
+        dp1 = raw.get(1, b"")
+        for n, key in enumerate(_DP1_TEMP_KEYS):
+            off = n * _ITEM_SIZE
+            if off + _ITEM_SIZE <= len(dp1):
+                out[key] = (_word(dp1, off) - 2730) / 10
+                out[f"{key}_recover"] = (_word(dp1, off + 6) - 2730) / 10
+        dp70 = raw.get(70, b"")
+        if len(dp70) >= 8:  # cell over-voltage recovery, in mV
+            out["parallel_mode"] = _word(dp70, 6) == dict(_PARALLEL_ON)[72]
+        for key, off in (("charge_voltage_limit", 30), (_CUTOFF, 45),
+                         (f"{_CUTOFF}_recover", 51)):
+            if off + 2 <= len(dp70):
+                out[key] = _word(dp70, off) / 100
+        for key, off in (("charge_current_limit", 66), ("discharge_current_limit", 75)):
+            if off + 2 <= len(dp70):
+                out[key] = (_word(dp70, off) & _CURRENT_MASK) / 10
+        dp50 = raw.get(50, b"")
+        if len(dp50) >= 33:
+            out["sleep_timeout"] = _word(dp50, 31)
+        if reading is not None:
+            out["discharge"] = reading.discharge_mos_on
+        return out
+
+    def check_setting(self, key: str, value: Value, current: Mapping[str, Value]) -> None:
+        if key not in _HIGH_TRIPS and key not in _LOW_TRIPS and key != _CUTOFF:
+            return
+        setting = next(s for s in _SETTINGS if s.key == key)
+        recover = current.get(f"{key}_recover")
+        if recover is None:
+            raise ValueError(f"{key}: present recover value is not known")
+        if key in _HIGH_TRIPS:
+            ok, rule = value > recover, "above"
+        elif key in _LOW_TRIPS:
+            ok, rule = value <= recover, "at or below"
+        else:
+            ok, rule = value < recover, "below"
+        if not ok:
+            raise ValueError(
+                f"{key}: must be {rule} its recover value of {setting.show(recover)}, "
+                f"got {setting.show(value)}"
+            )
+
+    async def write_setting(self, key: str, value: Value) -> None:
+        setting = next((s for s in _SETTINGS if s.key == key), None)
+        if setting is None:
+            raise DriverError(f"battery has no setting {key!r}")
+        try:  # nothing outside the declared range reaches the battery
+            writes = _writes(key, setting.parse(value))
+        except ValueError as exc:
+            raise DriverError(str(exc)) from exc
+
+        async def work(client: Any) -> None:
+            for dp, payload in writes:
+                await _send_write(
+                    client, build_write(dp, payload), write_ack(dp), f"{key} (DP {dp})"
+                )
 
         await self._session(work)
 

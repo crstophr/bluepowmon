@@ -11,8 +11,11 @@ from bluepowmon.drivers.wattcycle import (
     DriverError,
     WattcycleBattery,
     WriteRejected,
+    build_write,
+    decode_battery_settings,
     parse_cold_limits,
     to_reading,
+    write_ack,
 )
 from bluepowmon.readings import ColdLimits
 
@@ -366,3 +369,227 @@ async def test_battery_read_settings_writes_only_read_frames():
     await drv.read_settings()
     assert stub.sent and all(c[3] == 0x03 for c in stub.sent)
     assert CHARGE_MOS_OFF not in stub.sent and CHARGE_MOS_ON not in stub.sent
+
+
+# --- setting writes -------------------------------------------------------------
+
+# Exact frames from the 2026-12-26 capture. Never change these to suit the code.
+CAPTURED_WRITES = [
+    ("charge_voltage_limit", 14.5, ["1e 00 01 06 00 4d 00 02 05 aa 4a b9 0d"]),
+    ("charge_current_limit", 209, ["1e 00 01 06 00 54 00 02 40 d1 3b d6 0d"]),
+    ("charge_high_temp", 55, ["1e 00 01 06 00 02 00 02 0c d0 37 6b 0d"]),
+    ("charge_low_temp", 0, ["1e 00 01 06 00 04 00 02 0a aa 74 61 0d"]),
+    ("discharge_cutoff_voltage", 11, ["1e 00 01 06 00 50 00 02 04 4c 52 d5 0d"]),
+    ("discharge_current_limit", 209, ["1e 00 01 06 00 56 00 02 c0 d1 3b ce 0d"]),
+    ("discharge_high_temp", 60, ["1e 00 01 06 00 06 00 02 0d 02 3a 1b 0d"]),
+    ("discharge_low_temp", -20, ["1e 00 01 06 00 08 00 02 09 e2 b3 71 0d"]),
+    ("sleep_timeout", 15, ["1e 00 01 06 00 38 00 02 00 0f aa f7 0d"]),
+    ("discharge", False, ["1e 00 01 06 00 83 00 01 00 e2 b3 0d"]),
+    ("discharge", True, ["1e 00 01 06 00 83 00 01 01 22 72 0d"]),
+    ("parallel_mode", True, [
+        "1e 00 01 06 00 47 00 02 0e 42 35 26 0d",
+        "1e 00 01 06 00 48 00 02 0d d4 aa f2 0d",
+        "1e 00 01 06 00 4d 00 02 05 b4 42 39 0d",
+    ]),
+    ("parallel_mode", False, [
+        "1e 00 01 06 00 47 00 02 0e 42 35 26 0d",
+        "1e 00 01 06 00 48 00 02 0d 16 3b 73 0d",
+        "1e 00 01 06 00 4d 00 02 05 b4 42 39 0d",
+        "1e 00 01 06 00 4e 00 02 05 3c 24 7d 0d",
+    ]),
+]
+
+
+def acks(skip=()):
+    dps = (2, 4, 6, 8, 56, 71, 72, 77, 78, 80, 84, 86, 131)
+    return {dp: frame(6, dp, b"") for dp in dps if dp not in skip}
+
+
+@pytest.mark.parametrize("key, value, frames", CAPTURED_WRITES,
+                         ids=[f"{k}={v}" for k, v, _ in CAPTURED_WRITES])
+async def test_write_setting_sends_the_captured_frames_once(key, value, frames):
+    drv, stub = make(acks())
+    await drv.write_setting(key, value)
+    assert [f.hex(" ") for f in stub.sent] == frames
+    assert stub.frame_head == 0x1E and stub.disconnects == 1
+
+
+def test_write_ack_bytes():
+    assert write_ack(131) == bytes.fromhex("7e 00 01 06 00 83 00 00 9a be 0d")
+    assert write_ack(130) == WRITE_ACK
+    assert build_write(130, b"\x00") == CHARGE_MOS_OFF
+    assert build_write(130, b"\x01") == CHARGE_MOS_ON
+
+
+@pytest.mark.parametrize("reply", [
+    frame(0x86, 131, b""),  # error frame
+    frame(6, 130, b""),  # ack of another data point
+], ids=["error_frame", "other_ack"])
+async def test_write_setting_other_reply_is_rejected(reply):
+    drv, stub = make(reply)
+    with pytest.raises(WriteRejected):
+        await drv.write_setting("discharge", True)
+    assert len(stub.sent) == 1 and stub.disconnects == 1
+
+
+@pytest.mark.parametrize("reply", [
+    None, frame(6, 131, b"")[:-3] + b"\x00\x00\x0d", frame(6, 131, b"")[:6],
+], ids=["none", "crc_bad", "cut_short"])
+async def test_write_setting_without_a_usable_reply_is_not_rejected(reply):
+    drv, stub = make(reply)
+    with pytest.raises(DriverError) as ei:
+        await drv.write_setting("discharge", True)
+    assert not isinstance(ei.value, WriteRejected)
+    assert len(stub.sent) == 1 and stub.disconnects == 1
+
+
+@pytest.mark.parametrize("reply, rejected", [(None, False), (frame(0x86, 72, b""), True)],
+                         ids=["silent", "refused"])
+async def test_parallel_mode_stops_at_the_first_failure(reply, rejected):
+    drv, stub = make({**acks(), 72: reply})
+    with pytest.raises(DriverError) as ei:
+        await drv.write_setting("parallel_mode", False)
+    assert isinstance(ei.value, WriteRejected) is rejected
+    assert [f[5] for f in stub.sent] == [71, 72] and stub.disconnects == 1
+
+
+@pytest.mark.parametrize("key, value", [
+    ("charge_mos", True),
+    ("charge_low_temp", -1),  # never below 0 C
+    ("charge_voltage_limit", 14.7),
+    ("discharge", 2),
+])
+async def test_write_setting_sends_nothing_it_does_not_know_or_allow(key, value):
+    drv, stub = make(acks())
+    with pytest.raises(DriverError) as ei:
+        await drv.write_setting(key, value)
+    assert not isinstance(ei.value, WriteRejected)
+    assert stub.sent == []
+
+
+# --- setting declarations and present values ------------------------------------
+
+def dp70_payload() -> bytes:
+    items = ((3650, 3350), (2500, 2950), (1460, 1340), (1000, 1180))
+    head = b"".join(
+        struct.pack(">6H", value, 0, 0, recover, 0, 0) + bytes.fromhex("0a6400")
+        for value, recover in items
+    )
+    return head + bytes.fromhex(
+        "03e8083403e84834538840320c6400c834d388c06464c800c9c4e710c0960ac800"
+    )
+
+
+DP50 = bytes.fromhex(
+    "020c4417700000004d006400000c800dac0af00d480f3c0c80001e01f4000f001eea60000540004bb84032"
+)
+
+PRESENT = {
+    "charge_voltage_limit": 14.6,
+    "charge_current_limit": 210,
+    "discharge_current_limit": 210,
+    "discharge_cutoff_voltage": 10.0,
+    "discharge_cutoff_voltage_recover": 11.8,
+    "charge_high_temp": 55,
+    "charge_high_temp_recover": 50,
+    "charge_low_temp": 0,
+    "charge_low_temp_recover": 2,
+    "discharge_high_temp": 60,
+    "discharge_high_temp_recover": 55,
+    "discharge_low_temp": -20,
+    "discharge_low_temp_recover": -15,
+    "sleep_timeout": 30,
+    "parallel_mode": False,
+}
+RAW = {1: DP1, 50: DP50, 70: dp70_payload()}
+
+
+def test_declared_settings():
+    drv, _ = make({})
+    by_key = {s.key: s for s in drv.settings}
+    assert {k: (s.kind, s.lo, s.hi, s.step, s.unit) for k, s in by_key.items()} == {
+        "charge_voltage_limit": ("number", 13.8, 14.6, 0.1, "V"),
+        "charge_current_limit": ("number", 10, 210, 1, "A"),
+        "discharge_current_limit": ("number", 10, 210, 1, "A"),
+        "discharge_cutoff_voltage": ("number", 10.0, 12.0, 0.1, "V"),
+        "charge_high_temp": ("number", 40, 55, 1, "C"),
+        "charge_low_temp": ("number", 0, 10, 1, "C"),
+        "discharge_high_temp": ("number", 45, 60, 1, "C"),
+        "discharge_low_temp": ("number", -20, 5, 1, "C"),
+        "sleep_timeout": ("number", 5, 60, 1, "min"),
+        "parallel_mode": ("switch", None, None, None, ""),
+        "discharge": ("switch", None, None, None, ""),
+    }
+    assert "14.6 V" in by_key["parallel_mode"].warning
+    assert "phone app" in by_key["discharge"].warning
+    assert [k for k, s in by_key.items() if s.live] == ["discharge"]
+
+
+def test_identity_rows_are_private():
+    rows = decode_battery_settings({146: b"FW1\x00SERIAL\x00more\x00extra"})
+    assert [label for label, _ in rows] == [
+        "firmware", "identity", "product info 3", "product info 4"
+    ]
+    assert {label for label, _ in rows} - WattcycleBattery.private_labels == {"firmware"}
+
+
+def test_setting_values():
+    drv, _ = make({})
+    assert drv.setting_values(RAW) == PRESENT
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_setting_values_takes_discharge_from_the_reading(on):
+    drv, _ = make({})
+    reading = to_reading(
+        AnalogQuantity(cell_temperatures=[20.0]),
+        WarningInfo(status_register_3=6 if on else 2),
+        1.0,
+    )
+    assert drv.setting_values(RAW, reading) == {**PRESENT, "discharge": on}
+    assert drv.setting_values({}, reading) == {"discharge": on}
+
+
+def test_setting_values_sees_parallel_mode_on():
+    drv, _ = make({})
+    raw = bytearray(dp70_payload())
+    raw[6:8] = struct.pack(">H", 3540)
+    assert drv.setting_values({70: bytes(raw)})["parallel_mode"] is True
+
+
+def test_setting_values_leaves_out_what_short_payloads_do_not_hold():
+    drv, _ = make({})
+    assert drv.setting_values({}) == {}
+    assert drv.setting_values({1: b"\x0c", 50: DP50[:32], 70: b"\x0e\x42"}) == {}
+    assert set(drv.setting_values({1: DP1[:12]})) == {
+        "charge_high_temp", "charge_high_temp_recover"
+    }
+    # everything but the last byte of the discharge current limit
+    assert set(drv.setting_values({70: dp70_payload()[:76]})) == {
+        "parallel_mode", "charge_voltage_limit", "discharge_cutoff_voltage",
+        "discharge_cutoff_voltage_recover", "charge_current_limit",
+    }
+
+
+@pytest.mark.parametrize("key, recover, allowed, refused", [
+    ("charge_high_temp", 50, 51, 50),
+    ("discharge_high_temp", 55, 56, 55),
+    ("charge_low_temp", 2, 2, 3),
+    ("discharge_low_temp", -15, -15, -14),
+    ("discharge_cutoff_voltage", 11.8, 11.7, 11.8),
+])
+def test_check_setting_keeps_trip_and_recover_in_order(key, recover, allowed, refused):
+    drv, _ = make({})
+    current = {f"{key}_recover": recover}
+    drv.check_setting(key, allowed, current)
+    with pytest.raises(ValueError, match="recover"):
+        drv.check_setting(key, refused, current)
+    with pytest.raises(ValueError, match="present recover value is not known"):
+        drv.check_setting(key, allowed, {})
+
+
+def test_check_setting_without_a_recover_rule():
+    drv, _ = make({})
+    for key, value in (("charge_voltage_limit", 14.0), ("sleep_timeout", 15),
+                       ("discharge", False), ("parallel_mode", True)):
+        drv.check_setting(key, value, {})
