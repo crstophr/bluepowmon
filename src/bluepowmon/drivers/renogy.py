@@ -249,7 +249,7 @@ class RenogyCharger(ChargerDriver):
     config_type = RenogyConfig
     watched_settings = _WATCHED_BLOCKS
     settings = tuple(item.setting for item in _WRITABLE.values())
-    private_labels = frozenset({"serial number"})
+    private_settings = frozenset({0x001F})  # the serial number block
 
     @classmethod
     def from_config(cls, cfg: RenogyConfig, find: Find) -> RenogyCharger:

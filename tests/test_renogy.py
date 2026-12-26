@@ -667,12 +667,14 @@ def test_declared_settings_match_the_spec():
     assert list(warned) == ["battery_type"]
     assert "14.8 V" in warned["battery_type"] and "14.6 V" in warned["battery_type"]
     assert not any(s.live for s in RenogyCharger.settings)
-    assert RenogyCharger.private_labels == {"serial number"}
+    assert RenogyCharger.private_settings == {0x001F}
 
 
-def test_private_label_is_the_serial_number_row():
-    rows = dict(charger_under_test().describe_settings({0x001F: b"TESTSERIAL01"}))
-    assert set(rows) == RenogyCharger.private_labels
+def test_nothing_decoded_without_the_private_blocks_names_the_serial():
+    raw = {**raw_blocks(), 0x001F: b"TESTSERIAL01"}
+    assert "TESTSERIAL01" in str(charger_under_test().describe_settings(raw))
+    public = {k: v for k, v in raw.items() if k not in RenogyCharger.private_settings}
+    assert "TESTSERIAL01" not in str(charger_under_test().describe_settings(public))
 
 
 def test_setting_values():
