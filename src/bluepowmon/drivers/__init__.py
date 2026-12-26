@@ -64,7 +64,8 @@ class Driver(ABC):
     # rules from alerts.OPTIONAL_RULES that make sense for this device
     alert_rules: ClassVar[frozenset[str]] = frozenset()
     # settings that can be written. A driver that declares any must also
-    # override setting_values and write_setting.
+    # override setting_values and write_setting. Keys of service options are
+    # refused (options.RESERVED_KEYS).
     settings: ClassVar[tuple[Setting, ...]] = ()
     # keys of read_settings holding serial numbers or other identity: never shown
     # to outside clients, neither decoded nor raw

@@ -198,6 +198,15 @@ def test_bad_plugin_is_refused(plugins, target, message):
         load_driver("battery", "bad")
 
 
+@pytest.mark.parametrize("key", [
+    "mode", "charging", "low_soc", "poll_interval_s", "alert.soc_low", "alert.x"])
+def test_setting_named_like_an_option_is_refused(plugins, monkeypatch, key):
+    monkeypatch.setattr(Writable, "settings", (Setting(key=key, title="T", kind="switch"),))
+    plugins[:] = [EntryPoint("bad", "test_drivers:Writable", "bluepowmon.battery_drivers")]
+    with pytest.raises(DriverLoadError, match=f"setting key {key} is reserved"):
+        load_driver("battery", "bad")
+
+
 def test_driver_with_settings_it_can_write_is_accepted(plugins):
     plugins[:] = [EntryPoint("ok", "test_drivers:Writable", "bluepowmon.battery_drivers")]
     assert load_driver("battery", "ok") is Writable

@@ -68,8 +68,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
-    ts REAL NOT NULL, key TEXT NOT NULL, tier TEXT NOT NULL, kind TEXT NOT NULL,
-    message TEXT NOT NULL
+    ts REAL NOT NULL, device TEXT NOT NULL, key TEXT NOT NULL, tier TEXT NOT NULL,
+    kind TEXT NOT NULL, message TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE TABLE IF NOT EXISTS changes (
@@ -125,7 +125,7 @@ _CHARGER_NAMES = [  # also the ChargerReading field names
 _CHARGER_COLS = ", ".join(_CHARGER_NAMES)
 
 
-_EVENT_NAMES = ("ts", "key", "tier", "kind", "message")
+_EVENT_NAMES = ("ts", "device", "key", "tier", "kind", "message")
 _CHANGE_NAMES = ("ts", "target", "key", "old", "new", "result", "detail")
 
 
@@ -252,11 +252,15 @@ class Store:
 
     # --- events (pruned with the readings) and changes (kept for good) ----
 
-    def add_event(self, ts: float, key: str, tier: str, kind: str, message: str) -> None:
+    def add_event(
+        self, ts: float, device: str, key: str, tier: str, kind: str, message: str
+    ) -> None:
+        """``device`` is empty for an event about the service itself."""
         with self._db:
             self._db.execute(
-                "INSERT INTO events (ts, key, tier, kind, message) VALUES (?, ?, ?, ?, ?)",
-                (ts, key, tier, kind, message),
+                "INSERT INTO events (ts, device, key, tier, kind, message) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (ts, device, key, tier, kind, message),
             )
 
     def add_change(
@@ -303,7 +307,7 @@ class Store:
         return [dict(zip(_CHANGE_NAMES, row, strict=True)) for row in rows]
 
     def events(self, since: float, limit: int = 100) -> list[dict[str, object]]:
-        """Newest first, from ``since`` on."""
+        """Those of all devices, newest first, from ``since`` on."""
         rows = self._db.execute(
             f"SELECT {', '.join(_EVENT_NAMES)} FROM events WHERE ts >= ? "
             "ORDER BY ts DESC, rowid DESC LIMIT ?",

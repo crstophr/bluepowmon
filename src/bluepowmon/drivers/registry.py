@@ -85,12 +85,17 @@ def _check(kind: str, name: str, cls: object) -> None:
                     f"{kind} driver {name!r} says it controls charging but does not "
                     f"provide {method}")
     if cls.settings:
+        # here, because options needs config, which needs this module
+        from bluepowmon.options import ALERT_PREFIX, RESERVED_KEYS
+
         for method in _SETTING_METHODS:
             if getattr(cls, method) is getattr(Driver, method):
                 raise DriverLoadError(
                     f"{kind} driver {name!r} declares settings but does not provide {method}")
         keys = [setting.key for setting in cls.settings]
         for key in keys:
+            if key in RESERVED_KEYS or key.startswith(ALERT_PREFIX):
+                raise DriverLoadError(f"{kind} driver {name!r}: setting key {key} is reserved")
             if keys.count(key) > 1:
                 raise DriverLoadError(
                     f"{kind} driver {name!r}: setting key {key} is declared twice")

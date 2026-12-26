@@ -586,6 +586,7 @@ def test_database_without_device_names_is_converted(tmp_path):
     db.close()
     for _ in range(2):  # opening it again changes nothing more
         s = Store(p)
+        assert s.events(0.0) == [] and s.changes() == []  # tables it did not have
         assert s.latest_battery("battery").ts == 560.0
         assert s.soc_at_or_before("battery", 500.0) == 50
         assert s.latest_charger("charger").registers == (1, 2)
@@ -635,13 +636,16 @@ def test_charger_details_round_trip(store):
 
 def test_events_round_trip_newest_first_since_and_limit(store):
     assert store.events(0.0) == []
-    store.add_event(10.0, "soc_low", "warning", "raise", "low")
-    store.add_event(30.0, "note", "info", "note", "hello")
-    store.add_event(20.0, "soc_low", "warning", "clear", "ok again")
+    store.add_event(10.0, "house", "soc_low", "warning", "raise", "low")
+    store.add_event(30.0, "", "note", "info", "note", "hello")
+    store.add_event(20.0, "trailer", "soc_low", "warning", "clear", "ok again")
     assert store.events(20.0) == [
-        {"ts": 30.0, "key": "note", "tier": "info", "kind": "note", "message": "hello"},
-        {"ts": 20.0, "key": "soc_low", "tier": "warning", "kind": "clear", "message": "ok again"},
+        {"ts": 30.0, "device": "", "key": "note", "tier": "info", "kind": "note",
+         "message": "hello"},
+        {"ts": 20.0, "device": "trailer", "key": "soc_low", "tier": "warning", "kind": "clear",
+         "message": "ok again"},
     ]
+    assert [e["device"] for e in store.events(0.0)] == ["", "trailer", "house"]
     assert [e["ts"] for e in store.events(0.0, limit=1)] == [30.0]
 
 
@@ -659,8 +663,8 @@ def test_changes_round_trip_newest_first_and_limit(store):
 def test_prune_drops_old_events_and_keeps_changes(store):
     now = 200 * DAY
     cutoff = now - 90 * DAY
-    store.add_event(cutoff - 1, "a", "info", "note", "old")
-    store.add_event(cutoff, "b", "info", "note", "kept")
+    store.add_event(cutoff - 1, "house", "a", "info", "note", "old")
+    store.add_event(cutoff, "trailer", "b", "info", "note", "kept")
     store.add_change(1.0, "service", "k", "1", "2", "confirmed", "")
     store.prune(now)
     assert [e["message"] for e in store.events(0.0)] == ["kept"]
@@ -668,7 +672,7 @@ def test_prune_drops_old_events_and_keeps_changes(store):
 
 
 def test_prune_keep_days_zero_keeps_events(store):
-    store.add_event(1.0, "a", "info", "note", "old")
+    store.add_event(1.0, "", "a", "info", "note", "old")
     store.prune(5000 * DAY, keep_days=0)
     assert len(store.events(0.0)) == 1
 
@@ -690,7 +694,7 @@ def test_old_database_gains_events_and_changes(tmp_path):
     s, moved = open_store(p, now=1.0)
     try:
         assert moved is None
-        s.add_event(1.0, "k", "info", "note", "m")
+        s.add_event(1.0, "house", "k", "info", "note", "m")
         s.add_change(1.0, "t", "k", "a", "b", "confirmed", "")
         assert len(s.events(0.0)) == 1 and len(s.changes()) == 1
     finally:

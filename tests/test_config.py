@@ -287,6 +287,25 @@ def test_validate_config_checks_a_changed_config(tmp_path, change, key):
         validate_config(replace(cfg, **change))
 
 
+@pytest.mark.parametrize("name, change, message", [
+    ("battery", {"control": ControlConfig(low_soc=70)}, r"^battery\.control\.low_soc"),
+    ("trailer", {"control": ControlConfig(mode="parked")}, r"^batteries\.trailer\.control\.mode"),
+    ("trailer", {"alerts": {"soc_low": float("inf")}}, r"^batteries\.trailer\.alerts\.soc_low"),
+    ("charger", {"alerts": {"charger_hot": float("nan")}}, r"^charger\.alerts\.charger_hot"),
+])
+def test_validate_config_checks_every_device(tmp_path, name, change, message):
+    cfg = load_config(write(tmp_path, BASE + '[batteries.trailer]\naddress = "x"\n'))
+    devices = tuple(replace(d, **change) if d.name == name else d for d in cfg.devices)
+    with pytest.raises(ConfigError, match=message):
+        validate_config(replace(cfg, devices=devices))
+
+
+def test_validate_config_checks_mcp(tmp_path):
+    cfg = load_config(write(tmp_path, BASE))
+    with pytest.raises(ConfigError, match=r"mcp\.port"):
+        validate_config(replace(cfg, mcp=McpConfig(port=0)))
+
+
 # --- several devices --------------------------------------------------------------
 
 MANY = """

@@ -5,152 +5,312 @@ from dataclasses import replace
 import pytest
 
 from bluepowmon.alerts import DEFAULT_THRESHOLDS
-from bluepowmon.config import Config, ConfigError, ControlConfig, Device, PollConfig
+from bluepowmon.config import (
+    Config,
+    ConfigError,
+    ControlConfig,
+    Device,
+    McpConfig,
+    PollConfig,
+    load_config,
+)
 from bluepowmon.drivers import DeviceConfig
 from bluepowmon.options import (
     CHARGING,
-    apply_overrides,
-    option_settings,
+    RESERVED_KEYS,
+    apply_device,
+    apply_service,
+    device_settings,
     option_values,
+    service_settings,
     valid_overrides,
 )
 
-BASE = Config(
-    devices=(
-        Device("battery", "battery", DeviceConfig(address="AA:BB:CC:DD:EE:01")),
-        Device("charger", "charger", DeviceConfig(address="AA:BB:CC:DD:EE:02")),
-    ),
-)
+BATTERY = Device("house", "battery", DeviceConfig(address="AA:BB:CC:DD:EE:01"))
+OTHER = Device("trailer", "battery", DeviceConfig(address="AA:BB:CC:DD:EE:03"))
+CHARGER = Device("solar", "charger", DeviceConfig(address="AA:BB:CC:DD:EE:02"), battery="house")
+BASE = Config(devices=(BATTERY, OTHER, CHARGER))
 
-CHANGES = {
+CHARGER_ALERTS = {
+    "charger_fault_hold_s", "charger_hot", "charger_hot_clear", "charger_hot_hold_s",
+    "charger_silent", "charger_silent_hold_s", "voltage_mismatch", "voltage_mismatch_clear",
+    "voltage_mismatch_hold_s",
+}
+SERVICE_CHANGES = {"poll_interval_s": 30, "urgent_repeat_s": 600}
+CONTROL_CHANGES = {
     "mode": "storage", CHARGING: "off", "low_soc": 40, "high_soc": 70,
     "calibration_days": 0, "calibration_max_hours": 12, "shore_power_in_storage": False,
-    "poll_interval_s": 30, "urgent_repeat_s": 600,
-    **{f"alert.{name}": round(value + 0.001, 3) for name, value in DEFAULT_THRESHOLDS.items()},
 }
+ALERT_CHANGES = {name: round(value + 0.001, 3) for name, value in DEFAULT_THRESHOLDS.items()}
+BATTERY_ALERT_CHANGES = {f"alert.{name}": value for name, value in ALERT_CHANGES.items()
+                         if name not in CHARGER_ALERTS}
+CHARGER_ALERT_CHANGES = {f"alert.{name}": ALERT_CHANGES[name] for name in CHARGER_ALERTS}
 
 
-def test_every_option_is_listed():
-    assert set(option_settings(BASE)) == set(CHANGES)
-    assert all(key == s.key and s.title for key, s in option_settings(BASE).items())
+def battery(overrides, device=BATTERY):
+    return apply_device(device, overrides, True)
 
 
-@pytest.mark.parametrize("key", CHANGES)
-def test_each_option_round_trips_alone(key):
-    before = option_values(BASE, "auto")
-    after = option_values(*apply_overrides(BASE, {key: CHANGES[key]}))
-    assert before[key] != CHANGES[key]
-    assert after == {**before, key: CHANGES[key]}
+# --- which options there are ---------------------------------------------------
+
+@pytest.mark.parametrize("settings, changes", [
+    (service_settings(), SERVICE_CHANGES),
+    (device_settings(BATTERY, True), {**CONTROL_CHANGES, **BATTERY_ALERT_CHANGES}),
+    (device_settings(BATTERY, False), BATTERY_ALERT_CHANGES),
+    (device_settings(CHARGER, False), CHARGER_ALERT_CHANGES),
+    (device_settings(CHARGER, True), CHARGER_ALERT_CHANGES),  # a charger has no control
+])
+def test_options_of_each_target(settings, changes):
+    assert [s.key for s in settings] == list(dict.fromkeys(s.key for s in settings))
+    assert {s.key for s in settings} == set(changes)
+    assert all(s.title for s in settings)
+
+
+def test_reserved_keys_are_all_options():
+    assert RESERVED_KEYS == {*SERVICE_CHANGES, *CONTROL_CHANGES, *BATTERY_ALERT_CHANGES,
+                             *CHARGER_ALERT_CHANGES}
+
+
+def test_charging_warning_says_when_off_ends():
+    [warning] = [s.warning for s in device_settings(BATTERY, True) if s.key == CHARGING]
+    assert "low_soc or 20%, whichever is higher" in warning
+    assert "Stopping the service" in warning
+
+
+# --- applying -------------------------------------------------------------------
+
+@pytest.mark.parametrize("key", SERVICE_CHANGES)
+def test_each_service_option_round_trips_alone(key):
+    before = option_values(BASE)
+    assert before[key] != SERVICE_CHANGES[key]
+    after = option_values(apply_service(BASE, {key: SERVICE_CHANGES[key]}))
+    assert after == {**before, key: SERVICE_CHANGES[key]}
+
+
+@pytest.mark.parametrize("device, key, value", [
+    *((BATTERY, *item) for item in {**CONTROL_CHANGES, **BATTERY_ALERT_CHANGES}.items()),
+    *((CHARGER, *item) for item in CHARGER_ALERT_CHANGES.items()),
+])
+def test_each_device_option_round_trips_alone(device, key, value):
+    before = option_values(device, "auto", True)
+    assert before[key] != value
+    changed, charging = apply_device(device, {key: value}, True)
+    assert option_values(changed, charging, True) == {**before, key: value}
 
 
 def test_no_overrides_change_nothing():
-    assert apply_overrides(BASE, {}) == (BASE, "auto")
+    assert apply_service(BASE, {}) == BASE
+    for device in BASE.devices:
+        assert apply_device(device, {}, True) == (device, "auto")
 
 
 def test_text_values_become_the_config_types():
-    cfg, charging = apply_overrides(BASE, {
+    device, charging = battery({
         "low_soc": "40", "shore_power_in_storage": "off", "charging": "ON",
         "alert.soc_low": "26"})
-    assert cfg.control.low_soc == 40 and type(cfg.control.low_soc) is int
-    assert cfg.control.shore_power_in_storage is False
-    assert cfg.alerts == {"soc_low": 26.0} and type(cfg.alerts["soc_low"]) is float
+    assert device.control.low_soc == 40 and type(device.control.low_soc) is int
+    assert device.control.shore_power_in_storage is False
+    assert device.alerts == {"soc_low": 26.0} and type(device.alerts["soc_low"]) is float
     assert charging == "on"
 
 
+def test_only_what_was_overridden_changes():
+    device, _ = battery({"mode": "storage"})
+    assert device == replace(BATTERY, control=replace(BATTERY.control, mode="storage"))
+    cfg = apply_service(BASE, {"urgent_repeat_s": 600})
+    assert cfg == replace(BASE, notify=replace(BASE.notify, urgent_repeat_s=600))
+
+
 def test_alert_values_come_from_the_config_first():
-    cfg = replace(BASE, alerts={"soc_low": 33.0})
-    values = option_values(cfg, "auto")
+    base = replace(BATTERY, alerts={"soc_low": 33.0, "soc_low_clear": 34.0})
+    values = option_values(base)
     assert values["alert.soc_low"] == 33.0
     assert values["alert.soc_urgent"] == DEFAULT_THRESHOLDS["soc_urgent"]
-    assert apply_overrides(cfg, {"alert.soc_urgent": 10})[0].alerts == {
-        "soc_low": 33.0, "soc_urgent": 10.0}
-    assert cfg.alerts == {"soc_low": 33.0}  # the base is not changed
+    assert battery({"alert.soc_urgent": 10}, base)[0].alerts == {
+        "soc_low": 33.0, "soc_low_clear": 34.0, "soc_urgent": 10.0}
+    assert base.alerts == {"soc_low": 33.0, "soc_low_clear": 34.0}  # the base is not changed
 
 
-@pytest.mark.parametrize("overrides, word", [
+def test_devices_have_values_of_their_own(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[control]
+low_soc = 40
+[alerts]
+soc_low = 26
+[batteries.house]
+address = "x"
+[batteries.trailer]
+address = "y"
+[batteries.trailer.control]
+high_soc = 80
+[batteries.trailer.alerts]
+soc_low = 27
+""", encoding="utf-8")
+    house, trailer = load_config(path).devices
+    changed, _ = battery({"low_soc": 70, "alert.soc_urgent": 12}, trailer)
+    # what is not overridden comes from the device's own part of the file
+    assert (changed.control.low_soc, changed.control.high_soc) == (70, 80)
+    assert changed.alerts == {"soc_low": 27.0, "soc_urgent": 12.0}
+    assert (trailer.control.low_soc, trailer.alerts) == (40, {"soc_low": 27.0})
+    assert (house.control.low_soc, house.control.high_soc) == (40, 60)
+    assert house.alerts == {"soc_low": 26.0}
+    with pytest.raises(ValueError, match="low_soc"):  # its own band ends at 60
+        battery({"low_soc": 70}, house)
+
+
+SERVICE_BAD = [
+    ({"poll_interval_s": 4}, "poll_interval_s"),
+    ({"poll_interval_s": 111}, "poll_interval_s"),
+    ({"urgent_repeat_s": 59}, "urgent_repeat_s"),
+    ({"mode": "storage"}, "mode"),  # belongs to a battery
+    ({"alert.soc_low": 20}, "alert.soc_low"),
+    ({"allow_writes": True}, "allow_writes"),
+]
+BATTERY_BAD = [
     ({"low_soc": 60}, "low_soc"),
     ({"high_soc": 50}, "high_soc"),
     ({"low_soc": 101}, "low_soc"),
     ({"low_soc": 50.5}, "low_soc"),
     ({"mode": "parked"}, "mode"),
     ({"charging": "maybe"}, "charging"),
-    ({"poll_interval_s": 4}, "poll_interval_s"),
-    ({"poll_interval_s": 111}, "poll_interval_s"),
-    ({"urgent_repeat_s": 59}, "urgent_repeat_s"),
     ({"calibration_days": -1}, "calibration_days"),
     ({"alert.soc_low": math.nan}, "alert.soc_low"),
     ({"alert.soc_low": None}, "alert.soc_low"),
     ({"alert.bogus": 1}, "alert.bogus"),
     ({"allow_writes": True}, "allow_writes"),
-])
-def test_bad_override_refused(overrides, word):
+    ({"poll_interval_s": 30}, "poll_interval_s"),  # belongs to the service
+    ({"alert.charger_hot": 61}, "alert.charger_hot"),  # belong to a charger
+    ({"alert.voltage_mismatch": 1}, "alert.voltage_mismatch"),
+]
+
+
+@pytest.mark.parametrize("overrides, word", SERVICE_BAD)
+def test_bad_service_override_refused(overrides, word):
     with pytest.raises(ValueError, match=word.replace(".", r"\.")):
-        apply_overrides(BASE, overrides)
+        apply_service(BASE, overrides)
+
+
+@pytest.mark.parametrize("overrides, word", BATTERY_BAD)
+def test_bad_battery_override_refused(overrides, word):
+    with pytest.raises(ValueError, match=word.replace(".", r"\.")):
+        battery(overrides)
+
+
+@pytest.mark.parametrize("key, value", CONTROL_CHANGES.items())
+@pytest.mark.parametrize("device, controllable", [(BATTERY, False), (CHARGER, False),
+                                                  (CHARGER, True)])
+def test_control_option_refused_without_charge_control(device, controllable, key, value):
+    with pytest.raises(ValueError, match=f"unknown option: {key}"):
+        apply_device(device, {key: value}, controllable)
+
+
+def test_battery_alert_refused_for_a_charger():
+    with pytest.raises(ValueError, match=r"unknown option: alert\.soc_low"):
+        apply_device(CHARGER, {"alert.soc_low": 20}, False)
 
 
 def test_band_goes_through_the_shared_config_check():
-    with pytest.raises(ConfigError, match=r"control\.low_soc"):
-        apply_overrides(BASE, {"low_soc": 60})
+    with pytest.raises(ConfigError, match=r"batteries\.house\.control\.low_soc"):
+        battery({"low_soc": 60})
+
+
+def test_service_goes_through_the_shared_config_check():
+    with pytest.raises(ConfigError, match=r"mcp\.port"):
+        apply_service(replace(BASE, mcp=McpConfig(port=0)), {"poll_interval_s": 30})
 
 
 @pytest.mark.parametrize("interval, verify", [(5, 5), (10, 10), (15, 15), (110, 15)])
 def test_verify_interval_never_exceeds_the_poll_interval(interval, verify):
-    cfg, _ = apply_overrides(BASE, {"poll_interval_s": interval})
+    cfg = apply_service(BASE, {"poll_interval_s": interval})
     assert cfg.poll == PollConfig(interval_s=interval, verify_interval_s=verify)
 
 
-@pytest.mark.parametrize("overrides, message", [
-    ({"alert.soc_low": 35}, "alert.soc_low 35 must not be above alert.soc_low_clear 28; "
-                            "change alert.soc_low_clear first"),
-    ({"alert.soc_low_clear": 20}, "alert.soc_low 25 must not be above alert.soc_low_clear 20; "
-                                  "change alert.soc_low first"),
-    ({"alert.temp_high": 40}, "alert.temp_high 40 must not be below alert.temp_high_clear 43; "
-                              "change alert.temp_high_clear first"),
-    ({"alert.soc_low": 35, "alert.soc_low_clear": 30},
+# --- alert pairs ------------------------------------------------------------------
+
+@pytest.mark.parametrize("device, overrides, message", [
+    (BATTERY, {"alert.soc_low": 35},
+     "alert.soc_low 35 must not be above alert.soc_low_clear 28; "
+     "change alert.soc_low_clear first"),
+    (BATTERY, {"alert.soc_low_clear": 20},
+     "alert.soc_low 25 must not be above alert.soc_low_clear 20; change alert.soc_low first"),
+    (BATTERY, {"alert.temp_high": 40},
+     "alert.temp_high 40 must not be below alert.temp_high_clear 43; "
+     "change alert.temp_high_clear first"),
+    (BATTERY, {"alert.soc_low": 35, "alert.soc_low_clear": 30},
      "alert.soc_low 35 must not be above alert.soc_low_clear 30; change the other one first"),
+    (BATTERY, {"alert.cell_high_sustained": 3.55},
+     "alert.cell_high_sustained 3.55 must not be below alert.cell_high_clear 3.6; "
+     "change alert.cell_high_clear first"),
+    (BATTERY, {"alert.cell_high_clear": 3.68},  # still below cell_high
+     "alert.cell_high_sustained 3.65 must not be below alert.cell_high_clear 3.68; "
+     "change alert.cell_high_sustained first"),
+    (CHARGER, {"alert.charger_hot": 50},
+     "alert.charger_hot 50 must not be below alert.charger_hot_clear 55; "
+     "change alert.charger_hot_clear first"),
 ])
-def test_override_that_inverts_an_alert_pair_is_refused(overrides, message):
+def test_override_that_inverts_an_alert_pair_is_refused(device, overrides, message):
     with pytest.raises(ValueError) as err:
-        apply_overrides(BASE, overrides)
+        apply_device(device, overrides, False)
     assert str(err.value) == message
 
 
 def test_alert_pair_moves_when_the_clear_value_goes_first():
     first = {"alert.soc_low_clear": 40}
-    apply_overrides(BASE, first)
+    battery(first)
     both = {**first, "alert.soc_low": 35}
-    assert apply_overrides(BASE, both)[0].alerts == {"soc_low": 35.0, "soc_low_clear": 40.0}
+    assert battery(both)[0].alerts == {"soc_low": 35.0, "soc_low_clear": 40.0}
 
 
 def test_equal_alert_pair_is_allowed():
-    apply_overrides(BASE, {"alert.soc_low": 28})
+    battery({"alert.soc_low": 28})
+    battery({"alert.cell_high_sustained": 3.6})
     # equal by default: either order is fine
-    apply_overrides(BASE, {"alert.above_band": 70})
-    apply_overrides(BASE, {"alert.above_band": 60})
+    battery({"alert.above_band": 70})
+    battery({"alert.above_band": 60})
 
 
 def test_pair_inverted_in_the_config_file_is_left_alone_until_touched():
-    base = replace(BASE, alerts={"soc_low": 35.0})
-    assert apply_overrides(base, {"alert.temp_high": 46})[0].alerts["soc_low"] == 35.0
+    base = replace(BATTERY, alerts={"soc_low": 35.0})
+    assert battery({"alert.temp_high": 46}, base)[0].alerts["soc_low"] == 35.0
     with pytest.raises(ValueError, match="soc_low"):
-        apply_overrides(base, {"alert.soc_low": 34})
+        battery({"alert.soc_low": 34}, base)
 
 
-def test_charging_warning_says_when_off_ends():
-    warning = option_settings(BASE)[CHARGING].warning
-    assert "low_soc or 20%, whichever is higher" in warning
-    assert "Stopping the service" in warning
+def test_a_pair_is_checked_against_the_devices_own_values():
+    own = replace(OTHER, alerts={"soc_low": 35.0, "soc_low_clear": 40.0})
+    assert battery({"alert.soc_low": 38}, own)[0].alerts["soc_low"] == 38.0
+    with pytest.raises(ValueError, match="soc_low_clear 28"):
+        battery({"alert.soc_low": 38})
+
+
+def test_driver_alert_defaults_are_the_base_of_the_config():
+    driver = {"cell_spread": 0.08, "cell_spread_clear": 0.06}
+    assert option_values(BATTERY, alert_defaults=driver)["alert.cell_spread"] == 0.08
+    own = replace(BATTERY, alerts={"cell_spread": 0.09})
+    assert option_values(own, alert_defaults=driver)["alert.cell_spread"] == 0.09
+    # fine against the general clear value 0.04, not against the one in force
+    override = {"alert.cell_spread": 0.05}
+    apply_device(BATTERY, override, True)
+    with pytest.raises(ValueError, match="cell_spread_clear 0.06"):
+        apply_device(BATTERY, override, True, alert_defaults=driver)
+    assert valid_overrides(BATTERY, override, True, alert_defaults=driver) == {}
+    # the driver's values do not become the user's
+    device, _ = apply_device(BATTERY, {"alert.cell_spread": 0.07}, True, alert_defaults=driver)
+    assert device.alerts == {"cell_spread": 0.07}
 
 
 # --- saved overrides ---------------------------------------------------------
 
 def test_valid_overrides_keeps_the_good_entries(caplog):
-    saved = {"poll_interval_s": 30, "bogus": 1, "low_soc": "x", "mode": ["storage"], 5: 5,
+    saved = {"calibration_days": 7, "bogus": 1, "low_soc": "x", "mode": ["storage"], 5: 5,
              "alert.soc_low": math.nan, "charging": "off"}
     with caplog.at_level(logging.WARNING):
-        assert valid_overrides(BASE, saved) == {"poll_interval_s": 30, "charging": "off"}
+        assert valid_overrides(BATTERY, saved, True) == {
+            "calibration_days": 7, "charging": "off"}
     assert len(caplog.records) == 5
     assert "bogus" in caplog.text and "low_soc" in caplog.text
+    assert all(r.getMessage().startswith("house: ") for r in caplog.records)
 
 
 @pytest.mark.parametrize("saved", [
@@ -158,19 +318,37 @@ def test_valid_overrides_keeps_the_good_entries(caplog):
     {"high_soc": 30, "low_soc": 20}, {"low_soc": 20, "high_soc": 30},
     {"alert.soc_low": 35, "alert.soc_low_clear": 40},
     {"alert.soc_low_clear": 12, "alert.soc_low": 10},
+    {"alert.cell_high_clear": 3.66, "alert.cell_high_sustained": 3.67},
 ])
 def test_values_valid_only_together_are_kept_whatever_their_order(saved, caplog):
-    assert valid_overrides(BASE, saved) == saved
+    assert valid_overrides(BATTERY, saved, True) == saved
     assert not caplog.records
-    assert valid_overrides(BASE, {**saved, "bogus": 1}) == saved
+    assert valid_overrides(BATTERY, {**saved, "bogus": 1}, True) == saved
 
 
 def test_saved_value_that_no_longer_fits_the_config_file_is_dropped(caplog):
-    base = replace(BASE, control=ControlConfig(low_soc=70, high_soc=80))
-    saved = {"high_soc": 60, "urgent_repeat_s": 600}
-    assert valid_overrides(base, saved) == {"urgent_repeat_s": 600}
+    base = replace(BATTERY, control=ControlConfig(low_soc=70, high_soc=80))
+    saved = {"high_soc": 60, "calibration_days": 7}
+    assert valid_overrides(base, saved, True) == {"calibration_days": 7}
     assert "high_soc" in caplog.text
-    apply_overrides(base, valid_overrides(base, saved))
+    battery(valid_overrides(base, saved, True), base)
+    assert valid_overrides(BATTERY, saved, True) == saved  # another battery's file values
+
+
+def test_saved_overrides_of_the_service_and_a_charger(caplog):
+    assert valid_overrides(BASE, {"poll_interval_s": 30, "mode": "storage"}) == {
+        "poll_interval_s": 30}
+    assert valid_overrides(CHARGER, {"alert.charger_hot": 65, "alert.soc_low": 20}) == {
+        "alert.charger_hot": 65}
+    assert [r.getMessage() for r in caplog.records] == [
+        "service: saved option ignored: unknown option: mode",
+        "solar: saved option ignored: unknown option: alert.soc_low"]
+
+
+def test_saved_control_options_dropped_when_the_battery_can_no_longer_be_switched(caplog):
+    saved = {"charging": "off", "low_soc": 40, "alert.soc_low": 20}
+    assert valid_overrides(BATTERY, saved, False) == {"alert.soc_low": 20}
+    assert "charging" in caplog.text and "low_soc" in caplog.text
 
 
 @pytest.mark.parametrize("saved", [[], "x", 3, ["low_soc"]])

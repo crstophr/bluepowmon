@@ -110,6 +110,9 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "balancing_cell": 3.40,  # WattCycle: balances above 3.4 V...
     "balancing_spread": 0.030,  # ...with 30 mV or more between cells
 }
+# the ones CHARGER_RULES use; all others are about a battery
+CHARGER_THRESHOLDS = frozenset(
+    name for name in DEFAULT_THRESHOLDS if name.startswith(("charger_", "voltage_mismatch")))
 
 
 @dataclass(frozen=True)

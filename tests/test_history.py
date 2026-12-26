@@ -52,7 +52,7 @@ def test_detail_rows_are_bucketed(db):
     path, s = db
     for ts, soc in ((T0, 40), (T0 + 10, 60), (T0 + 60, 70), (T0 + 100, 90)):
         s.add_battery("battery", bat(ts, soc=soc))
-    got = query_history(path, "battery", ["soc"], T0, T0 + 100, max_points=2)
+    got = query_history(path, "battery", "battery", ["soc"], T0, T0 + 100, max_points=2)
     assert got == {
         "device": "battery", "start": T0, "end": T0 + 100, "bucket_s": 50.0,
         "points": [
@@ -67,12 +67,12 @@ def test_every_field_of_both_devices(db):
     path, s = db
     s.add_battery("battery", bat(T0))
     s.add_charger("charger", chg(T0))
-    [b] = query_history(path, "battery", BATTERY_FIELDS, T0, T0 + 1, 1)["points"]
+    [b] = query_history(path, "battery", "battery", BATTERY_FIELDS, T0, T0 + 1, 1)["points"]
     assert set(b) == {"ts", "n", *BATTERY_FIELDS} - {"pcb_temp_c"}  # never measured
     assert b["cell_min"]["avg"] == 3.29
     assert b["cell_max"]["avg"] == 3.31
     assert b["cell_spread"]["max"] == pytest.approx(0.02)
-    [c] = query_history(path, "charger", CHARGER_FIELDS, T0, T0 + 1, 1)["points"]
+    [c] = query_history(path, "charger", "charger", CHARGER_FIELDS, T0, T0 + 1, 1)["points"]
     assert set(c) == {"ts", "n", *CHARGER_FIELDS}
     assert c["pv_voltage"] == {"avg": 18.0, "min": 18.0, "max": 18.0}
 
@@ -80,7 +80,8 @@ def test_every_field_of_both_devices(db):
 def test_cell_fields_without_cells_are_absent(db):
     path, s = db
     s.add_battery("battery", bat(T0, cells=()))
-    [p] = query_history(path, "battery", ["cell_min", "cell_spread"], T0, T0 + 1, 1)["points"]
+    [p] = query_history(path, "battery", "battery", ["cell_min", "cell_spread"],
+                        T0, T0 + 1, 1)["points"]
     assert p == {"ts": T0, "n": 1}
 
 
@@ -91,7 +92,7 @@ def test_hourly_rows_hold_only_some_fields(db):
     s.add_charger("charger", chg(T0 + 10, v=13.0, a=4.0))
     s.add_charger("charger", chg(T0 + 20, v=14.0, a=8.0))
     s.prune(T0 + 200 * DAY)
-    [b] = query_history(path, "battery", BATTERY_FIELDS, T0, T0 + HOUR, 1)["points"]
+    [b] = query_history(path, "battery", "battery", BATTERY_FIELDS, T0, T0 + HOUR, 1)["points"]
     assert b == {
         "ts": T0, "n": 2,
         "soc": {"avg": 50.0, "min": 40, "max": 60},
@@ -100,7 +101,7 @@ def test_hourly_rows_hold_only_some_fields(db):
         "cell_temp_c": {"avg": None, "min": 5.0, "max": 15.0},
         "full_ah": {"avg": None, "min": None, "max": 100.0},
     }
-    [c] = query_history(path, "charger", CHARGER_FIELDS, T0, T0 + HOUR, 1)["points"]
+    [c] = query_history(path, "charger", "charger", CHARGER_FIELDS, T0, T0 + HOUR, 1)["points"]
     assert c == {
         "ts": T0, "n": 2,
         "battery_voltage": {"avg": 13.5, "min": 13.0, "max": 14.0},
@@ -115,13 +116,13 @@ def test_hourly_and_detail_rows_combine_weighted_by_n(db):
     cutoff = T0 + 100
     s.add_battery("battery", bat(cutoff + 1, soc=80))
     s.prune(cutoff + 90 * DAY)
-    got = query_history(path, "battery", ["soc", "mos_temp_c"], T0, T0 + HOUR, 1)
+    got = query_history(path, "battery", "battery", ["soc", "mos_temp_c"], T0, T0 + HOUR, 1)
     assert got["points"] == [{
         "ts": T0, "n": 4,
         "soc": {"avg": 50.0, "min": 40, "max": 80},
         "mos_temp_c": {"avg": 25.0, "min": 25.0, "max": 25.0},
     }]
-    got = query_history(path, "battery", ["soc"], T0, cutoff + 1, max_points=2)
+    got = query_history(path, "battery", "battery", ["soc"], T0, cutoff + 1, max_points=2)
     assert [(p["n"], p["soc"]["avg"]) for p in got["points"]] == [(3, 40.0), (1, 80.0)]
 
 
@@ -129,9 +130,10 @@ def test_an_hour_that_overlaps_the_start_is_included(db):
     path, s = db
     s.add_battery("battery", bat(T0 + 1800, soc=40))
     s.prune(T0 + 200 * DAY)
-    [p] = query_history(path, "battery", ["soc"], T0 + 900, T0 + 2 * HOUR, 10)["points"]
+    [p] = query_history(path, "battery", "battery", ["soc"], T0 + 900, T0 + 2 * HOUR, 10)["points"]
     assert p["ts"] == T0 + 900 and p["n"] == 1
-    assert query_history(path, "battery", ["soc"], T0 + HOUR, T0 + 2 * HOUR)["points"] == []
+    got = query_history(path, "battery", "battery", ["soc"], T0 + HOUR, T0 + 2 * HOUR)
+    assert got["points"] == []
 
 
 def test_many_rows_give_at_most_max_points(db):
@@ -144,7 +146,7 @@ def test_many_rows_give_at_most_max_points(db):
     )
     s._db.commit()
     for max_points in (1, 7, 200, 500):
-        points = query_history(path, "battery", ["soc", "cell_max"], T0, T0 + 299_970,
+        points = query_history(path, "battery", "battery", ["soc", "cell_max"], T0, T0 + 299_970,
                                max_points)["points"]
         assert len(points) <= max_points
         assert sum(p["n"] for p in points) == 10_000
@@ -154,37 +156,54 @@ def test_many_rows_give_at_most_max_points(db):
 def test_empty_range_has_no_points(db):
     path, s = db
     s.add_battery("battery", bat(T0))
-    assert query_history(path, "battery", ["soc"], T0 + 1, T0 + 2)["points"] == []
+    assert query_history(path, "battery", "battery", ["soc"], T0 + 1, T0 + 2)["points"] == []
 
 
-def test_name_may_be_left_out_or_be_the_kind(db):
+def test_devices_do_not_mix(db):
     path, s = db
-    s.add_charger("charger", chg(T0))
-    for name in (None, "charger"):
-        got = query_history(path, "charger", ["pv_current"], T0, T0 + 1, name=name)
-        assert got["device"] == "charger" and len(got["points"]) == 1
+    for ts in (T0, T0 + 10):
+        s.add_battery("house", bat(ts, soc=40))
+        s.add_battery("trailer", bat(ts, soc=80))
+        s.add_charger("solar", chg(ts, v=13.0))
+        s.add_charger("dcdc", chg(ts, v=14.0))
+
+    def averages():
+        got = [query_history(path, name, kind, [field], T0, T0 + HOUR, 1)
+               for name, kind, field in (
+                   ("house", "battery", "soc"), ("trailer", "battery", "soc"),
+                   ("solar", "charger", "battery_voltage"),
+                   ("dcdc", "charger", "battery_voltage"))]
+        return {g["device"]: (p["n"], p.get("soc", p.get("battery_voltage"))["avg"])
+                for g in got for p in g["points"]}
+
+    expected = {"house": (2, 40.0), "trailer": (2, 80.0), "solar": (2, 13.0), "dcdc": (2, 14.0)}
+    assert averages() == expected
+    s.prune(T0 + 200 * DAY)  # only the hourly summaries are left
+    assert s.latest_battery("house") is None
+    assert averages() == expected
+    assert query_history(path, "nobody", "battery", ["soc"], T0, T0 + HOUR)["points"] == []
+    # a name is only looked up among the devices of its kind
+    assert query_history(path, "solar", "battery", ["soc"], T0, T0 + HOUR)["points"] == []
 
 
-@pytest.mark.parametrize(("kind", "fields", "start", "end", "max_points", "name"), [
-    ("solar", ["soc"], 0, 1, 10, None),
-    ("battery", ["nope"], 0, 1, 10, None),
-    ("battery", ["pv_voltage"], 0, 1, 10, None),
-    ("charger", ["soc"], 0, 1, 10, None),
-    ("battery", ["soc; DROP TABLE battery"], 0, 1, 10, None),
-    ("battery", ["soc"], 1, 1, 10, None),
-    ("battery", ["soc"], 2, 1, 10, None),
-    ("battery", ["soc"], float("nan"), 1, 10, None),
-    ("battery", ["soc"], 0, float("inf"), 10, None),
-    ("battery", ["soc"], 0, 1, 0, None),
-    ("battery", ["soc"], 0, 1, 501, None),
-    ("battery", ["soc"], 0, 1, 10, "house"),
-    ("battery", ["soc"], 0, 1, 10, "charger"),
+@pytest.mark.parametrize(("kind", "fields", "start", "end", "max_points"), [
+    ("solar", ["soc"], 0, 1, 10),
+    ("battery", ["nope"], 0, 1, 10),
+    ("battery", ["pv_voltage"], 0, 1, 10),
+    ("charger", ["soc"], 0, 1, 10),
+    ("battery", ["soc; DROP TABLE battery"], 0, 1, 10),
+    ("battery", ["soc"], 1, 1, 10),
+    ("battery", ["soc"], 2, 1, 10),
+    ("battery", ["soc"], float("nan"), 1, 10),
+    ("battery", ["soc"], 0, float("inf"), 10),
+    ("battery", ["soc"], 0, 1, 0),
+    ("battery", ["soc"], 0, 1, 501),
 ])
 def test_bad_arguments_never_reach_the_database(tmp_path, kind, fields, start, end,
-                                                max_points, name):
+                                                max_points):
     # no such file: anything but ValueError would mean it was opened
     with pytest.raises(ValueError):
-        query_history(str(tmp_path / "missing.db"), kind, fields, start, end, max_points, name)
+        query_history(str(tmp_path / "missing.db"), "house", kind, fields, start, end, max_points)
 
 
 def test_path_with_space_and_hash(tmp_path):
@@ -194,7 +213,7 @@ def test_path_with_space_and_hash(tmp_path):
     s = Store(path)
     s.add_battery("battery", bat(T0))
     try:
-        assert len(query_history(path, "battery", ["soc"], T0, T0 + 1)["points"]) == 1
+        assert len(query_history(path, "battery", "battery", ["soc"], T0, T0 + 1)["points"]) == 1
     finally:
         s.close()
 
@@ -202,7 +221,7 @@ def test_path_with_space_and_hash(tmp_path):
 def test_the_connection_is_read_only(tmp_path):
     path = tmp_path / "missing.db"
     with pytest.raises(sqlite3.OperationalError):
-        query_history(str(path), "battery", ["soc"], 0, 1)
+        query_history(str(path), "battery", "battery", ["soc"], 0, 1)
     assert not path.exists()
 
 
@@ -212,10 +231,10 @@ def test_averages_of_integers_are_not_truncated(db):
     s.add_battery("battery", bat(T0 + 1, soc=41))
     s.add_charger("charger", dataclasses.replace(chg(T0), controller_temp_c=-40))
     s.add_charger("charger", dataclasses.replace(chg(T0 + 1), controller_temp_c=-41))
-    [c] = query_history(path, "charger", ["controller_temp_c"], T0, T0 + 10, 1)["points"]
+    [c] = query_history(path, "charger", "charger", ["controller_temp_c"], T0, T0 + 10, 1)["points"]
     assert c["controller_temp_c"] == {"avg": -40.5, "min": -41, "max": -40}
-    [b] = query_history(path, "battery", ["soc"], T0, T0 + 10, 1)["points"]
+    [b] = query_history(path, "battery", "battery", ["soc"], T0, T0 + 10, 1)["points"]
     assert b["soc"]["avg"] == 40.5
     s.prune(T0 + 200 * DAY)
-    [b] = query_history(path, "battery", ["soc"], T0, T0 + 10, 1)["points"]
+    [b] = query_history(path, "battery", "battery", ["soc"], T0, T0 + 10, 1)["points"]
     assert b["soc"]["avg"] == 40.5

@@ -81,13 +81,13 @@ def _sql(kind: str, fields: Sequence[str]) -> str:
 
 
 def query_history(
-    db_path: str, kind: str, fields: Sequence[str], start: float, end: float,
-    max_points: int = 200, name: str | None = None,
+    db_path: str, device: str, kind: str, fields: Sequence[str], start: float, end: float,
+    max_points: int = 200,
 ) -> dict[str, object]:
     """``fields`` of one device between ``start`` and ``end`` (both included).
 
-    ``kind`` is "battery" or "charger". There is one device of each kind so
-    far, so ``name`` may only be left out or repeat the kind.
+    ``kind`` is the device's, "battery" or "charger". A name without readings of
+    that kind gives no points; whether it exists is for the caller to know.
 
     A point holds ``ts`` (start of its bucket), ``n`` (readings in it) and
     avg/min/max of each field that has data. Pruned readings survive only as
@@ -95,8 +95,6 @@ def query_history(
     """
     if kind not in _FIELDS:
         raise ValueError(f"unknown device kind {kind!r}; use one of {', '.join(_FIELDS)}")
-    if name not in (None, kind):
-        raise ValueError(f"unknown {kind} {name!r}")
     allowed = _FIELDS[kind]
     unknown = [f for f in fields if f not in allowed]
     if unknown:
@@ -107,7 +105,7 @@ def query_history(
         raise ValueError("max_points must be from 1 to 500")
     fields = tuple(dict.fromkeys(fields))
     bucket_s = (end - start) / max_points
-    params = {"device": kind, "start": start, "end": end, "bucket": bucket_s,
+    params = {"device": device, "start": start, "end": end, "bucket": bucket_s,
               "last": max_points - 1}
     # as_uri() escapes characters such as # and ? that would end the path
     uri = Path(db_path).absolute().as_uri() + "?mode=ro"
@@ -121,4 +119,4 @@ def query_history(
             if (avg, low, high) != (None, None, None):
                 point[field] = {"avg": avg, "min": low, "max": high}
         points.append(point)
-    return {"device": kind, "start": start, "end": end, "bucket_s": bucket_s, "points": points}
+    return {"device": device, "start": start, "end": end, "bucket_s": bucket_s, "points": points}
