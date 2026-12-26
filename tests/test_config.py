@@ -1,10 +1,19 @@
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
 
 from bluepowmon import config as config_module
-from bluepowmon.config import Config, ConfigError, load_config
+from bluepowmon.config import (
+    Config,
+    ConfigError,
+    ControlConfig,
+    McpConfig,
+    NotifyConfig,
+    PollConfig,
+    load_config,
+    validate_config,
+)
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.toml"
 
@@ -220,3 +229,50 @@ def test_charger_hold_open_default_and_override(tmp_path):
     assert load_config(write(tmp_path, BASE)).charger.hold_open is False
     text = BASE + "hold_open = true\n"
     assert load_config(write(tmp_path, text)).charger.hold_open is True
+
+
+# --- [mcp] and the reusable checks -------------------------------------------
+
+def test_mcp_defaults_without_a_section(tmp_path):
+    assert load_config(write(tmp_path, BASE)).mcp == McpConfig(
+        enabled=True, host="0.0.0.0", port=8765, token="", allowed_hosts="")
+
+
+@pytest.mark.parametrize("port", [1, 65535])
+def test_mcp_port_limits_accepted(tmp_path, port):
+    assert load_config(write(tmp_path, BASE + f"\n[mcp]\nport = {port}\n")).mcp.port == port
+
+
+@pytest.mark.parametrize("line, key", [
+    ("port = 0", "port"), ("port = 65536", "port"),
+    ('host = ""', "host"), ('host = "  "', "host"),
+    ('token = "abcdefghijklmno"', "token"),  # 15 characters
+    ('token = "abcdefgh ijklmnop"', "token"),
+    ('token = "abcdefghijklmnop\\n"', "token"),
+    ('token = "abcdefghijklmnop\u00e9"', "token"),
+])
+def test_bad_mcp_value_rejected(tmp_path, line, key):
+    with pytest.raises(ConfigError, match=rf"^mcp\.{key}: ") as err:
+        load_config(write(tmp_path, BASE + f"\n[mcp]\n{line}\n"))
+    assert "abcdefgh" not in str(err.value)  # the message is logged
+
+
+def test_mcp_token_accepted_and_never_in_the_repr(tmp_path):
+    token = "abcdefghijklmnop"
+    cfg = load_config(write(tmp_path, BASE + f'\n[mcp]\ntoken = "{token}"\n'))
+    assert cfg.mcp.token == token
+    assert token not in repr(cfg)
+
+
+@pytest.mark.parametrize("change, key", [
+    ({"control": ControlConfig(mode="parked")}, "control.mode"),
+    ({"control": ControlConfig(low_soc=60, high_soc=60)}, "control.low_soc"),
+    ({"poll": PollConfig(interval_s=4)}, "poll.interval_s"),
+    ({"notify": NotifyConfig(urgent_repeat_s=59)}, "notify.urgent_repeat_s"),
+    ({"alerts": {"soc_low": float("nan")}}, "alerts.soc_low"),
+])
+def test_validate_config_checks_a_changed_config(tmp_path, change, key):
+    cfg = load_config(write(tmp_path, BASE))
+    validate_config(cfg)
+    with pytest.raises(ConfigError, match=key.replace(".", r"\.")):
+        validate_config(replace(cfg, **change))

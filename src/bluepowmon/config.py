@@ -55,6 +55,15 @@ class NotifyConfig:
 
 
 @dataclass(frozen=True)
+class McpConfig:
+    enabled: bool = True
+    host: str = "0.0.0.0"
+    port: int = 8765
+    token: str = field(default="", repr=False)  # empty = open to anyone who can reach the port
+    allowed_hosts: str = ""  # comma separated
+
+
+@dataclass(frozen=True)
 class Config:
     battery: DeviceConfig  # the chosen driver's config_type
     charger: DeviceConfig  # likewise
@@ -64,12 +73,15 @@ class Config:
     alerts: dict[str, float] = field(default_factory=dict)  # threshold overrides by name
     db_path: str = "/var/lib/bluepowmon/bluepowmon.db"
     keep_days: int = 90  # full-detail readings; older ones become hourly summaries; 0 = keep all
+    mcp: McpConfig = field(default_factory=McpConfig)
 
 
 # The systemd watchdog is pinged once per poll, so the gap between pings can
 # reach poll.interval_s plus a worst-case poll (360 s). This bound keeps that
 # below WatchdogSec=510 in deploy/bluepowmon.service (tests/test_deploy.py).
 POLL_INTERVAL_MAX_S = 110
+
+MCP_TOKEN_MIN = 16
 
 _MODES = {"storage", "travel"}
 _TOP_LEVEL = frozenset(f.name for f in fields(Config))
@@ -202,6 +214,29 @@ def _validate(control: ControlConfig, poll: PollConfig, notify: NotifyConfig) ->
     _bounded("notify.urgent_repeat_s", notify.urgent_repeat_s, 60)
 
 
+def validate_config(cfg: Config) -> None:
+    """The checks on control, poll, notify and alerts, for a config file and for
+    options changed while running; ConfigError names the key."""
+    if cfg.control.mode not in _MODES:
+        raise ConfigError(
+            f"control.mode must be one of {sorted(_MODES)}, got {cfg.control.mode!r}")
+    _validate(cfg.control, cfg.poll, cfg.notify)
+    for name, value in cfg.alerts.items():
+        _bounded(f"alerts.{name}", value)
+
+
+def _validate_mcp(mcp: McpConfig) -> None:
+    if not mcp.host.strip():
+        raise ConfigError("mcp.host: must not be empty")
+    _bounded("mcp.port", mcp.port, 1, 65535)
+    # the message must not repeat the token: it is logged
+    if mcp.token and (len(mcp.token) < MCP_TOKEN_MIN
+                      or not all("!" <= c <= "~" for c in mcp.token)):
+        raise ConfigError(
+            f"mcp.token: must be at least {MCP_TOKEN_MIN} printable ASCII characters "
+            "without spaces, or empty for no token")
+
+
 def load_config(path: str | Path) -> Config:
     try:
         with open(path, "rb") as fh:
@@ -224,6 +259,8 @@ def load_config(path: str | Path) -> Config:
     control = _section("control", raw.get("control", {}), ControlConfig)
     poll = _section("poll", raw.get("poll", {}), PollConfig)
     notify = _section("notify", raw.get("notify", {}), NotifyConfig)
+    mcp = _section("mcp", raw.get("mcp", {}), McpConfig)
+    _validate_mcp(mcp)
 
     raw_alerts = raw.get("alerts", {})
     if not isinstance(raw_alerts, dict):
@@ -238,17 +275,12 @@ def load_config(path: str | Path) -> Config:
     keep_days = _check_type("keep_days", raw.get("keep_days", Config.keep_days), 0)
     _bounded("keep_days", keep_days, 0, 36500)
 
-    if control.mode not in _MODES:
-        raise ConfigError(f"control.mode must be one of {sorted(_MODES)}, got {control.mode!r}")
-    _validate(control, poll, notify)
     assert issubclass(battery_driver, BatteryDriver)
     if control.allow_writes and not battery_driver.controls_charge:
         raise ConfigError(
             f"control.allow_writes: the {battery.driver} battery driver cannot switch charging")
-    for name, value in alerts.items():
-        _bounded(f"alerts.{name}", value)
 
-    return Config(
+    cfg = Config(
         battery=battery,
         charger=charger,
         control=control,
@@ -257,4 +289,7 @@ def load_config(path: str | Path) -> Config:
         alerts=alerts,
         db_path=db_path,
         keep_days=keep_days,
+        mcp=mcp,
     )
+    validate_config(cfg)
+    return cfg

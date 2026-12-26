@@ -1,3 +1,5 @@
+import pytest
+
 from bluepowmon.config import ControlConfig
 from bluepowmon.controller import ChargeController, Command, Mode
 from bluepowmon.readings import BatteryReading, ColdLimits
@@ -789,3 +791,136 @@ def test_rejected_resend_in_write_failed_still_backs_off():
             sends.append(t)
             c.confirm_sent(t, d.command, ok=False, delivered=True)
     assert sends == [0, 15, 30, 630, 1830]
+
+
+# --- charging override and reconfigure ---------------------------------------
+
+def forced(value, saved=None, **cfg):
+    c = ctl(saved, **cfg)
+    c.set_charging(value)
+    return c
+
+
+def test_charging_off_in_travel_sends_off():
+    d = step(forced("off"), 0, T, reading(charge_on=True))
+    assert d.command is Command.CHARGE_OFF and d.wanted_on is False
+
+
+def test_charging_off_holds_in_storage_below_the_band():
+    d = step(forced("off"), 0, S, reading(soc=40, charge_on=True))
+    assert d.command is Command.CHARGE_OFF
+
+
+def test_charging_on_in_storage_above_the_band():
+    d = step(forced("on"), 0, S, reading(soc=90, charge_on=False))
+    assert d.command is Command.CHARGE_ON and d.wanted_on is True
+
+
+def test_cold_rule_blocks_charging_on():
+    for temp in (-1.0, None):
+        d = step(forced("on"), 0, S, reading(temp=temp, charge_on=False))
+        assert d.command is Command.NONE and d.cold_blocked
+    # the latch set while off holds after switching to "on"
+    c = forced("off")
+    step(c, 0, T, reading(temp=-1.0, charge_on=False))
+    c.set_charging("on")
+    d = step(c, 60, T, reading(temp=1.0, charge_on=False))
+    assert d.command is Command.NONE and d.cold_blocked
+
+
+def test_protection_still_stops_charging_on():
+    d = step(forced("on"), 0, S, reading(charge_on=False, protections=("cell_overcharge",)))
+    assert d.command is Command.NONE and d.self_protecting
+
+
+def test_discharge_guard_wins_over_charging_off():
+    c = forced("off")
+    drawing = reading(current=-6.0, charge_on=False)
+    assert step(c, 0, T, drawing).command is Command.NONE
+    d = step(c, 30, T, drawing)
+    assert d.guard_active and d.command is Command.CHARGE_ON
+    c.confirm_sent(30, d.command, True)
+    step(c, 60, T, reading(current=0.0, charge_on=True))
+    d = step(c, 660, T, reading(current=0.0, charge_on=True))
+    assert not d.guard_active and d.command is Command.CHARGE_OFF  # off again
+
+
+def test_back_to_auto_in_storage_resumes_the_band():
+    c = ctl()
+    step(c, 0, S, reading(soc=60, charge_on=True))  # band says off
+    c.set_charging("on")
+    assert step(c, 60, S, reading(soc=55, charge_on=False)).command is Command.CHARGE_ON
+    c.set_charging("auto")
+    assert step(c, 120, S, reading(soc=57, charge_on=True)).command is Command.CHARGE_OFF
+    # and the other way round
+    step(c, 180, S, reading(soc=50, charge_on=False))  # band says on
+    c.set_charging("off")
+    assert step(c, 240, S, reading(soc=55, charge_on=True)).command is Command.CHARGE_OFF
+    c.set_charging("auto")
+    assert step(c, 300, S, reading(soc=55, charge_on=False)).command is Command.CHARGE_ON
+
+
+def test_band_follows_the_charge_during_an_override():
+    c = forced("on")
+    step(c, 0, S, reading(soc=50, charge_on=True))
+    step(c, 60, S, reading(soc=80, charge_on=True))  # past the top of the band
+    c.set_charging("auto")
+    assert step(c, 120, S, reading(soc=58, charge_on=True)).command is Command.CHARGE_OFF
+
+
+def test_charging_off_cancels_calibration_and_auto_starts_it_again():
+    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY)})
+    r = reading(soc=55, charge_on=True)
+    assert step(c, 0, S, r).calibrating
+    c.set_charging("off")
+    d = step(c, 60, S, r)
+    assert not d.calibrating and d.command is Command.CHARGE_OFF
+    # not waiting for a full charge that cannot come: no timeout, no new start
+    d = step(c, 3 * DAY, S, reading(soc=55, charge_on=False))
+    assert not d.calibrating and d.events == ()
+    c.set_charging("auto")
+    d = step(c, 3 * DAY + 60, S, reading(soc=55, charge_on=False))
+    assert "calibration_start" in d.events and d.command is Command.CHARGE_ON
+
+
+def test_set_charging_refuses_other_values():
+    c = ctl()
+    with pytest.raises(ValueError, match="charging"):
+        c.set_charging("maybe")
+    assert step(c, 0, T, reading(charge_on=True)).wanted_on is True
+
+
+def test_charging_override_is_not_in_the_snapshot():
+    assert ctl().snapshot() == forced("off").snapshot()
+
+
+def test_reconfigured_band_applies_at_the_next_step():
+    c = ctl()
+    assert step(c, 0, S, reading(soc=55, charge_on=True)).wanted_on is True
+    c.reconfigure(ControlConfig(low_soc=30, high_soc=40))
+    assert step(c, 60, S, reading(soc=55, charge_on=True)).command is Command.CHARGE_OFF
+    c.reconfigure(ControlConfig(low_soc=70, high_soc=80))
+    assert step(c, 120, S, reading(soc=55, charge_on=False)).command is Command.CHARGE_ON
+
+
+def test_reconfigure_keeps_attempts_and_latches():
+    c = ctl(write_attempts=2)
+    r = reading(temp=20.0, charge_on=False)
+    for t in (0, 15):
+        assert step(c, t, T, r).command is Command.CHARGE_ON
+        c.confirm_sent(t, Command.CHARGE_ON, True)
+    c.reconfigure(ControlConfig(write_attempts=2, low_soc=40))
+    assert step(c, 20, T, r).command is Command.NONE  # still waiting to retry
+    assert step(c, 30, T, r).write_failed
+    c.reconfigure(ControlConfig(write_attempts=2, low_soc=45))
+    assert step(c, 45, T, r).write_failed
+    step(c, 60, T, reading(temp=-1.0, charge_on=True))
+    c.reconfigure(ControlConfig())
+    assert step(c, 120, T, reading(temp=1.0, charge_on=False)).cold_blocked
+
+
+def test_shutdown_command_ignores_the_override():
+    for value in ("auto", "on", "off"):
+        c = forced(value)
+        assert c.shutdown_command(reading(charge_on=False), 5) is Command.CHARGE_ON
+        assert c.shutdown_command(reading(temp=-1.0, charge_on=False), 5) is Command.NONE

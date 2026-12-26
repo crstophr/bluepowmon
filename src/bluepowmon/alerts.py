@@ -57,6 +57,7 @@ class Context:
     max_full_ah: float | None
     charger_enabled: bool
     shore_power_in_storage: bool
+    discharge_off_requested: bool = False  # discharge was switched off on purpose
 
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
@@ -260,7 +261,7 @@ def _cold_blocked_low_soc(v: _View) -> bool | None:
 
 
 def _unrequested_off(r: BatteryReading, v: _View) -> bool | None:
-    if not r.discharge_mos_on:
+    if not r.discharge_mos_on and not v.ctx.discharge_off_requested:
         return True  # never asked for, so no decision is needed to judge it
     if r.charge_mos_on:
         return False
@@ -426,7 +427,8 @@ RULES: list[Rule] = [
     _rule("unrequested_mos_off", "Battery switched a MOS off", W,
           _when_battery(_unrequested_off), _not(_when_battery(_unrequested_off)),
           lambda v: "Battery switched off its "
-                    + ("discharge" if not v.ctx.battery.discharge_mos_on else "charge")
+                    + ("discharge" if not v.ctx.battery.discharge_mos_on
+                       and not v.ctx.discharge_off_requested else "charge")
                     + " path without being asked"),
     _rule("discharge_guard", "Discharge guard", W, _flag("guard_active"),
           _not(_flag("guard_active")),
@@ -494,11 +496,7 @@ class AlertEngine:
         rules: Sequence[Rule] = RULES,
     ) -> None:
         self._rules = rules
-        unknown = sorted(set(thresholds) - set(DEFAULT_THRESHOLDS))
-        if unknown:
-            raise ValueError(f"unknown alert threshold: {', '.join(unknown)}")
-        self._th = {**DEFAULT_THRESHOLDS, **thresholds}
-        self._repeat_s = urgent_repeat_s
+        self.reconfigure(thresholds, urgent_repeat_s)
         # persisted (see snapshot)
         self._active: dict[str, Tier] = {}
         self._noted: set[str] = set()
@@ -510,6 +508,25 @@ class AlertEngine:
         self._messages: dict[str, str] = {}
         if saved:
             self._restore(saved)
+
+    def reconfigure(self, thresholds: dict[str, float], urgent_repeat_s: int) -> None:
+        """Use new thresholds from the next evaluate; a name left out gets its
+        default. Active alerts and running timers are kept: an active alert ends
+        by its (new) clear value."""
+        unknown = sorted(set(thresholds) - set(DEFAULT_THRESHOLDS))
+        if unknown:
+            raise ValueError(f"unknown alert threshold: {', '.join(unknown)}")
+        self._th = {**DEFAULT_THRESHOLDS, **thresholds}
+        self._repeat_s = urgent_repeat_s
+
+    def active(self) -> list[dict[str, str]]:
+        """The active alerts. The message is the one from when it was raised; after
+        a restart that is not known and the title stands in."""
+        return [
+            {"key": r.key, "tier": self._active[r.key].value, "title": r.title,
+             "message": self._messages.get(r.key, r.title)}
+            for r in self._rules if r.key in self._active
+        ]
 
     # --- persistence ---------------------------------------------------------
 

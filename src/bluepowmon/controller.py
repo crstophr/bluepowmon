@@ -6,7 +6,8 @@ whether each command it sent was acknowledged.
 
 Rules, in priority order (spec section 6):
 1. No reading, or one older than temp_max_age_s: do nothing, no opinion.
-2. Work out the wanted state (mode, storage band, discharge guard, calibration).
+2. Work out the wanted state (mode, storage band, discharge guard, calibration;
+   the charging option "on" or "off" replaces all of these but the guard).
 3. Cold rule: never send "on" while the cell is cold, recovering, or unknown.
 4. Battery reports charge off with a charge-blocking protection flag: it is
    protecting itself.
@@ -64,6 +65,7 @@ def _cell_temp(reading: BatteryReading) -> float | None:
     return t
 
 
+_CHARGING = ("auto", "on", "off")
 _UNSET = object()  # "no mode seen yet", distinct from mode None
 
 
@@ -73,11 +75,25 @@ class ChargeController:
         it clears only by the normal rule (temperature reaching the recover value)."""
         self._limits = limits
 
+    def reconfigure(self, cfg: ControlConfig) -> None:
+        """Use a new config from the next step. Attempts, latches and the band
+        memory are left as they are; the next step judges them by the new values."""
+        self._cfg = cfg
+
+    def set_charging(self, value: str) -> None:
+        """The charging option, "auto" | "on" | "off", from the next step. It only
+        changes the wanted state: every rule on sending still applies. Not part of
+        the snapshot, so the caller sets it again after a restart."""
+        if value not in _CHARGING:
+            raise ValueError(f"charging: must be one of {', '.join(_CHARGING)}, got {value!r}")
+        self._charging = value
+
     def __init__(
         self, cfg: ControlConfig, limits: ColdLimits, saved: dict[str, str] | None = None
     ) -> None:
         self._cfg = cfg
         self._limits = limits
+        self._charging = "auto"
         # persisted across restarts (see snapshot)
         self._storage_on: bool | None = None  # band memory: last wanted state in storage
         self._cold_latched = False
@@ -187,6 +203,8 @@ class ChargeController:
         self, wall: float, mode: Mode | None, r: BatteryReading, events: list[str]
     ) -> None:
         cfg = self._cfg
+        # charging held off: the battery cannot get full, so none starts or runs
+        possible = mode is Mode.STORAGE and self._charging != "off"
         if self._calibrating:
             if r.soc >= 100 or any(classify_flag(p) == "over_voltage" for p in r.protections):
                 self._calibrating = False
@@ -194,7 +212,7 @@ class ChargeController:
                 self._last_calibration = wall if wall >= MIN_PLAUSIBLE_WALL else None
                 events.append("calibration_done")
                 return
-            if mode is not Mode.STORAGE:
+            if not possible:
                 self._calibrating = False  # cancelled: not a completed calibration
                 self._calibration_started = None
                 return
@@ -218,7 +236,7 @@ class ChargeController:
         if self._last_calibration is None or self._last_calibration > wall:
             self._last_calibration = wall  # unset, or the clock went back
         if (
-            mode is Mode.STORAGE
+            possible
             and cfg.calibration_days > 0
             and cfg.shore_power_in_storage
             and wall - self._last_calibration >= cfg.calibration_days * 86400
@@ -228,6 +246,12 @@ class ChargeController:
             events.append("calibration_start")
 
     def _wanted(self, mode: Mode | None, r: BatteryReading) -> bool:
+        wanted = self._wanted_auto(mode, r)  # always run: it keeps the band memory going
+        if self._charging == "off":
+            return self._guard_active
+        return wanted or self._charging == "on"
+
+    def _wanted_auto(self, mode: Mode | None, r: BatteryReading) -> bool:
         if mode is not Mode.STORAGE:
             return True  # travel, or unknown mode: fail toward charging
         if self._storage_on is None:

@@ -684,3 +684,75 @@ def test_balancing_holds_without_a_board_temperature():
     events = run(eng, [121, LONG], battery=bat(cell_voltages=AT_TOP, pcb_temp_c=None,
                                                mos_temp_c=25.0))
     assert kinds(events, "balancing") == []
+
+
+# --- reconfigure and active alerts -------------------------------------------
+
+def test_new_threshold_applies_at_the_next_evaluate_and_keeps_active_alerts():
+    eng = engine(soc_low_hold_s=0, soc_low_clear=28)
+    low = {"battery": bat(soc=24)}
+    assert kinds(run(eng, [0], **low), "soc_low") == ["raised"]
+    eng.reconfigure({"soc_low": 20, "soc_low_clear": 26, "temp_high": 15,
+                     "temp_high_hold_s": 0}, 1800)
+    events = run(eng, [60], **low)
+    assert kinds(events, "soc_low") == []  # still active, not raised again
+    assert kinds(events, "temp_high") == ["raised"]
+    assert kinds(run(eng, [120], battery=bat(soc=26)), "soc_low") == ["cleared"]
+
+
+def test_reconfigure_goes_back_to_the_defaults_it_is_not_given():
+    eng = engine(soc_low=60, soc_low_hold_s=0)
+    eng.reconfigure({}, 1800)
+    assert run(eng, [0, LONG]) == []
+
+
+def test_reconfigure_keeps_the_hold_and_repeat_timers():
+    eng = engine(soc_urgent_hold_s=60)
+    very_low = {"battery": bat(soc=10)}
+    run(eng, [0], **very_low)
+    eng.reconfigure({"soc_urgent_hold_s": 90}, 1800)
+    assert kinds(run(eng, [89], **very_low), "soc_urgent") == []
+    assert kinds(run(eng, [90], **very_low), "soc_urgent") == ["raised"]
+    eng.reconfigure({}, 300)
+    assert kinds(run(eng, [389, 390], **very_low), "soc_urgent") == ["repeat"]
+
+
+def test_reconfigure_with_an_unknown_name_changes_nothing():
+    eng = engine(soc_low=60, soc_low_hold_s=0)
+    with pytest.raises(ValueError, match="bogus"):
+        eng.reconfigure({"bogus": 1}, 60)
+    assert kinds(run(eng, [0]), "soc_low") == ["raised"]
+
+
+def test_active_lists_the_alerts():
+    eng = engine(soc_low_hold_s=0)
+    assert eng.active() == []
+    run(eng, [0], battery=bat(soc=24))
+    assert eng.active() == [{
+        "key": "soc_low", "tier": "warning", "title": "Low state of charge",
+        "message": "State of charge 24% (below 25%)"}]
+    # after a restart the message is not known any more: the title stands in
+    assert engine(saved=eng.snapshot()).active()[0]["message"] == "Low state of charge"
+    run(eng, [60], battery=bat(soc=55))
+    assert eng.active() == []
+
+
+def test_requested_discharge_off_is_not_an_unrequested_one():
+    off = {"battery": bat(discharge_mos_on=False)}
+    key = "unrequested_mos_off"
+    assert kinds(run(engine(), [0, 200], **off), key) == ["raised"]
+    eng = engine()
+    assert kinds(run(eng, [0, 200], **off, discharge_off_requested=True), key) == []
+    both = {"battery": bat(discharge_mos_on=False, charge_mos_on=False)}
+    events = [e for e in run(eng, [300, 500], **both, discharge_off_requested=True)
+              if e.key == key]
+    assert [e.kind for e in events] == ["raised"]
+    assert "its charge path" in events[0].message
+
+
+def test_requested_discharge_off_clears_the_alert_already_raised():
+    eng = engine()
+    off = {"battery": bat(discharge_mos_on=False)}
+    run(eng, [0, 200], **off)
+    events = run(eng, [260], **off, discharge_off_requested=True)
+    assert kinds(events, "unrequested_mos_off") == ["cleared"]
