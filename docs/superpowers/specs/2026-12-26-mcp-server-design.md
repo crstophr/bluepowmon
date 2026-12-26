@@ -21,7 +21,7 @@ The owner wants to connect LLMs to the Pi and talk to it: ask for values and his
 4. **The Pi checks every value** against fixed ranges at proposal and again when applying.
 5. **Every applied change is recorded** in the database and sent as a WARNING alert (so it reaches the phone if ntfy is set up).
 6. **Never sent, no tool exists:** factory reset, calibration, passwords, restart, short-circuit settings, clear history, firmware.
-7. **Private data stays on the Pi:** serial numbers, the battery's identity string, Bluetooth addresses, URLs and tokens are never returned. LLM providers would otherwise receive them.
+7. **Private data stays on the Pi:** serial numbers, the battery's identity string, Bluetooth addresses, URLs and tokens are never returned. LLM providers would otherwise receive them. Text that can carry them by accident, such as Bluetooth error messages, is cleaned on its way out: device addresses, anything shaped like one, configured URLs and tokens.
 
 ## Approaches
 
@@ -51,7 +51,8 @@ allowed_hosts = ""
 - The HTTP server runs in the service's event loop. If the port is taken it logs an error and tries again every 60 s. If the library cannot be imported it logs an error and stays off. It never ends the process and installs no signal handlers.
 - History queries run in a thread on their own read-only database connection.
 - MCP device work takes a per-device lock that the polls also take, so there is never more than one call per device. One operation is at most three driver calls (read, write, read back) plus a 3 s settling wait; the systemd limits grow by that. A second operation for the same device is refused as busy.
-- Once started, a write runs to its end even if the client disconnects. No new operation starts during shutdown.
+- Once started, a write runs to its end, including its record, even if the client disconnects or the service is stopping; the stop limit counts that. An operation still waiting for its turn when the service stops is dropped. Alerts about changes are queued and go out with the next poll, so no client can hold up the polls through slow sends.
+- After MCP switches the battery's output off, the alert that the battery did so "without being asked" stays quiet.
 
 ## Tools
 
@@ -79,9 +80,9 @@ A driver declares its writable settings and does the writing. The contract gains
 | `setting_values(raw, reading)` | present values by key |
 | `check_setting(key, value, current)` | rules between settings; `ValueError` explains |
 | `write_setting(key, value)` | write once; return after the device acknowledged |
-| `private_labels` | rows of `describe_settings` that must not leave the Pi |
+| `private_settings` | keys of `read_settings` that hold identity (battery DP 146, charger `0x001F`); dropped before anything is decoded |
 
-**Applying:** read the present values; stop if the value is no longer the one in the proposal; check again; write once, never repeated; wait 3 s; read back. The result is judged by the read-back: `confirmed`, `not_changed`, or `unverified` if it could not be read. Other settings that moved are listed (the charger moves several with the boost voltage). The read-back is stored as a settings snapshot, so the daily check does not report the change again.
+**Applying:** record the attempt durably first, because cutting the output can also cut the Pi's power; read the present values (one driver call: `read` for live settings, `read_settings` for the others); stop if the value is no longer the one in the proposal; check again; write once, never repeated; wait 3 s; read back. The result is judged by the read-back: `confirmed`, `not_changed`, or `unverified` if it could not be read. Other settings that moved are listed (the charger moves several with the boost voltage). The read-back is stored as a settings snapshot, so the daily check does not report the change again.
 
 ### Battery (WattCycle)
 
@@ -89,17 +90,17 @@ A driver declares its writable settings and does the writing. The contract gains
 |---|---|---|---|
 | `charge_voltage_limit` | 13.8 to 14.6 V, 0.1 | DP 77, V x 100 | DP 70 bytes 30-31 |
 | `charge_current_limit` | 10 to 210 A, 1 | DP 84, amps + `0x4000` | DP 70 word at 66, low 14 bits, 0.1 A |
-| `discharge_current_limit` | 10 to 210 A, 1 | DP 86, amps + `0xC000` | DP 70 word at 75, low 14 bits, 0.1 A |
+| `discharge_current_limit` | 10 to 210 A, 1; not below the present discharge current | DP 86, amps + `0xC000` | DP 70 word at 75, low 14 bits, 0.1 A |
 | `discharge_cutoff_voltage` | 10.0 to 12.0 V, 0.1; below its recover value | DP 80, V x 100 | DP 70 bytes 45-46 |
 | `charge_high_temp` | 40 to 55 C, 1 | DP 2, C x 10 + 2730 | DP 1 item 0 |
 | `charge_low_temp` | 0 to 10 C, 1; at or below its recover value | DP 4 | DP 1 item 1 |
 | `discharge_high_temp` | 45 to 60 C, 1 | DP 6 | DP 1 item 2 |
 | `discharge_low_temp` | -20 to 5 C, 1; at or below its recover value | DP 8 | DP 1 item 3 |
 | `sleep_timeout` | 5 to 60 min, 1 | DP 56 | DP 50 word at 31 |
-| `parallel_mode` | on, off | fixed values below | DP 70: on if cell over-voltage recovery is 3.54 V |
+| `parallel_mode` | on, off | fixed values below | DP 70: on or off only if every value of that set matches, else unknown |
 | `discharge` | on, off | DP 131, one byte | status register (live) |
 
-The high temperature limits must stay above their recover values. Ranges **(builder)** end at the battery's factory value on the dangerous side: MCP can make protection stricter, never looser. Parallel Mode on writes DP 71 = 3650, 72 = 3540, 77 = 1460; off writes 71 = 3650, 72 = 3350, 77 = 1460, 78 = 1340, in that order, stopping at the first failure. Its warning says it also resets the charge voltage limit to 14.6 V. `discharge` off warns that it cuts power to everything on the battery, including the charger and possibly this Pi, after which only the phone app can restore it.
+The high temperature limits must stay above their recover values. Ranges **(builder)** end at the battery's factory value on the dangerous side: MCP can make protection stricter, never looser. Parallel Mode on writes DP 71 = 3650, 72 = 3540, 77 = 1460; off writes 71 = 3650, 72 = 3350, 77 = 1460, 78 = 1340, in that order, stopping at the first failure. Its warning says it also resets the charge voltage limit to 14.6 V. `discharge` off warns that it cuts power to everything on the battery, including the charger and possibly this Pi, after which only the phone app can restore it. `discharge_current_limit` carries the same warning, because a larger load would trip it.
 
 After a change to `charge_low_temp` the service reads the cold limits again at the next poll, which follows at once.
 
@@ -128,13 +129,13 @@ Order kept in user type: over-voltage above equalization, equalization at or abo
 
 Changeable while running: `mode`, `charging`, `low_soc`, `high_soc`, `calibration_days`, `calibration_max_hours`, `shore_power_in_storage`, `poll_interval_s`, `urgent_repeat_s`, and every alert threshold as `alert.<name>`. The same checks as for the config file apply to the result.
 
-- The service cannot write its config file, so changes are kept in the database as overrides, on top of the config file, and survive restarts. A null value removes the override. Active overrides are logged at start. One that no longer passes the checks is ignored with a warning.
-- `charging` exists only as an override. `off` stops charging in either mode until changed, or until the charge falls to `low_soc`, when it returns to `auto` with a WARNING note, so a forgotten "off" cannot drain the battery. The discharge guard still works. `on` charges in storage mode as in travel mode. It is refused while `allow_writes` is false, because it would do nothing.
+- The service cannot write its config file, so changes are kept in the database as overrides, on top of the config file, and survive restarts. A null value removes the override. Active overrides are logged at start. They are checked together first, so a pair that is only valid together survives; if that fails, the ones that break the checks are ignored with a warning. An active `charging` is applied before the controller's first decision.
+- `charging` exists only as an override. `off` stops charging in either mode until changed, or until the charge falls to `low_soc` or 20%, whichever is higher, when it returns to `auto` with a WARNING note, so a forgotten "off" cannot drain the battery. The return takes effect even if the database cannot be written. The discharge guard still works. `on` charges in storage mode as in travel mode. It is refused while `allow_writes` is false, because it would do nothing.
 - Safety timing (discharge guard, temperature age, write retries), `keep_days` and `db_path` stay in the config file only.
 
 ## Database
 
-New tables: `events` (every alert and note, pruned with the readings) and `changes` (time, target, key, old, new, result, detail; kept for good).
+New tables: `events` (every alert and note, pruned with the readings) and `changes` (time, target, key, old, new, result, detail; written as `started` before a device write and completed afterwards; kept for good).
 
 ## Not included
 

@@ -66,8 +66,9 @@ class Driver(ABC):
     # settings that can be written. A driver that declares any must also
     # override setting_values and write_setting.
     settings: ClassVar[tuple[Setting, ...]] = ()
-    # labels of describe_settings rows that must not leave the machine
-    private_labels: ClassVar[frozenset[str]] = frozenset()
+    # keys of read_settings holding serial numbers or other identity: never shown
+    # to outside clients, neither decoded nor raw
+    private_settings: ClassVar[frozenset[int]] = frozenset()
 
     @classmethod
     @abstractmethod
