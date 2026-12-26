@@ -16,10 +16,19 @@ from test_service import Rig, bat, chg, clock, config, store  # noqa: F401
 from bluepowmon import cli
 from bluepowmon.alerts import DEFAULT_THRESHOLDS, OPTIONAL_RULES
 from bluepowmon.config import ConfigError, load_config
-from bluepowmon.drivers import BatteryDriver, DeviceConfig, DriverError, registry
+from bluepowmon.drivers import (
+    BatteryDriver,
+    DeviceConfig,
+    DriverError,
+    WriteRejected,
+    registry,
+)
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.drivers.registry import BUILT_IN, DriverLoadError, available, load_driver
+from bluepowmon.drivers.renogy import RenogyCharger
+from bluepowmon.drivers.wattcycle import WattcycleBattery
 from bluepowmon.readings import ColdLimits
+from bluepowmon.settings import Setting
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "bluepowmon"
 ALL_DRIVERS = [(kind, name) for kind, names in BUILT_IN.items() for name in names]
@@ -145,6 +154,32 @@ class Loose(ExampleBattery):
         raise ValueError("no such adapter")
 
 
+_SETTING = Setting(key="float_voltage", title="Float voltage", kind="number")
+
+
+class NoWrite(ExampleBattery):
+    settings = (_SETTING,)
+
+    def setting_values(self, raw, reading=None):
+        return {}
+
+
+class NoValues(ExampleBattery):
+    settings = (_SETTING,)
+
+    async def write_setting(self, key, value):
+        pass
+
+
+class Writable(NoWrite):
+    async def write_setting(self, key, value):
+        pass
+
+
+class TwiceTheKey(Writable):
+    settings = (_SETTING, _SETTING)
+
+
 @pytest.mark.parametrize("target, message", [
     ("example_drivers:Missing", "cannot be loaded"),
     ("no_such_module_here:X", "cannot be loaded"),
@@ -153,11 +188,45 @@ class Loose(ExampleBattery):
     ("test_drivers:NoRead", "does not provide read"),
     ("test_drivers:NoLimits", "does not provide read_cold_limits"),
     ("test_drivers:OptionalKey", "config key pin must be"),
+    ("test_drivers:NoWrite", "does not provide write_setting"),
+    ("test_drivers:NoValues", "does not provide setting_values"),
+    ("test_drivers:TwiceTheKey", "setting key float_voltage is declared twice"),
 ])
 def test_bad_plugin_is_refused(plugins, target, message):
     plugins[:] = [EntryPoint("bad", target, "bluepowmon.battery_drivers")]
     with pytest.raises(DriverLoadError, match=message):
         load_driver("battery", "bad")
+
+
+def test_driver_with_settings_it_can_write_is_accepted(plugins):
+    plugins[:] = [EntryPoint("ok", "test_drivers:Writable", "bluepowmon.battery_drivers")]
+    assert load_driver("battery", "ok") is Writable
+
+
+async def test_a_driver_has_no_settings_unless_it_says_so():
+    driver = ExampleCharger(None, None)
+    assert driver.settings == () and driver.private_labels == frozenset()
+    assert driver.setting_values({1: b"\x00"}) == {}
+    assert driver.check_setting("x", 1, {}) is None
+    with pytest.raises(DriverError, match="cannot write settings"):
+        await driver.write_setting("x", 1)
+
+
+@pytest.mark.parametrize("fake, real", [(FakeBattery, WattcycleBattery),
+                                        (FakeCharger, RenogyCharger)])
+async def test_fake_drivers_record_setting_writes(fake, real):
+    for member in ("settings", "setting_values", "check_setting"):
+        assert getattr(fake, member) is getattr(real, member)
+    assert fake([bat()]).settings is real.settings  # not shadowed by the raw bytes
+    written = []
+    driver = fake([bat()], on_setting_write=lambda *args: written.append(args))
+    await driver.write_setting("k", 2)
+    assert driver.setting_writes == [("k", 2)] and written == [(driver, "k", 2)]
+    driver = fake([bat()], setting_write_error=WriteRejected("no"),
+                  on_setting_write=lambda *args: written.append(args))
+    with pytest.raises(WriteRejected):
+        await driver.write_setting("k", 3)
+    assert driver.setting_writes == [("k", 3)] and len(written) == 1
 
 
 def test_two_packages_with_one_name_are_refused(plugins):

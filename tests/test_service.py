@@ -1429,8 +1429,8 @@ async def test_settings_read_at_start_and_daily(clock, store):
     rig = Rig(clock, store, config(charger=True), b, charger=c)
     await rig.polls(1)
     assert b.settings_reads == 1 and c.settings_reads == 1
-    assert set(store.latest_settings("battery")) == set(b.settings)
-    assert set(store.latest_settings("charger")) == set(c.settings)
+    assert set(store.latest_settings("battery")) == set(b.raw_settings)
+    assert set(store.latest_settings("charger")) == set(c.raw_settings)
     clock.advance(3600)
     await rig.svc.poll_once()
     assert b.settings_reads == 1 and c.settings_reads == 1
@@ -1517,7 +1517,7 @@ async def test_changed_setting_raises_info_note(clock, store):
     b = FakeBattery([bat(55)])
     rig = Rig(clock, store, config(), b)
     await rig.polls(1)
-    b.settings = {**b.settings, 70: b"\x99\x98"}
+    b.raw_settings = {**b.raw_settings, 70: b"\x99\x98"}
     clock.advance(service.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     [note] = settings_notes(rig)
@@ -1529,7 +1529,7 @@ async def test_changed_setting_raises_info_note(clock, store):
 async def test_settings_change_seen_after_restart(clock, store):
     b = FakeBattery([bat(55)])
     await Rig(clock, store, config(), b).polls(1)
-    b.settings = {**b.settings, 1: b"\x01\x02\x03"}
+    b.raw_settings = {**b.raw_settings, 1: b"\x01\x02\x03"}
     clock.advance(60)
     rig = Rig(clock, store, config(), b)  # a new service on the same database
     await rig.polls(1)
@@ -1541,16 +1541,16 @@ async def test_charger_clock_change_is_not_a_settings_change(clock, store):
     c = FakeCharger([chg()])
     rig = Rig(clock, store, config(charger=True), FakeBattery([bat(55)]), charger=c)
     await rig.polls(1)
-    block = bytearray(c.settings[0xE001])
+    block = bytearray(c.raw_settings[0xE001])
     block[33 * 2:39 * 2] = bytes(range(100, 112))
-    c.settings = {**c.settings, 0xE001: bytes(block)}
+    c.raw_settings = {**c.raw_settings, 0xE001: bytes(block)}
     clock.advance(service.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     assert settings_notes(rig) == []
     stored = store.latest_settings("charger")[0xE001]
     assert stored == block.hex()  # stored as read
     block[33 * 2 - 1] += 1  # just outside the clock
-    c.settings = {**c.settings, 0xE001: bytes(block)}
+    c.raw_settings = {**c.raw_settings, 0xE001: bytes(block)}
     clock.advance(service.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     [note] = settings_notes(rig)
@@ -1562,8 +1562,8 @@ async def test_unwatched_change_is_stored_without_note(clock, store):
     c = FakeCharger([chg()])
     rig = Rig(clock, store, config(charger=True), b, charger=c)
     await rig.polls(1)
-    b.settings = {**b.settings, 50: b"\x50\x51", 30: b"\x30", 146: b"\x92"}
-    c.settings = {**c.settings, 0x001F: b"\x00\x09" * 9}
+    b.raw_settings = {**b.raw_settings, 50: b"\x50\x51", 30: b"\x30", 146: b"\x92"}
+    c.raw_settings = {**c.raw_settings, 0x001F: b"\x00\x09" * 9}
     clock.advance(service.SETTINGS_REFRESH_S)
     await rig.svc.poll_once()
     assert settings_notes(rig) == []

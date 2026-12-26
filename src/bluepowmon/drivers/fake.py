@@ -1,18 +1,21 @@
 """Scripted drivers for tests: no Bluetooth.
 
 They stand in for the WattCycle battery and the Renogy charger, and share those
-drivers' knowledge of settings and alerts.
+drivers' knowledge of settings and alerts. The bytes read_settings returns are in
+``raw_settings``: ``settings`` is the driver contract's list of writable ones.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from typing import Self
 
 from bluepowmon.drivers import BatteryDriver, ChargerDriver, DeviceConfig, DriverError, Find
 from bluepowmon.drivers.renogy import CHARGER_SETTINGS_BLOCKS, RenogyCharger
 from bluepowmon.drivers.wattcycle import BATTERY_SETTINGS_DPS, WattcycleBattery
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
+from bluepowmon.settings import Value
 
 
 class _Script:
@@ -41,11 +44,35 @@ def _default_charger_settings() -> dict[int, bytes]:
     return {start: bytes(range(2 * count)) for start, count in CHARGER_SETTINGS_BLOCKS}
 
 
-class FakeBattery(BatteryDriver):
+class _SettingWrites:
+    """write_setting for both fakes: records every attempt."""
+
+    def _script_setting_writes(
+        self,
+        error: DriverError | None,
+        on_write: Callable[[Self, str, Value], None] | None,
+    ) -> None:
+        self.setting_writes: list[tuple[str, Value]] = []
+        self._setting_write_error = error  # every setting write raises this
+        self._on_setting_write = on_write  # called after one that succeeds
+
+    async def write_setting(self, key: str, value: Value) -> None:
+        self.setting_writes.append((key, value))
+        if self._setting_write_error is not None:
+            raise self._setting_write_error
+        if self._on_setting_write is not None:
+            self._on_setting_write(self, key, value)
+
+
+# the mixin comes first so that its write_setting overrides the driver base's
+class FakeBattery(_SettingWrites, BatteryDriver):
     controls_charge = True
     watched_settings = WattcycleBattery.watched_settings
     alert_rules = WattcycleBattery.alert_rules
     describe_settings = WattcycleBattery.describe_settings
+    settings = WattcycleBattery.settings
+    setting_values = WattcycleBattery.setting_values
+    check_setting = WattcycleBattery.check_setting
 
     @classmethod
     def from_config(cls, cfg: DeviceConfig, find: Find) -> FakeBattery:
@@ -62,10 +89,13 @@ class FakeBattery(BatteryDriver):
         clock: Callable[[], float] | None = None,
         settings: dict[int, bytes] | None = None,
         settings_failures: int = 0,
+        setting_write_error: DriverError | None = None,
+        on_setting_write: Callable[[FakeBattery, str, Value], None] | None = None,
     ) -> None:
         self._script = _Script(script)
+        self._script_setting_writes(setting_write_error, on_setting_write)
         # public so tests can change what the next read_settings returns
-        self.settings = settings if settings is not None else _default_battery_settings()
+        self.raw_settings = settings if settings is not None else _default_battery_settings()
         self._settings_failures = settings_failures  # the first N settings reads raise
         self.settings_reads = 0
         self.closes = 0
@@ -106,7 +136,7 @@ class FakeBattery(BatteryDriver):
         self.settings_reads += 1
         if self.settings_reads <= self._settings_failures:
             raise DriverError("settings not available")
-        return dict(self.settings)
+        return dict(self.raw_settings)
 
     async def set_charge_mos(self, on: bool) -> None:
         self.writes.append(on)
@@ -118,11 +148,14 @@ class FakeBattery(BatteryDriver):
             self._charge_on = on
 
 
-class FakeCharger(ChargerDriver):
+class FakeCharger(_SettingWrites, ChargerDriver):
     watched_settings = RenogyCharger.watched_settings
     comparable_setting = RenogyCharger.comparable_setting
     describe_settings = RenogyCharger.describe_settings
     describe_live = RenogyCharger.describe_live
+    settings = RenogyCharger.settings
+    setting_values = RenogyCharger.setting_values
+    check_setting = RenogyCharger.check_setting
 
     @classmethod
     def from_config(cls, cfg: DeviceConfig, find: Find) -> FakeCharger:
@@ -134,10 +167,13 @@ class FakeCharger(ChargerDriver):
         clock: Callable[[], float] | None = None,
         settings: dict[int, bytes] | None = None,
         settings_failures: int = 0,
+        setting_write_error: DriverError | None = None,
+        on_setting_write: Callable[[FakeCharger, str, Value], None] | None = None,
     ) -> None:
         self._script = _Script(script)
+        self._script_setting_writes(setting_write_error, on_setting_write)
         self._clock = clock
-        self.settings = settings if settings is not None else _default_charger_settings()
+        self.raw_settings = settings if settings is not None else _default_charger_settings()
         self._settings_failures = settings_failures
         self.settings_reads = 0
         self.closes = 0
@@ -161,4 +197,4 @@ class FakeCharger(ChargerDriver):
         self.settings_reads += 1
         if self.settings_reads <= self._settings_failures:
             raise DriverError("settings not available")
-        return dict(self.settings)
+        return dict(self.raw_settings)

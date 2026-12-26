@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
+from bluepowmon.settings import Setting, Value
 
 # (label, value) lines for `snapshot --full`
 Rows = list[tuple[str, str]]
@@ -62,6 +63,11 @@ class Driver(ABC):
     alert_defaults: ClassVar[Mapping[str, float]] = {}
     # rules from alerts.OPTIONAL_RULES that make sense for this device
     alert_rules: ClassVar[frozenset[str]] = frozenset()
+    # settings that can be written. A driver that declares any must also
+    # override setting_values and write_setting.
+    settings: ClassVar[tuple[Setting, ...]] = ()
+    # labels of describe_settings rows that must not leave the machine
+    private_labels: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     @abstractmethod
@@ -86,6 +92,24 @@ class Driver(ABC):
     def describe_live(self, reading: Any) -> Rows:
         """Further live values of a reading for `snapshot --full`."""
         return []
+
+    def setting_values(
+        self, raw: Mapping[int, bytes], reading: Any = None
+    ) -> dict[str, Value]:
+        """Present values by setting key, from what read_settings returned and,
+        for live settings, the last reading. Must not raise on odd data: leave
+        the key out. May add helper values that check_setting needs."""
+        return {}
+
+    def check_setting(self, key: str, value: Value, current: Mapping[str, Value]) -> None:
+        """Rules between settings; raise ValueError that explains. ``value`` has
+        passed Setting.parse. ``current`` is from setting_values and may lack keys."""
+        return None
+
+    async def write_setting(self, key: str, value: Value) -> None:
+        """Write once and return after the device acknowledged. Raises
+        DriverError, WriteRejected if the device answers with a refusal."""
+        raise DriverError("this driver cannot write settings")
 
     async def close(self) -> None:
         """End a connection the driver is holding open, if any. Never raises."""

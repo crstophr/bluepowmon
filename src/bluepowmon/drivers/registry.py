@@ -22,6 +22,7 @@ DEFAULT_DRIVER = {"battery": "wattcycle", "charger": "renogy"}
 
 _BASE: dict[str, type[Driver]] = {"battery": BatteryDriver, "charger": ChargerDriver}
 _CONTROL_METHODS = ("read_cold_limits", "set_charge_mos")
+_SETTING_METHODS = ("setting_values", "write_setting")
 
 
 class DriverLoadError(ValueError):
@@ -79,3 +80,13 @@ def _check(kind: str, name: str, cls: object) -> None:
                 raise DriverLoadError(
                     f"{kind} driver {name!r} says it controls charging but does not "
                     f"provide {method}")
+    if cls.settings:
+        for method in _SETTING_METHODS:
+            if getattr(cls, method) is getattr(Driver, method):
+                raise DriverLoadError(
+                    f"{kind} driver {name!r} declares settings but does not provide {method}")
+        keys = [setting.key for setting in cls.settings]
+        for key in keys:
+            if keys.count(key) > 1:
+                raise DriverLoadError(
+                    f"{kind} driver {name!r}: setting key {key} is declared twice")
