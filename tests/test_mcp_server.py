@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+import math
 import signal
 import socket
 import subprocess
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -15,6 +17,7 @@ from mcp import Client
 from bluepowmon import mcp_server
 from bluepowmon.config import McpConfig
 from bluepowmon.control_api import ApiError
+from bluepowmon.history import BATTERY_FIELDS, CHARGER_FIELDS
 from bluepowmon.mcp_server import Guard, host_allowed, serve
 
 TOKEN = "test-token-0123456789"
@@ -318,6 +321,62 @@ async def test_rejected_arguments_do_not_echo_the_value():
     assert result.is_error and "secret" not in result.content[0].text
 
 
+async def descriptions():
+    async with Client(mcp_server.build_server(StubApi())) as client:
+        return {t.name: t.description for t in (await client.list_tools()).tools}
+
+
+async def test_texts_name_the_target_of_an_option():
+    texts = await descriptions()
+    for name in ("get_options", "propose_change"):
+        assert "poll_interval_s" in texts[name] and "urgent_repeat_s" in texts[name]
+        assert "mode" in texts[name] and "alert thresholds" in texts[name]
+    # an option of a device is an option too, and null works on it as well
+    assert "service option" not in texts["propose_change"]
+
+
+async def test_texts_explain_every_result():
+    text = (await descriptions())["apply_change"]
+    for result in ("confirmed", "not_changed", "unverified", "refused", "applied"):
+        assert result in text
+
+
+async def test_history_text_gives_the_unit_of_every_field():
+    text = (await descriptions())["get_history"]
+    units = {"voltage": "V", "current": "A", "soc": "%", "cell_spread": "V", "remaining_ah": "Ah",
+             "cell_temp_c": "C", "pv_current": "A", "controller_temp_c": "C"}
+    for field in (*BATTERY_FIELDS, *CHARGER_FIELDS):
+        assert f"{field} (" in text
+    for field, unit in units.items():
+        assert f"{field} ({unit}" in text
+
+
+async def test_results_never_hold_nan():
+    api = StubApi()
+    api.options = lambda: {"a": math.nan, "b": [1.5, math.inf, {"c": -math.inf}], "d": (True, 2)}
+    async with Client(mcp_server.build_server(api)) as client:
+        result = await client.call_tool("get_options", {})
+    assert "NaN" not in result.content[0].text and "Infinity" not in result.content[0].text
+    assert answer(result) == {"a": None, "b": [1.5, None, {"c": None}], "d": [True, 2]}
+
+
+@pytest.mark.parametrize("arguments", [
+    '{"device": "x", "hours": NaN}', '{"device": "x", "end_hours_ago": -Infinity}',
+    '{"device": "x", "hours": "nan"}', '{"device": "x", "hours": 1e999}',
+    '{"target": "x", "key": "k", "value": NaN}', '{"target": "x", "key": "k", "value": Infinity}',
+])
+async def test_nan_arguments_are_refused(arguments):
+    api = StubApi()
+    name = "propose_change" if "target" in arguments else "get_history"
+    body = ('{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": '
+            f'{{"name": "{name}", "arguments": {arguments}}}}}')
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    async with running(api) as (url, _, _), httpx.AsyncClient() as client:
+        result = (await client.post(url, headers=headers, content=body)).json()["result"]
+    assert result["isError"] and "finite" in result["content"][0]["text"]
+    assert api.calls == []
+
+
 # --- the server inside the service --------------------------------------------
 
 
@@ -365,14 +424,82 @@ async def test_stop_ends_the_wait_for_the_port():
         await asyncio.wait_for(task, 2)
 
 
-@pytest.mark.parametrize("module", ["mcp.server.mcpserver", "uvicorn"])
+@pytest.mark.parametrize("module", ["mcp.server.mcpserver", "uvicorn",
+                                    "uvicorn.protocols.http.h11_impl"])
 async def test_import_failure_is_logged_and_mcp_stays_off(monkeypatch, caplog, module):
     monkeypatch.setitem(sys.modules, module, None)
     await asyncio.wait_for(serve(McpConfig(host="127.0.0.1"), StubApi(), asyncio.Event()), 5)
     assert [r.levelno for r in caplog.records if r.name == mcp_server.__name__] == [logging.ERROR]
 
 
-@pytest.mark.parametrize("error", [RuntimeError("broken"), SystemExit(3)])
+class Panic(BaseException):
+    """What a crash in a compiled (Rust) module raises."""
+
+
+async def test_missing_module_found_late_turns_mcp_off(monkeypatch):
+    def broken(_api):
+        raise ModuleNotFoundError("h11")
+
+    monkeypatch.setattr(mcp_server, "build_server", broken)
+    cfg = McpConfig(host="127.0.0.1", port=free_port())
+    await asyncio.wait_for(serve(cfg, StubApi(), asyncio.Event()), 5)
+
+
+@pytest.mark.parametrize("error", [Panic(), SystemExit(3), KeyboardInterrupt(),
+                                   asyncio.CancelledError()])
+async def test_crash_during_import_turns_mcp_off(monkeypatch, caplog, error):
+    def broken():
+        raise error
+
+    monkeypatch.setattr(mcp_server, "_import_libraries", broken)
+    await asyncio.wait_for(serve(McpConfig(host="127.0.0.1"), StubApi(), asyncio.Event()), 5)
+    assert "MCP is off" in caplog.text
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_interrupts_of_the_main_thread_are_not_swallowed(monkeypatch, error):
+    def interrupted(_api):
+        raise error
+
+    monkeypatch.setattr(mcp_server, "build_server", interrupted)
+    with pytest.raises(error):  # not in a task, which would end the test's loop
+        await serve(McpConfig(host="127.0.0.1", port=free_port()), StubApi(), asyncio.Event())
+
+
+@pytest.mark.parametrize("slow", ["_import_libraries", "_listen"])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_slow_import_or_lookup_does_not_hold_up_the_stop(monkeypatch, slow, cancel):
+    release = threading.Event()
+    entered = threading.Event()
+
+    def hang(*_args):
+        entered.set()
+        release.wait(20)
+
+    monkeypatch.setattr(mcp_server, slow, hang)
+
+    async def main():
+        stop = asyncio.Event()
+        task = asyncio.create_task(
+            serve(McpConfig(host="127.0.0.1", port=free_port()), StubApi(), stop))
+        async with asyncio.timeout(10):
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+        if cancel:
+            task.cancel()
+        else:
+            stop.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+        return time.monotonic()
+
+    try:
+        ended = asyncio.run(main())  # would wait for a worker of asyncio.to_thread
+        assert time.monotonic() - ended < 1
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("broken"), SystemExit(3), Panic()])
 async def test_failure_of_the_server_does_not_escape(monkeypatch, caplog, error):
     stop = asyncio.Event()
 
@@ -446,6 +573,87 @@ async def test_cancelling_serve_frees_the_port():
         await task
     await asyncio.sleep(0.05)
     socket.create_server(("127.0.0.1", port)).close()
+
+
+async def closed_by_server(reader, limit):
+    try:
+        return await asyncio.wait_for(reader.read(), limit)
+    except ConnectionError:
+        return b""
+
+
+PARTIAL = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n"
+
+
+@pytest.mark.parametrize("sent", [b"", PARTIAL, PARTIAL + b"\r\n{"])
+async def test_connection_without_a_complete_request_is_closed(monkeypatch, sent):
+    monkeypatch.setattr(mcp_server, "REQUEST_S", 0.3)
+    async with running(StubApi()) as (url, _, _):
+        reader, writer = await asyncio.open_connection("127.0.0.1", httpx.URL(url).port)
+        writer.write(sent)
+        await closed_by_server(reader, 3)
+        writer.close()
+
+
+async def test_second_request_must_be_completed_too(monkeypatch):
+    # uvicorn's own keep-alive limit ends with the first byte
+    monkeypatch.setattr(mcp_server, "REQUEST_S", 0.5)
+    async with running(StubApi()) as (url, _, _):
+        reader, writer = await asyncio.open_connection("127.0.0.1", httpx.URL(url).port)
+        writer.write(b"GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert b"405" in await asyncio.wait_for(reader.readline(), 3)
+        writer.write(b"P")
+        await closed_by_server(reader, 3)
+        writer.close()
+
+
+async def test_long_call_is_not_cut_off(monkeypatch):
+    monkeypatch.setattr(mcp_server, "REQUEST_S", 0.3)
+    api = StubApi()
+    api.block = asyncio.Event()
+    async with running(api) as (url, _, _), Client(url) as client:
+        call = asyncio.create_task(client.call_tool("apply_change", {"change_id": "x"}))
+        await asyncio.wait_for(api.started.wait(), 5)
+        await asyncio.sleep(0.8)
+        api.block.set()
+        assert answer(await call)["result"] == "confirmed"
+
+
+async def test_silent_connections_do_not_keep_others_out(monkeypatch):
+    monkeypatch.setattr(mcp_server, "MAX_CONNECTIONS", 5)
+    api = StubApi()
+    async with running(api) as (url, _, _):
+        port = httpx.URL(url).port
+        silent = [await asyncio.open_connection("127.0.0.1", port) for _ in range(30)]
+        async with Client(url) as client:
+            assert answer(await client.call_tool("get_status", {}))["soc"] == 61
+        await asyncio.sleep(0.2)
+        still_open = 0
+        for reader, writer in silent:
+            try:
+                await asyncio.wait_for(reader.read(), 0.05)
+            except TimeoutError:
+                still_open += 1
+            except ConnectionError:
+                pass
+            writer.close()
+        assert still_open <= 5
+
+
+async def test_running_call_is_kept_when_connections_pile_up(monkeypatch):
+    monkeypatch.setattr(mcp_server, "MAX_CONNECTIONS", 3)
+    api = StubApi()
+    api.block = asyncio.Event()
+    async with running(api) as (url, _, _), Client(url) as client:
+        call = asyncio.create_task(client.call_tool("apply_change", {"change_id": "x"}))
+        await asyncio.wait_for(api.started.wait(), 5)
+        port = httpx.URL(url).port
+        silent = [await asyncio.open_connection("127.0.0.1", port) for _ in range(10)]
+        await asyncio.sleep(0.2)
+        api.block.set()
+        assert answer(await call)["result"] == "confirmed"
+        for _, writer in silent:
+            writer.close()
 
 
 async def test_allowed_hosts_from_the_config():
