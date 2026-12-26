@@ -12,7 +12,9 @@ from contextlib import asynccontextmanager
 
 import httpx
 import pytest
+import uvicorn
 from mcp import Client
+from uvicorn.server import ServerState
 
 from bluepowmon import mcp_server
 from bluepowmon.config import McpConfig
@@ -638,6 +640,55 @@ async def test_silent_connections_do_not_keep_others_out(monkeypatch):
                 pass
             writer.close()
         assert still_open <= 5
+
+
+class FakeTransport:
+    def __init__(self):
+        self.closed = False
+
+    def get_extra_info(self, _name, default=None):
+        return default
+
+    def is_closing(self):
+        return self.closed
+
+    def abort(self):
+        self.closed = True
+
+
+async def test_oldest_goes_first_when_the_clock_stands_still(monkeypatch):
+    # the loop clock of Windows moves in steps of about 15 ms, so connections
+    # accepted together have the same time
+    monkeypatch.setattr(mcp_server, "MAX_CONNECTIONS", 5)
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    connection_class = mcp_server._connection_class()
+    config = uvicorn.Config(inner, log_config=None, ws="none")
+    state = ServerState()
+    transports = [FakeTransport() for _ in range(30)]
+    connections = [connection_class(config, state, {}, loop) for _ in transports]
+    for i, (connection, transport) in enumerate(zip(connections, transports, strict=True)):
+        connection.connection_made(transport)
+        assert [t.closed for t in transports[:i + 1]] == [j <= i - 5 for j in range(i + 1)]
+    for connection in connections:
+        connection.connection_lost(ConnectionAbortedError())  # ends its timer
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_client_dropped_between_requests_connects_again(monkeypatch, mode):
+    monkeypatch.setattr(mcp_server, "MAX_CONNECTIONS", 3)
+    api = StubApi()
+    async with running(api) as (url, _, _), Client(url, mode=mode) as client:
+        port = httpx.URL(url).port
+        for _ in range(3):
+            assert answer(await client.call_tool("get_status", {}))["soc"] == 61
+            silent = [await asyncio.open_connection("127.0.0.1", port) for _ in range(6)]
+            # the first three of these are dropped after the client, which is older
+            assert await closed_by_server(silent[2][0], 5) == b""
+            for _, writer in silent:
+                writer.close()
+    assert len(api.calls) == 3
 
 
 async def test_running_call_is_kept_when_connections_pile_up(monkeypatch):

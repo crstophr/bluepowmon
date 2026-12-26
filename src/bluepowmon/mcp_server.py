@@ -11,6 +11,7 @@ import contextlib
 import hmac
 import inspect
 import ipaddress
+import itertools
 import json
 import logging
 import math
@@ -367,8 +368,11 @@ def _connection_class() -> type[asyncio.Protocol]:
     """
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
+    turns = itertools.count()
+
     class Connection(H11Protocol):
         _limit: asyncio.TimerHandle | None = None  # set while a request is awaited
+        _turn = 0  # order in which connections began to wait; the clock is too coarse for it
 
         def connection_made(self, transport: Any) -> None:
             super().connection_made(transport)
@@ -378,7 +382,7 @@ def _connection_class() -> type[asyncio.Protocol]:
             open_now = [c for c in self.connections if not c.transport.is_closing()]
             if len(open_now) > MAX_CONNECTIONS:
                 waiting = [c for c in open_now if c._limit is not None]
-                min(waiting, key=lambda c: c._limit.when())._drop()
+                min(waiting, key=lambda c: c._turn)._drop()
 
         def connection_lost(self, exc: Exception | None) -> None:
             self._request_is_complete()
@@ -396,6 +400,7 @@ def _connection_class() -> type[asyncio.Protocol]:
 
         def _await_request(self) -> None:
             self._request_is_complete()
+            self._turn = next(turns)
             self._limit = self.loop.call_later(REQUEST_S, self._drop)
 
         def _request_is_complete(self) -> None:
