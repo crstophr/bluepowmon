@@ -1,4 +1,5 @@
-"""SQLite persistence: readings, hourly summaries, service state, alert outbox.
+"""SQLite persistence: readings, hourly summaries, service state, alert outbox,
+past events and applied changes.
 
 Timestamps are wall-clock UTC seconds (the readings' ``ts``). The store never
 reads a clock; callers pass ``now`` to :meth:`Store.prune`. One connection,
@@ -65,6 +66,15 @@ CREATE TABLE IF NOT EXISTS device_settings (
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS events (
+    ts REAL NOT NULL, key TEXT NOT NULL, tier TEXT NOT NULL, kind TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE TABLE IF NOT EXISTS changes (
+    ts REAL NOT NULL, target TEXT NOT NULL, key TEXT NOT NULL, old TEXT NOT NULL,
+    new TEXT NOT NULL, result TEXT NOT NULL, detail TEXT NOT NULL
+);
 """
 
 
@@ -101,6 +111,10 @@ _BATTERY_COLS = (
     "pcb_temp_c, remaining_ah, full_ah, design_ah, cycles, charge_mos_on, "
     "discharge_mos_on, protections, faults, warnings, details"
 )
+
+
+_EVENT_NAMES = ("ts", "key", "tier", "kind", "message")
+_CHANGE_NAMES = ("ts", "target", "key", "old", "new", "result", "detail")
 
 
 def _lo(col: str) -> str:
@@ -218,6 +232,51 @@ class Store:
         ).fetchall()
         return {r[0]: r[1] for r in rows}
 
+    def settings_time(self, device: str) -> float | None:
+        """When the newest snapshot of this device was stored."""
+        row = self._db.execute(
+            "SELECT MAX(ts) FROM device_settings WHERE device = ?", (device,)
+        ).fetchone()
+        return row[0]
+
+    # --- events (pruned with the readings) and changes (kept for good) ----
+
+    def add_event(self, ts: float, key: str, tier: str, kind: str, message: str) -> None:
+        with self._db:
+            self._db.execute(
+                "INSERT INTO events (ts, key, tier, kind, message) VALUES (?, ?, ?, ?, ?)",
+                (ts, key, tier, kind, message),
+            )
+
+    def add_change(
+        self, ts: float, target: str, key: str, old: str, new: str, result: str, detail: str
+    ) -> None:
+        """``target`` is a device name or "service"."""
+        with self._db:
+            self._db.execute(
+                "INSERT INTO changes (ts, target, key, old, new, result, detail) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ts, target, key, old, new, result, detail),
+            )
+
+    def changes(self, limit: int = 50) -> list[dict[str, object]]:
+        """Newest first."""
+        rows = self._db.execute(
+            f"SELECT {', '.join(_CHANGE_NAMES)} FROM changes "
+            "ORDER BY ts DESC, rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(zip(_CHANGE_NAMES, row, strict=True)) for row in rows]
+
+    def events(self, since: float, limit: int = 100) -> list[dict[str, object]]:
+        """Newest first, from ``since`` on."""
+        rows = self._db.execute(
+            f"SELECT {', '.join(_EVENT_NAMES)} FROM events WHERE ts >= ? "
+            "ORDER BY ts DESC, rowid DESC LIMIT ?",
+            (since, limit),
+        ).fetchall()
+        return [dict(zip(_EVENT_NAMES, row, strict=True)) for row in rows]
+
     # --- queries for the alert engine -------------------------------------
 
     def soc_at_or_before(self, ts: float, max_gap_s: float | None = None) -> int | None:
@@ -283,9 +342,10 @@ class Store:
     # --- retention --------------------------------------------------------
 
     def prune(self, now: float, keep_days: int = 90) -> None:
-        """Roll detail rows older than the cutoff into hourly summaries.
+        """Roll detail rows older than the cutoff into hourly summaries, and
+        drop events that old.
 
-        ``keep_days`` 0 keeps every reading.
+        ``keep_days`` 0 keeps every reading and event.
         """
         if keep_days == 0:
             return
@@ -331,6 +391,7 @@ class Store:
                 (cutoff,),
             )
             db.execute("DELETE FROM charger WHERE ts < ?", (cutoff,))
+            db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
 
 
 # Only these mean the file itself is damaged; locked, full or I/O errors must

@@ -548,3 +548,74 @@ def test_charger_details_round_trip_and_added_to_an_old_table(tmp_path):
     s.add_charger(new)
     assert s.latest_charger() == new
     s.close()
+
+
+# --- events and changes ------------------------------------------------------------
+
+def test_events_round_trip_newest_first_since_and_limit(store):
+    assert store.events(0.0) == []
+    store.add_event(10.0, "soc_low", "warning", "raise", "low")
+    store.add_event(30.0, "note", "info", "note", "hello")
+    store.add_event(20.0, "soc_low", "warning", "clear", "ok again")
+    assert store.events(20.0) == [
+        {"ts": 30.0, "key": "note", "tier": "info", "kind": "note", "message": "hello"},
+        {"ts": 20.0, "key": "soc_low", "tier": "warning", "kind": "clear", "message": "ok again"},
+    ]
+    assert [e["ts"] for e in store.events(0.0, limit=1)] == [30.0]
+
+
+def test_changes_round_trip_newest_first_and_limit(store):
+    assert store.changes() == []
+    store.add_change(10.0, "service", "keep_days", "90", "30", "confirmed", "")
+    store.add_change(20.0, "charger", "boost_v", "14.0", "14.2", "not_changed", "read back 14.0")
+    assert store.changes(limit=1) == [{
+        "ts": 20.0, "target": "charger", "key": "boost_v", "old": "14.0", "new": "14.2",
+        "result": "not_changed", "detail": "read back 14.0",
+    }]
+    assert [c["ts"] for c in store.changes()] == [20.0, 10.0]
+
+
+def test_prune_drops_old_events_and_keeps_changes(store):
+    now = 200 * DAY
+    cutoff = now - 90 * DAY
+    store.add_event(cutoff - 1, "a", "info", "note", "old")
+    store.add_event(cutoff, "b", "info", "note", "kept")
+    store.add_change(1.0, "service", "k", "1", "2", "confirmed", "")
+    store.prune(now)
+    assert [e["message"] for e in store.events(0.0)] == ["kept"]
+    assert len(store.changes()) == 1
+
+
+def test_prune_keep_days_zero_keeps_events(store):
+    store.add_event(1.0, "a", "info", "note", "old")
+    store.prune(5000 * DAY, keep_days=0)
+    assert len(store.events(0.0)) == 1
+
+
+def test_settings_time_is_the_newest_snapshot(store):
+    assert store.settings_time("battery") is None
+    store.add_settings(20.0, "battery", {1: "01"})
+    store.add_settings(10.0, "battery", {2: "02"})
+    store.add_settings(30.0, "charger", {1: "01"})
+    assert store.settings_time("battery") == 20.0
+
+
+def test_old_database_gains_events_and_changes(tmp_path):
+    p = str(tmp_path / "old.db")
+    con = sqlite3.connect(p)
+    con.execute("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.commit()
+    con.close()
+    s, moved = open_store(p, now=1.0)
+    try:
+        assert moved is None
+        s.add_event(1.0, "k", "info", "note", "m")
+        s.add_change(1.0, "t", "k", "a", "b", "confirmed", "")
+        assert len(s.events(0.0)) == 1 and len(s.changes()) == 1
+    finally:
+        s.close()
+    s = Store(p)  # opening again keeps them
+    try:
+        assert len(s.events(0.0)) == 1 and len(s.changes()) == 1
+    finally:
+        s.close()
