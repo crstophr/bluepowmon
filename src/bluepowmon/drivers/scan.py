@@ -1,0 +1,83 @@
+"""One Bluetooth scan shared by all drivers.
+
+BlueZ allows one scan at a time per program: a second one fails at once with
+org.bluez.Error.InProgress, while connections to several devices at once are
+fine (bench, 2026-12-23). Without sharing, waiting for a device that is away
+would make every connection to the other one fail.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from typing import Any
+
+from bleak import BleakScanner
+
+from bluepowmon.drivers import DriverError
+
+log = logging.getLogger(__name__)
+
+# with a connect (10 s) and the reads after it, inside the service's
+# DRIVER_TIMEOUT_S; a weak battery signal needs more than bleak's 10 s
+FIND_TIMEOUT_S = 20.0
+
+
+class SharedScanner:
+    """Runs one scan for as long as anyone is waiting for a device."""
+
+    def __init__(
+        self,
+        scanner_factory: Callable[[Callable[[Any, Any], None]], Any] = BleakScanner,
+        timeout: float = FIND_TIMEOUT_S,
+    ) -> None:
+        self._factory = scanner_factory
+        self._timeout = timeout
+        self._waiting: dict[asyncio.Future, str] = {}
+        self._scanner: Any = None
+        self._switching = asyncio.Lock()  # held only while starting or stopping
+
+    def _on_seen(self, device: Any, _advert: Any) -> None:
+        address = device.address.upper()
+        for waiter, wanted in self._waiting.items():
+            if wanted == address and not waiter.done():
+                waiter.set_result(device)
+
+    async def find(self, address: str) -> Any:
+        """The device, as soon as it is heard. DriverError if it is not."""
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiting[waiter] = address.upper()
+        try:
+            async with asyncio.timeout(self._timeout):
+                await self._start()
+                return await waiter
+        except TimeoutError:
+            raise DriverError(f"device not found in {self._timeout:g} s") from None
+        finally:
+            del self._waiting[waiter]
+            await self._stop_if_unused()
+
+    async def _start(self) -> None:
+        async with self._switching:
+            if self._scanner is not None:
+                return
+            scanner = self._factory(self._on_seen)
+            try:
+                await scanner.start()
+            except asyncio.CancelledError:
+                await self._stop(scanner)  # it may have got as far as scanning
+                raise
+            self._scanner = scanner
+
+    async def _stop_if_unused(self) -> None:
+        async with self._switching:
+            if self._waiting or self._scanner is None:
+                return
+            scanner, self._scanner = self._scanner, None
+            await self._stop(scanner)
+
+    async def _stop(self, scanner: Any) -> None:
+        try:
+            await scanner.stop()
+        except Exception:
+            log.debug("stopping the scan failed", exc_info=True)

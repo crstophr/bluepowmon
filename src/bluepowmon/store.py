@@ -1,0 +1,376 @@
+"""SQLite persistence: readings, hourly summaries, service state, alert outbox.
+
+Timestamps are wall-clock UTC seconds (the readings' ``ts``). The store never
+reads a clock; callers pass ``now`` to :meth:`Store.prune`. One connection,
+to be used from a single thread.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+
+from bluepowmon.readings import BatteryReading, ChargerReading
+
+log = logging.getLogger(__name__)
+
+_CHARGER_COLUMNS = (
+    ("ts", "REAL PRIMARY KEY"), ("battery_voltage", "REAL NOT NULL"),
+    ("charge_current", "REAL NOT NULL"), ("controller_temp_c", "INTEGER"),
+    ("battery_temp_c", "INTEGER"), ("alternator_voltage", "REAL NOT NULL"),
+    ("alternator_current", "REAL NOT NULL"), ("pv_voltage", "REAL NOT NULL"),
+    ("pv_current", "REAL NOT NULL"), ("charging_state", "INTEGER NOT NULL"),
+    ("fault_bits", "INTEGER NOT NULL"), ("model", "TEXT NOT NULL"),
+    ("registers", "TEXT"),
+)
+_CHARGER_NAMES = [name for name, _ in _CHARGER_COLUMNS]
+_CHARGER_COLS = ", ".join(_CHARGER_NAMES)  # also the ChargerReading field names
+_CHARGER_TABLE = (
+    "CREATE TABLE {if_not_exists}charger ("
+    + ", ".join(f"{name} {decl}" for name, decl in _CHARGER_COLUMNS)
+    + ");"
+)
+
+_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS battery (
+    ts REAL PRIMARY KEY, soc INTEGER NOT NULL, voltage REAL NOT NULL,
+    current REAL NOT NULL, cell_voltages TEXT NOT NULL, cell_temp_c REAL,
+    mos_temp_c REAL, pcb_temp_c REAL, remaining_ah REAL NOT NULL,
+    full_ah REAL NOT NULL, design_ah REAL NOT NULL, cycles INTEGER NOT NULL,
+    charge_mos_on INTEGER NOT NULL, discharge_mos_on INTEGER NOT NULL,
+    protections TEXT NOT NULL, faults TEXT NOT NULL, warnings TEXT NOT NULL,
+    details TEXT
+);
+-- max_full_ah() at start-up must not scan years of readings
+CREATE INDEX IF NOT EXISTS battery_full_ah ON battery (full_ah);
+{_CHARGER_TABLE.format(if_not_exists="IF NOT EXISTS ")}
+CREATE TABLE IF NOT EXISTS battery_hourly (
+    hour INTEGER PRIMARY KEY, n INTEGER NOT NULL,
+    soc_avg REAL, soc_min INTEGER, soc_max INTEGER,
+    voltage_avg REAL, voltage_min REAL, voltage_max REAL,
+    current_avg REAL, current_min REAL, current_max REAL,
+    cell_temp_min REAL, cell_temp_max REAL, full_ah_max REAL
+);
+CREATE TABLE IF NOT EXISTS charger_hourly (
+    hour INTEGER PRIMARY KEY, n INTEGER NOT NULL,
+    voltage_avg REAL, voltage_min REAL, voltage_max REAL,
+    current_avg REAL, current_max REAL
+);
+CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_settings (
+    ts REAL NOT NULL, device TEXT NOT NULL, address INTEGER NOT NULL,
+    raw TEXT NOT NULL, PRIMARY KEY (device, address, ts)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL
+);
+"""
+
+
+def _add_column(db: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    """Add a column when an older database lacks it. Arguments are interpolated
+    into SQL: pass internal constants only."""
+    if not any(col[1] == column for col in db.execute(f"PRAGMA table_info({table})")):
+        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+def _migrate_charger_temps(db: sqlite3.Connection) -> None:
+    """Databases made before charger temperatures could be unknown have NOT NULL
+    on those two columns; rebuild the table, keeping every row."""
+    info = db.execute("PRAGMA table_info(charger)").fetchall()
+    if not any(col[1] in ("controller_temp_c", "battery_temp_c") and col[3] for col in info):
+        return
+    try:
+        have = {col[1] for col in info}
+        keep = ", ".join(n for n in _CHARGER_NAMES if n in have)
+        db.executescript(
+            "BEGIN; ALTER TABLE charger RENAME TO charger_old;"
+            + _CHARGER_TABLE.format(if_not_exists="")
+            + f"INSERT INTO charger ({keep}) "
+            + f"SELECT {keep} FROM charger_old; DROP TABLE charger_old; COMMIT;"
+        )
+    except BaseException:
+        if db.in_transaction:
+            db.rollback()  # the rename must not survive a failed rebuild
+        raise
+
+
+_BATTERY_COLS = (
+    "ts, soc, voltage, current, cell_voltages, cell_temp_c, mos_temp_c, "
+    "pcb_temp_c, remaining_ah, full_ah, design_ah, cycles, charge_mos_on, "
+    "discharge_mos_on, protections, faults, warnings, details"
+)
+
+
+def _lo(col: str) -> str:
+    # NULL-tolerant min/max of existing and incoming summary values
+    return f"MIN(COALESCE({col}, excluded.{col}), COALESCE(excluded.{col}, {col}))"
+
+
+def _hi(col: str) -> str:
+    return f"MAX(COALESCE({col}, excluded.{col}), COALESCE(excluded.{col}, {col}))"
+
+
+def _avg(col: str) -> str:
+    return f"({col} * n + excluded.{col} * excluded.n) / (n + excluded.n)"
+
+
+class Store:
+    def __init__(self, path: str) -> None:
+        self._db = sqlite3.connect(path)
+        try:
+            self._db.execute("PRAGMA busy_timeout=2000")
+            if path != ":memory:":
+                self._db.execute("PRAGMA journal_mode=WAL")
+                # NORMAL is safe in WAL mode (a power cut can lose the last
+                # commits, never corrupt) and avoids an fsync per commit
+                self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.executescript(_SCHEMA)
+            _migrate_charger_temps(self._db)
+            _add_column(self._db, "battery", "details", "TEXT")
+            _add_column(self._db, "charger", "registers", "TEXT")
+            self._db.commit()
+        except BaseException:
+            self._db.close()  # release the file so it can be moved aside
+            raise
+
+    def close(self) -> None:
+        self._db.close()
+
+    # --- readings ---------------------------------------------------------
+
+    def add_battery(self, r: BatteryReading) -> None:
+        self._db.execute(
+            f"INSERT OR REPLACE INTO battery ({_BATTERY_COLS}) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                r.ts, r.soc, r.voltage, r.current, json.dumps(r.cell_voltages),
+                r.cell_temp_c, r.mos_temp_c, r.pcb_temp_c, r.remaining_ah,
+                r.full_ah, r.design_ah, r.cycles, int(r.charge_mos_on),
+                int(r.discharge_mos_on), json.dumps(r.protections),
+                json.dumps(r.faults), json.dumps(r.warnings), json.dumps(r.details),
+            ),
+        )
+        self._db.commit()
+
+    def add_charger(self, r: ChargerReading) -> None:
+        self._db.execute(
+            f"INSERT OR REPLACE INTO charger ({_CHARGER_COLS}) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                r.ts, r.battery_voltage, r.charge_current, r.controller_temp_c,
+                r.battery_temp_c, r.alternator_voltage, r.alternator_current,
+                r.pv_voltage, r.pv_current, r.charging_state, r.fault_bits,
+                r.model, json.dumps(r.registers),
+            ),
+        )
+        self._db.commit()
+
+    def latest_battery(self) -> BatteryReading | None:
+        row = self._db.execute(
+            f"SELECT {_BATTERY_COLS} FROM battery ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return BatteryReading(
+            ts=row[0], soc=row[1], voltage=row[2], current=row[3],
+            cell_voltages=tuple(json.loads(row[4])), cell_temp_c=row[5],
+            mos_temp_c=row[6], pcb_temp_c=row[7], remaining_ah=row[8],
+            full_ah=row[9], design_ah=row[10], cycles=row[11],
+            charge_mos_on=bool(row[12]), discharge_mos_on=bool(row[13]),
+            protections=tuple(json.loads(row[14])),
+            faults=tuple(json.loads(row[15])),
+            warnings=tuple(json.loads(row[16])),
+            details=json.loads(row[17]) if row[17] else {},
+        )
+
+    def latest_charger(self) -> ChargerReading | None:
+        row = self._db.execute(
+            f"SELECT {_CHARGER_COLS} FROM charger ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        fields = dict(zip(_CHARGER_NAMES, row, strict=True))
+        fields["registers"] = tuple(json.loads(fields["registers"] or "[]"))
+        return ChargerReading(**fields)
+
+    # --- settings snapshots (about ten rows a day; never pruned) ----------
+
+    def add_settings(self, ts: float, device: str, values: dict[int, str]) -> None:
+        """One snapshot: hex text per data point or start register."""
+        with self._db:  # one transaction
+            self._db.executemany(
+                "INSERT OR REPLACE INTO device_settings (ts, device, address, raw) "
+                "VALUES (?, ?, ?, ?)",
+                [(ts, device, address, raw) for address, raw in values.items()],
+            )
+
+    def latest_settings(self, device: str) -> dict[int, str]:
+        """The newest stored value of each address for this device."""
+        rows = self._db.execute(
+            "SELECT address, raw FROM device_settings AS d WHERE device = ? AND ts = "
+            "(SELECT MAX(ts) FROM device_settings WHERE device = d.device "
+            "AND address = d.address)",
+            (device,),
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    # --- queries for the alert engine -------------------------------------
+
+    def soc_at_or_before(self, ts: float, max_gap_s: float | None = None) -> int | None:
+        """SOC of the newest reading at or before ``ts``; None if there is none,
+        or (with ``max_gap_s``) if it is older than ``ts - max_gap_s``."""
+        row = self._db.execute(
+            "SELECT ts, soc FROM battery WHERE ts <= ? ORDER BY ts DESC LIMIT 1", (ts,)
+        ).fetchone()
+        if row is None or (max_gap_s is not None and row[0] < ts - max_gap_s):
+            return None
+        return row[1]
+
+    def cell_temp_at_or_before(self, ts: float) -> float | None:
+        row = self._db.execute(
+            "SELECT cell_temp_c FROM battery WHERE ts <= ? ORDER BY ts DESC LIMIT 1",
+            (ts,),
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def max_full_ah(self) -> float | None:
+        row = self._db.execute(
+            "SELECT MAX(m) FROM (SELECT MAX(full_ah) AS m FROM battery "
+            "UNION ALL SELECT MAX(full_ah_max) FROM battery_hourly)"
+        ).fetchone()
+        return row[0]
+
+    # --- state ------------------------------------------------------------
+
+    def get_state(self, key: str) -> str | None:
+        row = self._db.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+        return None if row is None else row[0]
+
+    def set_state(self, key: str, value: str) -> None:
+        self._db.execute(
+            "INSERT INTO state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        self._db.commit()
+
+    # --- outbox -----------------------------------------------------------
+
+    def outbox_add(self, event_json: str) -> int:
+        cur = self._db.execute("INSERT INTO outbox (event) VALUES (?)", (event_json,))
+        self._db.commit()
+        if cur.lastrowid is None:
+            raise RuntimeError("outbox insert returned no row id")
+        return cur.lastrowid
+
+    def outbox_pending(self, limit: int = 50) -> list[tuple[int, str]]:
+        rows = self._db.execute(
+            "SELECT id, event FROM outbox ORDER BY id LIMIT ?", (limit,)
+        ).fetchall()
+        return [(r[0], r[1]) for r in rows]
+
+    def outbox_count(self) -> int:
+        return self._db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+
+    def outbox_done(self, row_id: int) -> None:
+        self._db.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
+        self._db.commit()
+
+    # --- retention --------------------------------------------------------
+
+    def prune(self, now: float, keep_days: int = 90) -> None:
+        """Roll detail rows older than the cutoff into hourly summaries.
+
+        ``keep_days`` 0 keeps every reading.
+        """
+        if keep_days == 0:
+            return
+        cutoff = now - keep_days * 86400
+        db = self._db
+        with db:  # single transaction
+            db.execute(
+                "INSERT INTO battery_hourly (hour, n, soc_avg, soc_min, soc_max, "
+                "voltage_avg, voltage_min, voltage_max, current_avg, current_min, "
+                "current_max, cell_temp_min, cell_temp_max, full_ah_max) "
+                "SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
+                "AVG(soc), MIN(soc), MAX(soc), AVG(voltage), MIN(voltage), "
+                "MAX(voltage), AVG(current), MIN(current), MAX(current), "
+                "MIN(cell_temp_c), MAX(cell_temp_c), MAX(full_ah) "
+                "FROM battery WHERE ts < ? GROUP BY h "
+                "ON CONFLICT(hour) DO UPDATE SET "
+                f"soc_avg = {_avg('soc_avg')}, soc_min = {_lo('soc_min')}, "
+                f"soc_max = {_hi('soc_max')}, "
+                f"voltage_avg = {_avg('voltage_avg')}, "
+                f"voltage_min = {_lo('voltage_min')}, voltage_max = {_hi('voltage_max')}, "
+                f"current_avg = {_avg('current_avg')}, "
+                f"current_min = {_lo('current_min')}, current_max = {_hi('current_max')}, "
+                f"cell_temp_min = {_lo('cell_temp_min')}, "
+                f"cell_temp_max = {_hi('cell_temp_max')}, "
+                f"full_ah_max = {_hi('full_ah_max')}, "
+                "n = n + excluded.n",
+                (cutoff,),
+            )
+            db.execute("DELETE FROM battery WHERE ts < ?", (cutoff,))
+            db.execute(
+                "INSERT INTO charger_hourly (hour, n, voltage_avg, voltage_min, "
+                "voltage_max, current_avg, current_max) "
+                "SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
+                "AVG(battery_voltage), MIN(battery_voltage), MAX(battery_voltage), "
+                "AVG(charge_current), MAX(charge_current) "
+                "FROM charger WHERE ts < ? GROUP BY h "
+                "ON CONFLICT(hour) DO UPDATE SET "
+                f"voltage_avg = {_avg('voltage_avg')}, "
+                f"voltage_min = {_lo('voltage_min')}, voltage_max = {_hi('voltage_max')}, "
+                f"current_avg = {_avg('current_avg')}, "
+                f"current_max = {_hi('current_max')}, "
+                "n = n + excluded.n",
+                (cutoff,),
+            )
+            db.execute("DELETE FROM charger WHERE ts < ?", (cutoff,))
+
+
+# Only these mean the file itself is damaged; locked, full or I/O errors must
+# not cost the owner their state and history.
+_CORRUPT_CODES = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+
+
+def _is_corrupt(exc: sqlite3.DatabaseError, extra: frozenset[int] = frozenset()) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and (code & 0xFF) in (_CORRUPT_CODES | extra)
+
+
+def open_store(path: str, now: float) -> tuple[Store, str | None]:
+    """Open the database; if it is corrupt or unreadable, move it aside and
+    start a fresh one so the service can still run.
+
+    Returns the store and the path the bad file was moved to (None if the
+    database was fine). ``now`` is wall-clock seconds, used in that name.
+    """
+    try:
+        store = Store(path)
+    except sqlite3.DatabaseError as exc:
+        if not _is_corrupt(exc):
+            raise
+        error: Exception = exc
+    else:
+        try:
+            for key in ("alerts", "controller"):
+                store.get_state(key)
+            return store, None
+        except sqlite3.DatabaseError as exc:
+            store.close()
+            # reading our own tables failing with a plain SQL error (no such
+            # table/column) means an unusable schema: also start fresh
+            if not _is_corrupt(exc, frozenset({sqlite3.SQLITE_ERROR})):
+                raise
+            error = exc
+    moved = f"{path}.corrupt-{int(now)}"
+    log.error("database %s is unreadable (%s); moving it to %s and starting fresh",
+              path, error, moved)
+    os.replace(path, moved)
+    for suffix in ("-wal", "-shm"):  # never let a stale WAL meet the new file
+        if os.path.exists(path + suffix):
+            os.replace(path + suffix, moved + suffix)
+    return Store(path), moved

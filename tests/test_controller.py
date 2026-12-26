@@ -1,0 +1,791 @@
+from bluepowmon.config import ControlConfig
+from bluepowmon.controller import ChargeController, Command, Mode
+from bluepowmon.readings import BatteryReading, ColdLimits
+
+LIMITS = ColdLimits(trip_c=0.0, recover_c=2.0)
+WALL = 1_766_000_000.0  # a plausible 2025 wall clock
+DAY = 86400
+S, T = Mode.STORAGE, Mode.TRAVEL
+
+
+def reading(soc=55, current=0.0, temp=20.0, charge_on=True, protections=()):
+    return BatteryReading(
+        ts=0.0, soc=soc, voltage=13.2, current=current,
+        cell_voltages=(3.3, 3.3, 3.3, 3.3), cell_temp_c=temp,
+        mos_temp_c=25.0, pcb_temp_c=25.0, remaining_ah=55.0, full_ah=100.0,
+        design_ah=100.0, cycles=7, charge_mos_on=charge_on, discharge_mos_on=True,
+        protections=tuple(protections), faults=(), warnings=(),
+    )
+
+
+def ctl(saved=None, **cfg):
+    return ChargeController(ControlConfig(**cfg), LIMITS, saved)
+
+
+def step(c, mono, mode, r, age=5.0, wall=None):
+    return c.step(mono, WALL + mono if wall is None else wall, mode, r, age)
+
+
+# --- wanted state -----------------------------------------------------------
+
+def test_travel_turns_charge_on():
+    d = step(ctl(), 0, T, reading(charge_on=False))
+    assert d.command is Command.CHARGE_ON
+    assert d.wanted_on is True
+    assert "charge_on_sent" in d.events
+
+
+def test_travel_already_on_sends_nothing():
+    d = step(ctl(), 0, T, reading(charge_on=True))
+    assert d.command is Command.NONE
+    assert d.wanted_on is True
+
+
+def test_storage_off_at_60():
+    d = step(ctl(), 0, S, reading(soc=60, charge_on=True))
+    assert d.command is Command.CHARGE_OFF
+    assert d.wanted_on is False
+    assert "charge_off_sent" in d.events
+
+
+def test_storage_on_at_50():
+    d = step(ctl(), 0, S, reading(soc=50, charge_on=False))
+    assert d.command is Command.CHARGE_ON
+
+
+def test_storage_between_keeps_state():
+    c = ctl()
+    assert step(c, 0, S, reading(soc=55, charge_on=False)).command is Command.NONE
+    assert step(c, 60, S, reading(soc=55, charge_on=False)).wanted_on is False
+    c2 = ctl()
+    d = step(c2, 0, S, reading(soc=55, charge_on=True))
+    assert d.command is Command.NONE and d.wanted_on is True
+    # charge up to 60, off, then drift down through the band: stays off until 50
+    assert step(c2, 60, S, reading(soc=60, charge_on=True)).command is Command.CHARGE_OFF
+    assert step(c2, 120, S, reading(soc=58, charge_on=False)).command is Command.NONE
+    d = step(c2, 180, S, reading(soc=51, charge_on=False))
+    assert d.command is Command.NONE and d.wanted_on is False
+    assert step(c2, 240, S, reading(soc=50, charge_on=False)).command is Command.CHARGE_ON
+
+
+def test_storage_enter_above_band_turns_off():
+    c = ctl()
+    assert step(c, 0, T, reading(soc=90, charge_on=True)).command is Command.NONE
+    d = step(c, 60, S, reading(soc=90, charge_on=True))
+    assert d.command is Command.CHARGE_OFF
+    assert "mode_changed" in d.events
+
+
+def test_no_resend_when_confirmed():
+    c = ctl()
+    sent = []
+    on = False
+    for i in range(100):
+        d = step(c, i * 60, T, reading(charge_on=on))
+        if d.command is not Command.NONE:
+            sent.append(d.command)
+            c.confirm_sent(i * 60 + 1, d.command, True)
+            on = True
+    assert sent == [Command.CHARGE_ON]
+
+
+# --- cold rule --------------------------------------------------------------
+
+def test_cold_blocks_on_below_trip():
+    d = step(ctl(), 0, T, reading(temp=-1.0, charge_on=False))
+    assert d.command is Command.NONE
+    assert d.cold_blocked is True
+    assert d.wanted_on is True
+
+
+def test_cold_hysteresis_until_recover():
+    c = ctl()
+    assert step(c, 0, T, reading(temp=-1.0, charge_on=False)).cold_blocked
+    d = step(c, 60, T, reading(temp=1.0, charge_on=False))
+    assert d.command is Command.NONE and d.cold_blocked
+    d = step(c, 120, T, reading(temp=2.0, charge_on=False))
+    assert d.command is Command.CHARGE_ON and not d.cold_blocked
+
+
+def test_cold_between_trip_and_recover_allowed_if_never_below_trip():
+    d = step(ctl(), 0, T, reading(temp=1.0, charge_on=False))
+    assert d.command is Command.CHARGE_ON
+
+
+def test_cold_latch_tracked_while_charge_on():
+    c = ctl()
+    step(c, 0, T, reading(temp=-1.0, charge_on=True))  # latch set while on
+    d = step(c, 60, T, reading(temp=1.0, charge_on=False))  # battery cut charge
+    assert d.command is Command.NONE and d.cold_blocked
+
+
+def test_cold_never_turns_off():
+    d = step(ctl(), 0, T, reading(temp=-10.0, charge_on=True))
+    assert d.command is Command.NONE
+    assert d.cold_blocked is False
+
+
+def test_unknown_temp_blocks_on():
+    d = step(ctl(), 0, T, reading(temp=None, charge_on=False))
+    assert d.command is Command.NONE and d.cold_blocked
+
+
+def test_implausible_temp_blocks_on():
+    for t in (-273.0, -41.0, 101.0):
+        d = step(ctl(), 0, T, reading(temp=t, charge_on=False))
+        assert d.command is Command.NONE and d.cold_blocked, t
+
+
+def test_stale_reading_blocks_everything():
+    c = ctl()
+    for r in (reading(charge_on=False), reading(soc=90, charge_on=True)):
+        d = step(c, 0, S, r, age=301)
+        assert d.command is Command.NONE and d.wanted_on is None
+    d = c.step(0, WALL, T, None, None)
+    assert d.command is Command.NONE and d.wanted_on is None
+
+
+def test_stale_step_does_not_touch_latch():
+    c = ctl()
+    step(c, 0, T, reading(temp=-1.0, charge_on=False))
+    step(c, 60, T, reading(temp=5.0, charge_on=False), age=301)  # ignored
+    assert step(c, 120, T, reading(temp=1.0, charge_on=False)).cold_blocked
+
+
+def test_mode_none_fails_toward_charging_when_warm():
+    d = step(ctl(), 0, None, reading(soc=90, charge_on=False))
+    assert d.command is Command.CHARGE_ON
+
+
+def test_mode_none_respects_cold_rule():
+    d = step(ctl(), 0, None, reading(temp=-5.0, charge_on=False))
+    assert d.command is Command.NONE and d.cold_blocked
+
+
+# --- self protection and retries -------------------------------------------
+
+def test_self_protecting_not_resent():
+    c = ctl()
+    for i in range(10):
+        d = step(c, i * 60, T, reading(charge_on=False, protections=("charge_low_temp",)))
+        assert d.command is Command.NONE
+        assert d.self_protecting is True
+        assert d.write_failed is False
+
+
+def test_overdischarge_flag_does_not_block_on():
+    # I2: an over-discharged battery is exactly the one that must charge
+    c = ctl(mode="storage")
+    d = step(c, 0, S, reading(soc=50, charge_on=False, protections=("cell_overdischarge",)))
+    assert d.command is Command.CHARGE_ON
+    assert d.self_protecting is False
+
+
+def test_charge_blocking_flag_is_self_protecting():
+    c = ctl()
+    d = step(c, 0, T, reading(charge_on=False, protections=("cell_overcharge",)))
+    assert d.command is Command.NONE and d.self_protecting is True
+
+
+def test_three_attempts_then_write_failed():
+    c = ctl()
+    off = reading(charge_on=False)
+    sends = []
+    failed_events = 0
+    for t in range(0, 120, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            sends.append(t)
+            c.confirm_sent(t, d.command, True)
+        failed_events += "write_failed" in d.events
+    assert sends == [0, 15, 30]
+    assert d.write_failed is True
+    assert failed_events == 1
+
+
+def test_failed_ack_is_retried():
+    c = ctl()
+    off = reading(charge_on=False)
+    d = step(c, 0, T, off)
+    c.confirm_sent(1, d.command, False)
+    assert step(c, 10, T, off).command is Command.NONE
+    assert step(c, 16, T, off).command is Command.CHARGE_ON
+
+
+def test_undelivered_write_does_not_consume_an_attempt():
+    # C1: phone app connected / adapter busy: the command never reached the battery
+    c = ctl()
+    off = reading(charge_on=False)
+    sends = []
+    for t in range(0, 600, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=False, delivered=False)
+        assert d.write_failed is False
+    assert sends == list(range(0, 600, 15))
+
+
+def test_undelivered_then_acked_ignored_still_gets_all_attempts():
+    c = ctl()
+    off = reading(charge_on=False)
+    d = step(c, 0, T, off)
+    c.confirm_sent(0, d.command, ok=False, delivered=False)
+    sends = []
+    for t in range(15, 200, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=True)
+    assert sends == [15, 30, 45]
+    assert d.write_failed is True
+
+
+def test_dry_run_unacked_still_counts_attempts():
+    c = ctl()
+    off = reading(charge_on=False)
+    sends = []
+    for t in range(0, 120, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=False)
+    assert sends == [0, 15, 30]
+    assert d.write_failed is True
+
+
+def test_write_failed_with_on_wanted_first_retry_after_600_s():
+    c = ctl()
+    off = reading(charge_on=False)
+    sends, failed_events = [], 0
+    for t in range(0, 1900, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            assert d.command is Command.CHARGE_ON
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=True)
+        failed_events += "write_failed" in d.events
+        if t >= 45:
+            assert d.write_failed is True  # alert stays raised
+    assert sends == [0, 15, 30, 630, 1830]  # gaps 600, 1200 (backed off)
+    assert failed_events == 1
+
+
+def _on_sends_until(c, off, end, start=0, step_s=5):
+    sends = []
+    for t in range(start, end, step_s):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            assert d.command is Command.CHARGE_ON
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=True)
+    return sends
+
+
+def test_on_retry_backs_off_after_write_failed():
+    c = ctl()
+    sends = _on_sends_until(c, reading(charge_on=False), 82_000)
+    assert sends[:3] == [0, 15, 30]
+    gaps = [b - a for a, b in zip(sends[2:], sends[3:], strict=False)]
+    assert gaps == [600, 1200, 2400, 4800, 9600, 19200, 21600, 21600]
+
+
+def test_backoff_resets_when_confirmed():
+    c = ctl()
+    off = reading(charge_on=False)
+    sends = _on_sends_until(c, off, 2000)
+    assert sends == [0, 15, 30, 630, 1830]  # second gap is 1200
+    # the battery finally reports on: confirmed, state resets
+    assert step(c, 2000, T, reading(charge_on=True)).command is Command.NONE
+    # a later new failure starts from the first gap again
+    sends = _on_sends_until(c, off, 4000, start=2005)
+    assert sends[:4] == [2005, 2020, 2035, 2635]
+
+
+def test_write_failed_off_stays_latched():
+    c = ctl(mode="storage")
+    high = reading(soc=61, charge_on=True)
+    sends = []
+    for t in range(0, 1900, 5):
+        d = step(c, t, S, high)
+        if d.command is not Command.NONE:
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=True)
+    assert sends == [0, 15, 30]
+    assert d.write_failed is True
+
+
+def test_write_failed_on_retry_that_lands_clears_failure():
+    c = ctl()
+    off = reading(charge_on=False)
+    for t in range(0, 50, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            c.confirm_sent(t, d.command, ok=True)
+    assert d.write_failed
+    assert step(c, 630, T, off).command is Command.CHARGE_ON
+    d = step(c, 645, T, reading(charge_on=True))
+    assert d.write_failed is False and d.command is Command.NONE
+
+
+def test_retry_spacing_from_confirm_time():
+    c = ctl()
+    off = reading(charge_on=False)
+    d = step(c, 0, T, off)
+    c.confirm_sent(10, d.command, True)  # slow write
+    assert step(c, 20, T, off).command is Command.NONE
+    assert step(c, 25, T, off).command is Command.CHARGE_ON
+
+
+def test_write_failed_cleared_by_mode_change():
+    c = ctl()
+    for t in range(0, 60, 15):
+        step(c, t, T, reading(soc=55, charge_on=False))
+    assert step(c, 60, T, reading(soc=55, charge_on=False)).write_failed
+    d = step(c, 75, S, reading(soc=40, charge_on=False))
+    assert d.write_failed is False and d.command is Command.CHARGE_ON
+
+
+def test_retry_uses_monotonic_not_wall():
+    c = ctl()
+    off = reading(charge_on=False)
+    five_years = 5 * 365 * DAY
+    assert c.step(0, WALL, T, off, 5).command is Command.CHARGE_ON
+    assert c.step(10, WALL + five_years, T, off, 5).command is Command.NONE
+    assert c.step(15, WALL + five_years, T, off, 5).command is Command.CHARGE_ON
+
+
+# --- discharge guard --------------------------------------------------------
+
+def guarded(c, temp=20.0):
+    """Drive storage at 55 % with charge off and a 6 A draw for 30 s."""
+    step(c, 0, S, reading(soc=55, charge_on=False))
+    ds = [step(c, t, S, reading(soc=55, current=-6.0, temp=temp, charge_on=False))
+          for t in (60, 75, 90)]
+    return ds
+
+
+def test_discharge_guard_on_after_30s_over_5a():
+    c = ctl()
+    d1, d2, d3 = guarded(c)
+    assert d1.command is Command.NONE and d2.command is Command.NONE
+    assert d3.guard_active and "guard_on" in d3.events
+    assert d3.command is Command.CHARGE_ON
+
+
+def test_discharge_guard_timer_resets_on_break():
+    c = ctl()
+    step(c, 0, S, reading(soc=55, current=-6.0, charge_on=False))
+    step(c, 20, S, reading(soc=55, current=-2.0, charge_on=False))
+    d = step(c, 35, S, reading(soc=55, current=-6.0, charge_on=False))
+    assert not d.guard_active
+    d = step(c, 60, S, reading(soc=55, current=-6.0, charge_on=False))
+    assert not d.guard_active
+    assert step(c, 65, S, reading(soc=55, current=-6.0, charge_on=False)).guard_active
+
+
+def test_discharge_guard_releases_after_10min_under_1a():
+    c = ctl()
+    guarded(c)
+
+    def on(cur):
+        return reading(soc=55, current=cur, charge_on=True)
+
+    assert step(c, 100, S, on(-0.5)).guard_active
+    assert step(c, 400, S, on(-1.0)).guard_active  # at the limit: release timer reset
+    assert step(c, 500, S, on(-0.5)).guard_active
+    assert step(c, 1099, S, on(-0.5)).guard_active
+    d = step(c, 1100, S, on(-0.5))
+    assert not d.guard_active and "guard_off" in d.events
+    # back to band logic: the band last wanted off and 55 % keeps that state
+    assert d.wanted_on is False and d.command is Command.CHARGE_OFF
+
+
+def test_discharge_guard_respects_cold_rule():
+    c = ctl()
+    *_, d = guarded(c, temp=-3.0)
+    assert d.guard_active and d.wanted_on
+    assert d.command is Command.NONE and d.cold_blocked
+
+
+# --- calibration ------------------------------------------------------------
+
+def test_calibration_starts_after_30_days_and_ends_at_100():
+    c = ctl()
+    assert step(c, 0, S, reading(soc=60, charge_on=False), wall=WALL).command is Command.NONE
+    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY - 1)
+    assert not d.calibrating
+    d = step(c, 120, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY)
+    assert d.calibrating and "calibration_start" in d.events
+    assert d.command is Command.CHARGE_ON
+    d = step(c, 180, S, reading(soc=99, charge_on=True), wall=WALL + 31 * DAY)
+    assert d.calibrating and d.command is Command.NONE
+    d = step(c, 240, S, reading(soc=100, charge_on=True), wall=WALL + 32 * DAY)
+    assert not d.calibrating and "calibration_done" in d.events
+    assert d.command is Command.CHARGE_OFF
+    assert c.snapshot()["last_calibration"] == repr(WALL + 32 * DAY)
+
+
+def _start_calibration(**cfg):
+    """Storage mode, calibration begins at WALL + 30 days (mono 120)."""
+    c = ctl(**cfg)
+    step(c, 0, S, reading(soc=60, charge_on=False), wall=WALL)
+    d = step(c, 120, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY)
+    assert d.calibrating and "calibration_start" in d.events
+    return c
+
+
+def test_calibration_times_out_after_48_h():
+    c = _start_calibration()
+    start = WALL + 30 * DAY
+    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
+    assert d.calibrating and "calibration_timeout" not in d.events
+    d = step(c, 240, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
+    assert d.calibrating is False
+    assert "calibration_timeout" in d.events
+    assert d.command is Command.CHARGE_OFF and d.wanted_on is False
+
+
+def test_calibration_timeout_sets_last_calibration():
+    c = _start_calibration()
+    end = WALL + 30 * DAY + 48 * 3600
+    step(c, 180, S, reading(soc=97, charge_on=True), wall=end)
+    assert c.snapshot()["last_calibration"] == repr(end)
+    assert "calibration_started" not in c.snapshot()
+    d = step(c, 240, S, reading(soc=58, charge_on=False), wall=end + 30 * DAY - 1)
+    assert not d.calibrating
+    d = step(c, 300, S, reading(soc=58, charge_on=False), wall=end + 30 * DAY)
+    assert d.calibrating and "calibration_start" in d.events
+
+
+def test_calibration_started_survives_restart():
+    c = _start_calibration()
+    start = WALL + 30 * DAY
+    snap = c.snapshot()
+    assert snap["calibration_started"] == repr(start)
+    assert all(isinstance(v, str) for v in snap.values())
+    c2 = ctl(saved=snap)
+    d = step(c2, 0, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
+    assert d.calibrating and "calibration_timeout" not in d.events
+    d = step(c2, 60, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
+    assert not d.calibrating and "calibration_timeout" in d.events
+
+
+def test_restore_ignores_bad_calibration_started_and_last_calibration():
+    for bad in (None, "garbage", "nan", "inf", "-inf"):
+        saved = {"calibrating": "1", "mode": "storage", "last_calibration": repr(WALL)}
+        if bad is not None:
+            saved["calibration_started"] = bad
+        c = ctl(saved=saved)
+        start = WALL + 30 * DAY
+        d = step(c, 0, S, reading(soc=97, charge_on=True), wall=start)
+        assert d.calibrating, bad
+        d = step(c, 60, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
+        assert d.calibrating, bad
+        d = step(c, 120, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
+        assert not d.calibrating and "calibration_timeout" in d.events, bad
+    # a non-finite last_calibration is treated as unset (re-seeded from the clock)
+    for bad in ("nan", "inf"):
+        c = ctl(saved={"last_calibration": bad})
+        step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
+        assert c.snapshot()["last_calibration"] == repr(WALL), bad
+
+
+def test_calibration_clock_jump_back_restarts_limit():
+    c = _start_calibration()
+    back = WALL - 365 * DAY
+    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=back)
+    assert d.calibrating and "calibration_timeout" not in d.events
+    d = step(c, 240, S, reading(soc=97, charge_on=True), wall=back + 48 * 3600 - 1)
+    assert d.calibrating and "calibration_timeout" not in d.events
+    d = step(c, 300, S, reading(soc=97, charge_on=True), wall=back + 48 * 3600)
+    assert not d.calibrating and "calibration_timeout" in d.events
+
+
+def test_calibration_no_limit_when_zero():
+    c = _start_calibration(calibration_max_hours=0)
+    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=WALL + 400 * DAY)
+    assert d.calibrating and "calibration_timeout" not in d.events
+
+
+def test_calibration_cancelled_on_travel():
+    c = _start_calibration()
+    before = c.snapshot()["last_calibration"]
+    d = step(c, 180, T, reading(soc=97, charge_on=True), wall=WALL + 30 * DAY + 3600)
+    assert d.calibrating is False
+    assert "calibration_timeout" not in d.events and "calibration_done" not in d.events
+    snap = c.snapshot()
+    assert snap["calibrating"] == "0" and "calibration_started" not in snap
+    assert snap["last_calibration"] == before
+
+
+def test_calibration_skipped_without_shore_power():
+    c = ctl(shore_power_in_storage=False)
+    step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
+    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 60 * DAY)
+    assert not d.calibrating and d.command is Command.NONE
+
+
+def test_calibration_disabled_with_zero_days():
+    c = ctl(calibration_days=0)
+    step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
+    assert not step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 60 * DAY).calibrating
+
+
+def test_calibration_ends_on_over_voltage_flag():
+    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY)})
+    d = step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
+    assert d.calibrating
+    d = step(c, 60, S, reading(soc=97, charge_on=False, protections=("cell_overcharge",)),
+             wall=WALL + 3600)
+    assert not d.calibrating and "calibration_done" in d.events
+    assert d.wanted_on is False and d.command is Command.NONE
+
+
+def test_calibration_not_started_with_unset_clock():
+    c = ctl()
+    for i, wall in enumerate((1_000.0, 1_000.0 + 60 * DAY)):
+        d = step(c, i * 60, S, reading(soc=58, charge_on=False), wall=wall)
+        assert not d.calibrating
+    assert "last_calibration" not in c.snapshot()
+    # once the clock is right, it initialises and waits the full period
+    assert not step(c, 120, S, reading(soc=58, charge_on=False), wall=WALL).calibrating
+    assert c.snapshot()["last_calibration"] == repr(WALL)
+
+
+# --- snapshot / restore -----------------------------------------------------
+
+def test_restore_from_snapshot_sends_nothing_if_matching():
+    c = ctl()
+    step(c, 0, S, reading(soc=60, charge_on=True))
+    saved = c.snapshot()
+    c2 = ctl(saved=saved)
+    d = step(c2, 0, S, reading(soc=55, charge_on=False))
+    assert d.command is Command.NONE and d.wanted_on is False
+    assert d.events == ()
+
+
+def test_restore_keeps_band_memory_against_reported_state():
+    # saved wanted-off; battery somehow reports on at 55 %: turn it back off
+    c = ctl(saved={"storage_on": "0", "mode": "storage"})
+    assert step(c, 0, S, reading(soc=55, charge_on=True)).command is Command.CHARGE_OFF
+
+
+def test_cold_latch_persists_across_snapshot():
+    c = ctl()
+    step(c, 0, T, reading(temp=-1.0, charge_on=True))
+    c2 = ctl(saved=c.snapshot())
+    d = step(c2, 0, T, reading(temp=1.0, charge_on=False))
+    assert d.command is Command.NONE and d.cold_blocked
+
+
+def test_snapshot_round_trip_and_mode_change_event():
+    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY)})
+    step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
+    snap = c.snapshot()
+    assert snap["calibrating"] == "1" and snap["mode"] == "storage"
+    assert all(isinstance(v, str) for v in snap.values())
+    c2 = ctl(saved=snap)
+    d = step(c2, 0, T, reading(soc=58, charge_on=True), wall=WALL)
+    assert "mode_changed" in d.events
+
+
+def test_malformed_snapshot_ignored():
+    saved = {"storage_on": "maybe", "cold_latched": "x", "last_calibration": "soon",
+             "calibrating": "2", "mode": "party", "other": "1"}
+    c = ctl(saved=saved)
+    d = step(c, 0, S, reading(soc=55, charge_on=False), wall=WALL)
+    assert d.command is Command.NONE and not d.calibrating and d.events == ()
+    assert c.snapshot()["last_calibration"] == repr(WALL)
+
+
+def test_first_step_has_no_mode_changed_event():
+    assert step(ctl(), 0, S, reading()).events == ()
+
+
+# --- shutdown ---------------------------------------------------------------
+
+def test_shutdown_on_when_warm_and_off():
+    assert ctl().shutdown_command(reading(charge_on=False), 5) is Command.CHARGE_ON
+    assert ctl().shutdown_command(reading(charge_on=True), 5) is Command.NONE
+
+
+def test_shutdown_none_when_cold():
+    assert ctl().shutdown_command(reading(temp=-1.0, charge_on=False), 5) is Command.NONE
+    assert ctl().shutdown_command(reading(temp=None, charge_on=False), 5) is Command.NONE
+    c = ctl()
+    step(c, 0, T, reading(temp=-1.0, charge_on=True))
+    assert c.shutdown_command(reading(temp=1.0, charge_on=False), 5) is Command.NONE
+
+
+def test_shutdown_none_without_reading():
+    assert ctl().shutdown_command(None, None) is Command.NONE
+    assert ctl().shutdown_command(reading(charge_on=False), 301) is Command.NONE
+
+
+
+# --- undelivered writes: alert after write_undelivered_s, then slow down ----------
+
+def _undelivered_run(c, command_mode, r, end, step_s=5):
+    """Step every step_s seconds, every send undelivered. Returns (sends, flags)."""
+    sends, flags = [], {}
+    for t in range(0, end, step_s):
+        d = step(c, t, command_mode, r)
+        flags[t] = d.write_undelivered
+        if d.command is not Command.NONE:
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=False, delivered=False)
+    return sends, flags
+
+
+def test_undelivered_for_10_min_sets_write_undelivered():
+    c = ctl()
+    sends, flags = _undelivered_run(c, T, reading(charge_on=False), 700)
+    assert not any(flags[t] for t in flags if t < 600)
+    assert all(flags[t] for t in flags if t >= 600)
+    assert sends[:5] == [0, 15, 30, 45, 60]  # every write_retry_s until then
+    assert all(b - a == 15 for a, b in zip(sends, sends[1:], strict=False) if b <= 600)
+
+
+def test_undelivered_slows_to_failed_retry_interval():
+    c = ctl()
+    sends, flags = _undelivered_run(c, T, reading(charge_on=False), 2400)
+    late = [t for t in sends if t >= 600]
+    assert late  # still tries, just slowly
+    assert all(b - a >= 600 for a, b in zip(late, late[1:], strict=False))
+    assert len(late) <= 4
+
+
+def test_undelivered_slows_off_commands_too():
+    c = ctl()
+    sends, flags = _undelivered_run(c, S, reading(soc=65, charge_on=True), 2400)
+    assert flags[600] is True
+    late = [t for t in sends if t >= 600]
+    assert late  # still tries, just slowly
+    assert all(b - a >= 600 for a, b in zip(late, late[1:], strict=False))
+    assert len(late) <= 4
+
+
+def test_undelivered_clears_when_state_confirmed():
+    c = ctl()
+    _undelivered_run(c, T, reading(charge_on=False), 700)
+    d = step(c, 700, T, reading(charge_on=True))
+    assert d.write_undelivered is False
+    # the timer is gone too: a fresh failure run starts counting from scratch
+    d = step(c, 705, T, reading(charge_on=False))
+    assert d.write_undelivered is False
+    c.confirm_sent(705, d.command, ok=False, delivered=False)
+    assert step(c, 705 + 599, T, reading(charge_on=False)).write_undelivered is False
+
+
+def test_undelivered_never_sets_write_failed():
+    c = ctl()
+    off = reading(charge_on=False)
+    for t in range(0, 3000, 5):
+        d = step(c, t, T, off)
+        assert d.write_failed is False
+        if d.command is not Command.NONE:
+            c.confirm_sent(t, d.command, ok=False, delivered=False)
+
+
+def test_set_limits_applies_from_next_step_and_keeps_the_latch():
+    c = ctl()
+    assert step(c, 0, T, reading(temp=-1.0, charge_on=False)).cold_blocked  # latched
+    c.set_limits(ColdLimits(trip_c=-5.0, recover_c=-3.0))
+    # 1 C is above the new recover value, but the latch only clears via the step
+    d = step(c, 60, T, reading(temp=-4.0, charge_on=False))
+    assert d.cold_blocked and d.command is Command.NONE  # still latched, below new recover
+    d = step(c, 120, T, reading(temp=-3.0, charge_on=False))
+    assert not d.cold_blocked and d.command is Command.CHARGE_ON
+    d = step(c, 180, T, reading(temp=-6.0, charge_on=False))
+    assert d.cold_blocked  # the new trip value is in force
+
+
+# --- follow-ups task 2: edge cases ------------------------------------------------
+
+def test_undelivered_clears_while_cold_blocked():
+    c = ctl()
+    off = reading(charge_on=False)
+    _undelivered_run(c, T, off, 700)
+    d = step(c, 700, T, reading(temp=-1.0, charge_on=False))
+    assert d.cold_blocked and d.command is Command.NONE
+    assert d.write_undelivered is False
+    # warm again: the first undelivered send starts a fresh 600 s count
+    d = step(c, 710, T, reading(temp=3.0, charge_on=False))
+    assert d.command is Command.CHARGE_ON and d.write_undelivered is False
+    c.confirm_sent(710, d.command, ok=False, delivered=False)
+    assert step(c, 710 + 599, T, off).write_undelivered is False
+
+
+def test_delivered_send_returns_retry_interval_to_write_retry_s():
+    c = ctl()
+    off = reading(charge_on=False)
+    _undelivered_run(c, T, off, 700)
+    t = 700
+    while (d := step(c, t, T, off)).command is Command.NONE:
+        assert d.write_undelivered is True
+        t += 5
+    c.confirm_sent(t, d.command, ok=True)  # delivered, battery just has not changed yet
+    assert step(c, t + 5, T, off).write_undelivered is False
+    assert step(c, t + 10, T, off).command is Command.NONE
+    assert step(c, t + 15, T, off).command is Command.CHARGE_ON  # write_retry_s again
+
+
+def test_undelivered_resend_after_write_failed_keeps_backoff_exponent():
+    c = ctl()
+    off = reading(charge_on=False)
+    sends = []
+    for t in range(0, 3000, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            sends.append(t)
+            # the 630 re-send never reaches the battery; the rest do
+            c.confirm_sent(t, d.command, ok=t != 630, delivered=t != 630)
+    # gap 600 (undelivered, exponent stays), 600 again (delivered), then 1200
+    assert sends == [0, 15, 30, 630, 1230, 2430]
+
+
+def test_calibration_ignores_implausible_wall_clock():
+    c = _start_calibration()
+    start = WALL + 30 * DAY
+    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=1000.0)  # clock unset
+    assert d.calibrating and "calibration_timeout" not in d.events
+    assert c.snapshot()["calibration_started"] == repr(start)
+    d = step(c, 240, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
+    assert d.calibrating and "calibration_timeout" not in d.events
+    d = step(c, 300, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
+    assert "calibration_timeout" in d.events
+
+
+def test_last_calibration_in_the_future_is_pulled_back_to_now():
+    c = ctl(saved={"last_calibration": repr(WALL + 100 * DAY)})
+    step(c, 0, S, reading(soc=60, charge_on=False), wall=WALL)
+    assert c.snapshot()["last_calibration"] == repr(WALL)
+    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY)
+    assert d.calibrating and "calibration_start" in d.events
+
+
+def test_calibration_done_at_unset_clock_does_not_restart_when_clock_is_set():
+    c = _start_calibration()
+    d = step(c, 180, S, reading(soc=100, charge_on=True), wall=1000.0)
+    assert "calibration_done" in d.events and not d.calibrating
+    assert "last_calibration" not in c.snapshot()
+    now = WALL + 40 * DAY
+    d = step(c, 240, S, reading(soc=58, charge_on=False), wall=now)
+    assert not d.calibrating
+    d = step(c, 300, S, reading(soc=58, charge_on=False), wall=now + 30 * DAY - 1)
+    assert not d.calibrating
+    d = step(c, 360, S, reading(soc=58, charge_on=False), wall=now + 30 * DAY)
+    assert d.calibrating and "calibration_start" in d.events
+
+
+def test_rejected_resend_in_write_failed_still_backs_off():
+    c = ctl()
+    off = reading(charge_on=False)
+    sends = []
+    for t in range(0, 2000, 5):
+        d = step(c, t, T, off)
+        if d.command is not Command.NONE:
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=False, delivered=True)
+    assert sends == [0, 15, 30, 630, 1830]

@@ -1,0 +1,123 @@
+# Bench setup
+
+How to put bluepowmon on a Raspberry Pi for the first bench run. The bench run is the acceptance test described in section 12 of the design spec (`docs/superpowers/specs/2026-12-20-bluepowmon-design.md`). The commands assume a Debian-based Raspberry Pi OS and a user with `sudo`.
+
+Keep `allow_writes = false` in the config for the first runs. With it false the service logs what it would send and writes nothing to the battery.
+
+## 1. Hardware
+
+- A Raspberry Pi. A Pi 2 has no Bluetooth, so fit a USB Bluetooth LE adapter that BlueZ supports (Bluetooth 4.0 or later). A Pi with on-board Bluetooth LE does not need one.
+- Ethernet or Wi-Fi, so you can reach the Pi over SSH.
+- Place the Pi within Bluetooth range of the battery and of the charger's BT-2 module.
+- Close the phone apps for both devices before testing. The battery accepts one connection at a time and stops advertising while an app is connected.
+
+## 2. Operating system
+
+1. Flash Raspberry Pi OS Lite with Raspberry Pi Imager: the 64-bit image on boards that support it, the 32-bit image on a Pi 2.
+2. In the Imager's settings, set a hostname, create a user, add your SSH public key (or set a password), and enable SSH. Configure Wi-Fi there if the Pi uses it.
+3. Boot, connect over SSH, then update:
+
+```
+sudo apt update && sudo apt full-upgrade -y
+sudo apt install -y git bluez
+```
+
+4. Check that BlueZ sees the adapter and is running:
+
+```
+systemctl status bluetooth
+bluetoothctl list
+```
+
+## 3. Install the software
+
+Install `uv` (see https://docs.astral.sh/uv/ for the current method), then clone and sync:
+
+```
+sudo mkdir -p /opt/bluepowmon
+sudo chown "$USER" /opt/bluepowmon
+git clone <repository-url> /opt/bluepowmon
+cd /opt/bluepowmon
+uv sync --no-dev --python /usr/bin/python3
+```
+
+The unit runs `/opt/bluepowmon/.venv/bin/bluepowmon`, so the install must be in `/opt/bluepowmon` with the virtual environment inside it, and the interpreter the virtual environment points at must be readable by the `bluepowmon` user and not under `/home` (the unit sets `ProtectHome=yes`). The system Python (`/usr/bin/python3`) meets both; the project needs 3.11 or later, so check `python3 --version` first. If the system Python is older, install one under `/opt/bluepowmon` instead of the default location in your home directory, and sync against it:
+
+```
+cd /opt/bluepowmon
+export UV_PYTHON_INSTALL_DIR=/opt/bluepowmon/python
+uv python install 3.11
+uv sync --no-dev --python 3.11
+```
+
+`--no-dev` leaves out the test and lint tools. On a 32-bit Pi 2 check that the dependencies install; if one does not have a wheel for the platform, note it under Results.
+
+## 4. Service user
+
+```
+sudo useradd --system --home-dir /var/lib/bluepowmon --shell /usr/sbin/nologin bluepowmon
+sudo usermod -aG bluetooth bluepowmon
+```
+
+The unit also sets `SupplementaryGroups=bluetooth`, which gives the service access to BlueZ over D-Bus. The user needs read access to `/opt/bluepowmon`; the clone above is readable by everyone by default. The service stores its database in `/var/lib/bluepowmon`, which systemd creates (`StateDirectory=bluepowmon`).
+
+## 5. Config
+
+```
+sudo mkdir -p /etc/bluepowmon
+sudo cp /opt/bluepowmon/config.example.toml /etc/bluepowmon/config.toml
+sudo chown root:bluepowmon /etc/bluepowmon/config.toml
+sudo chmod 640 /etc/bluepowmon/config.toml
+sudo nano /etc/bluepowmon/config.toml
+```
+
+Set the battery and charger addresses. The file may later hold the ntfy topic and access token, so it must be readable only by root and the service user (mode 640 as above). Leave `allow_writes = false`. Find the addresses with `bluetoothctl scan on` while the phone apps are closed.
+
+A config error stops the service with exit status 78, and the unit does not restart it. Read the journal for the reason.
+
+## 6. First check, service stopped
+
+Before enabling the unit, read both devices once from the command line. Run it as the service user so that it has the same permissions as the unit:
+
+```
+sudo -u bluepowmon /opt/bluepowmon/.venv/bin/bluepowmon snapshot --config /etc/bluepowmon/config.toml
+```
+
+`snapshot` reads the battery and the charger once, prints the readings and writes nothing. Compare them with the two phone apps: state of charge, voltage, temperatures, and the charger's battery voltage should match within rounding. It fails if the service is running, because the battery takes one connection at a time, so stop the service first.
+
+## 7. Install the unit
+
+```
+sudo cp /opt/bluepowmon/deploy/bluepowmon.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bluepowmon
+journalctl -u bluepowmon -f
+```
+
+The unit is `Type=notify` with a watchdog (`WatchdogSec=510`). The service reports ready after its first poll and pings the watchdog after each poll. `TimeoutStartSec=390` covers the first poll, and `TimeoutStopSec=600` lets a poll in progress finish and the shutdown "charge on" attempt complete. The timings are checked in `tests/test_deploy.py`.
+
+## 8. Hardware watchdog
+
+So that the Pi reboots if the whole system hangs, edit `/etc/systemd/system.conf`, set
+
+```
+RuntimeWatchdogSec=30
+```
+
+and reboot (or run `sudo systemctl daemon-reexec`). Confirm with `systemctl show -p RuntimeWatchdogUSec`. The Pi's watchdog hardware is built in and needs no extra package.
+
+## 9. Checks for the first bench session
+
+Open items, not yet done:
+
+- Sandboxing and BlueZ. The unit sets `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` and `NoNewPrivileges=yes`. Confirm that the service still reaches BlueZ over D-Bus and completes a poll under these settings. If it does not, remove only the `ProtectSystem=strict` line (the least likely to be needed for safety), reload, and record here why.
+- Current sign. The battery driver multiplies the library's current by `CURRENT_SIGN` (1). Confirm that charging current reads positive and discharge negative, by watching a snapshot while a charger runs and while a load is on. If the sign is reversed, change the constant and its tests.
+- Charger live fields. The charge current, alternator, solar, charging state and fault fields of the charger are unverified (see `docs/protocols.md`). Check them with the charger connected to a source.
+- Dry run. Run the service with `allow_writes = false` for a day and read the journal for the commands it says it would send.
+- Writes. Only after the checks above, and with the cold rule in mind, set `allow_writes = true` for the supervised part of the 48-hour run.
+
+The acceptance run itself (48 hours, phone app connecting in between, adapter unplugged and replugged, network dropped and restored, and a test charge band set close to the current charge level) is described in the design spec.
+
+## Results
+
+To be filled in after the bench run.

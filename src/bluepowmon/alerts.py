@@ -1,0 +1,626 @@
+"""Alert engine: turns readings and controller decisions into alert events.
+
+Pure logic: no I/O, no clock calls. Hold times and repeats use ctx.mono only;
+ctx.wall is used only to stamp events.
+
+Each rule is data: a key, a tier, one or more raise triggers (a condition plus
+the name of its hold time), and a clear condition. A condition returns True,
+False, or None when its input data is missing; None holds the rule's state and
+pauses its pending hold timer (the time without data does not count towards the
+hold; False resets it). One loop in AlertEngine.evaluate runs them all.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from operator import ge, gt, le, lt
+
+from bluepowmon.controller import TEMP_RANGE_C, Decision, Mode
+from bluepowmon.readings import (
+    BatteryReading,
+    ChargerReading,
+    ColdLimits,
+    classify_flag,
+)
+
+
+class Tier(Enum):
+    URGENT = "urgent"
+    WARNING = "warning"
+    INFO = "info"
+
+
+@dataclass(frozen=True)
+class AlertEvent:
+    wall: float
+    key: str
+    tier: Tier
+    kind: str  # "raised" | "cleared" | "repeat" | "note"
+    message: str
+
+
+@dataclass(frozen=True)
+class Context:
+    mono: float
+    wall: float
+    mode: Mode | None
+    battery: BatteryReading | None
+    battery_age_s: float | None
+    charger: ChargerReading | None
+    charger_age_s: float | None
+    decision: Decision
+    limits: ColdLimits
+    soc_24h_ago: int | None
+    cell_temp_rise_per_min: float | None  # degrees C per minute; None = not known
+    max_full_ah: float | None
+    charger_enabled: bool
+    shore_power_in_storage: bool
+
+
+# Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
+# <key>_hold_s hold time, plus extra names where a rule has a second number.
+DEFAULT_THRESHOLDS: dict[str, float] = {
+    # urgent
+    "protection_hold_s": 0,
+    "protection_full_soc": 99,  # over-voltage flag at or above this is expected
+    "protection_cold_warm_c": 5.0,  # cold-charge flag above this counts as protection...
+    "protection_cold_warm_hold_s": 600,  # ...once it has lasted this long
+    "soc_urgent": 15, "soc_urgent_clear": 18, "soc_urgent_hold_s": 60,
+    "cell_low": 3.00, "cell_low_clear": 3.05, "cell_low_hold_s": 60,
+    "cell_high": 3.70, "cell_high_clear": 3.60, "cell_high_hold_s": 0,
+    "cell_high_sustained": 3.65, "cell_high_sustained_hold_s": 600,
+    "cell_temp_high": 50.0, "cell_temp_high_clear": 47.0, "cell_temp_high_hold_s": 60,
+    "mos_temp_high": 80.0, "mos_temp_high_clear": 75.0, "mos_temp_high_hold_s": 60,
+    "cell_temp_low": -15.0, "cell_temp_low_clear": -13.0, "cell_temp_low_hold_s": 60,
+    "battery_silent_urgent": 7200, "battery_silent_urgent_hold_s": 0,
+    "write_failed_hold_s": 0,
+    "write_undelivered_hold_s": 0,
+    # warning
+    "battery_warning_flag_hold_s": 60,
+    "battery_silent": 1800, "battery_silent_hold_s": 0,
+    "soc_low": 25, "soc_low_clear": 28, "soc_low_hold_s": 60,
+    "cell_spread": 0.050, "cell_spread_clear": 0.040, "cell_spread_hold_s": 600,
+    "cell_spread_rest_a": 1.0,
+    "temp_high": 45.0, "temp_high_clear": 43.0, "temp_high_hold_s": 60,
+    "temp_rising": 1.0, "temp_rising_clear": 0.0, "temp_rising_hold_s": 120,
+    "no_charge_current": 0.5, "no_charge_current_clear": 0.5, "no_charge_current_hold_s": 600,
+    "soc_falling": 2, "soc_falling_clear": 1, "soc_falling_hold_s": 0,
+    "unrequested_mos_off_hold_s": 120,
+    "discharge_guard_hold_s": 0,
+    "mos_warm_charge_off": 60.0, "mos_warm_charge_off_clear": 55.0,
+    "mos_warm_charge_off_hold_s": 60,
+    "capacity_drop": 0.95, "capacity_drop_clear": 0.96, "capacity_drop_hold_s": 0,
+    "cold_blocked_long_s": 86400, "cold_blocked_long_soc": 40, "cold_blocked_long_hold_s": 0,
+    "above_band": 65, "above_band_clear": 65, "above_band_hold_s": 604800,
+    "charger_fault_hold_s": 60,
+    "charger_hot": 60, "charger_hot_clear": 55, "charger_hot_hold_s": 60,
+    "charger_silent": 1800, "charger_silent_hold_s": 0,
+    "voltage_mismatch": 0.3, "voltage_mismatch_clear": 0.2, "voltage_mismatch_hold_s": 600,
+    # info
+    # The battery never reports balancing. Its circuit board warms against the MOS
+    # sensor while it bleeds the high cells: 0.5 C above at rest, 2.6-3.0 C above
+    # charging at 9.5 A, 6.6 C above balancing (bench, 2026-12-21).
+    "balancing_temp_gap": 4.0, "balancing_temp_gap_clear": 3.0, "balancing_hold_s": 120,
+    "balancing_cell": 3.40,  # WattCycle: balances above 3.4 V...
+    "balancing_spread": 0.030,  # ...with 30 mV or more between cells
+}
+
+
+@dataclass(frozen=True)
+class _View:
+    """What a condition sees: the context, thresholds, and the unexpected
+    protection/fault flags worked out before the rules run (None = no battery)."""
+
+    ctx: Context
+    th: dict[str, float]
+    unexpected: tuple[str, ...] | None
+
+
+Cond = Callable[[_View], "bool | None"]
+
+
+@dataclass(frozen=True)
+class Trigger:
+    cond: Cond
+    hold: str  # threshold name of the hold time
+
+
+@dataclass(frozen=True)
+class Rule:
+    key: str
+    title: str  # used for cleared and restored-repeat messages
+    tier: Tier | Callable[[Context], Tier]
+    triggers: tuple[Trigger, ...]
+    clear: Cond
+    message: Callable[[_View], str]  # called only when the rule raises
+
+
+# --- getters: return None when their input data is missing ------------------
+
+Get = Callable[[_View], "float | None"]
+
+
+def _temp(t: float | None) -> float | None:
+    if t is None or not TEMP_RANGE_C[0] <= t <= TEMP_RANGE_C[1]:
+        return None
+    return t
+
+
+def _battery(fn: Callable[[BatteryReading], float | None]) -> Get:
+    return lambda v: None if v.ctx.battery is None else fn(v.ctx.battery)
+
+
+def _charger(fn: Callable[[ChargerReading], float | None]) -> Get:
+    return lambda v: None if v.ctx.charger is None else fn(v.ctx.charger)
+
+
+SOC = _battery(lambda r: r.soc)
+MIN_CELL = _battery(lambda r: min(r.cell_voltages) if r.cell_voltages else None)
+MAX_CELL = _battery(lambda r: max(r.cell_voltages) if r.cell_voltages else None)
+SPREAD = _battery(
+    lambda r: max(r.cell_voltages) - min(r.cell_voltages) if r.cell_voltages else None)
+CELL_T = _battery(lambda r: _temp(r.cell_temp_c))
+MOS_T = _battery(lambda r: _temp(r.mos_temp_c))
+PCB_T = _battery(lambda r: _temp(r.pcb_temp_c))
+CHG_T = _charger(lambda c: _temp(c.controller_temp_c))
+CHG_FAULT = _charger(lambda c: c.fault_bits)
+
+
+def RISE(v: _View) -> float | None:
+    return v.ctx.cell_temp_rise_per_min
+
+
+def SOC_DROP(v: _View) -> float | None:
+    soc, ago = SOC(v), v.ctx.soc_24h_ago
+    return None if soc is None or ago is None else ago - soc
+
+
+def FULL_RATIO(v: _View) -> float | None:
+    if v.ctx.battery is None or not v.ctx.max_full_ah:
+        return None
+    return v.ctx.battery.full_ah / v.ctx.max_full_ah
+
+
+def BOARD_GAP(v: _View) -> float | None:
+    """Circuit board temperature above the MOS temperature."""
+    pcb, mos = PCB_T(v), MOS_T(v)
+    return None if pcb is None or mos is None else pcb - mos
+
+
+def MISMATCH(v: _View) -> float | None:
+    """Battery voltage against the charger's. Not comparable while Charge MOS is
+    off: the battery measures its cells, but its terminals then sit a diode drop
+    (about 0.5 V) lower, or as high as a charger drives them (bench, 2026-12-23)."""
+    if v.ctx.battery is None or v.ctx.charger is None or not v.ctx.battery.charge_mos_on:
+        return None
+    return abs(v.ctx.battery.voltage - v.ctx.charger.battery_voltage)
+
+
+# --- conditions --------------------------------------------------------------
+
+def _cmp(get: Get, op: Callable[[float, float], bool], name: str) -> Cond:
+    def cond(v: _View) -> bool | None:
+        x = get(v)
+        return None if x is None else op(x, v.th[name])
+    return cond
+
+
+def _not(cond: Cond) -> Cond:
+    def neg(v: _View) -> bool | None:
+        r = cond(v)
+        return None if r is None else not r
+    return neg
+
+
+def _when_battery(fn: Callable[[BatteryReading, _View], bool | None]) -> Cond:
+    return lambda v: None if v.ctx.battery is None else fn(v.ctx.battery, v)
+
+
+def _silent(age: Callable[[Context], float | None], name: str) -> Cond:
+    # None age = no reading expected yet (the service supplies time since start)
+    return lambda v: (age(v.ctx) or 0.0) >= v.th[name]
+
+
+def _charger_silent(v: _View) -> bool:
+    return v.ctx.charger_enabled and (v.ctx.charger_age_s or 0.0) >= v.th["charger_silent"]
+
+
+# Silence ends only with a reading. A low age is not enough: it counts from the
+# service start until the first reading, so a restart would clear the alert.
+def _battery_back(v: _View) -> bool:
+    return v.ctx.battery is not None
+
+
+def _charger_back(v: _View) -> bool:
+    return not v.ctx.charger_enabled or v.ctx.charger is not None
+
+
+def _charger_fault(v: _View) -> bool | None:
+    bits = CHG_FAULT(v)
+    return None if bits is None else bits != 0
+
+
+def _protection(v: _View) -> bool | None:
+    return None if v.unexpected is None else bool(v.unexpected)
+
+
+def _cold_blocked(v: _View) -> bool | None:
+    return None if v.ctx.decision.wanted_on is None else v.ctx.decision.cold_blocked
+
+
+def _cold_blocked_low_soc(v: _View) -> bool | None:
+    blocked, soc = _cold_blocked(v), SOC(v)
+    if blocked is None or soc is None:
+        return None
+    return blocked and soc < v.th["cold_blocked_long_soc"]
+
+
+def _unrequested_off(r: BatteryReading, v: _View) -> bool | None:
+    d = v.ctx.decision
+    if d.wanted_on is None:
+        return None
+    held_off = d.wanted_on and not r.charge_mos_on and not (d.cold_blocked or d.self_protecting)
+    return held_off or not r.discharge_mos_on
+
+
+def _no_current(r: BatteryReading, v: _View) -> bool | None:
+    d = v.ctx.decision
+    if d.wanted_on is None:
+        return None
+    return (v.ctx.mode is Mode.STORAGE and d.wanted_on and r.charge_mos_on
+            and not (d.cold_blocked or d.self_protecting)
+            and r.current < v.th["no_charge_current"])
+
+
+def _current_back(r: BatteryReading, v: _View) -> bool | None:
+    d = v.ctx.decision
+    if d.wanted_on is None:
+        return None
+    return (v.ctx.mode is not Mode.STORAGE or not d.wanted_on
+            or r.current >= v.th["no_charge_current_clear"])
+
+
+def _unexpected_warnings(r: BatteryReading, v: _View) -> tuple[str, ...]:
+    """Battery warning flags, less the over-voltage ones at full charge: the
+    highest cell passes the warning level for a few minutes before the battery
+    cuts charging at full (bench, 2026-12-21)."""
+    at_full = r.soc >= v.th["protection_full_soc"]
+    return tuple(f for f in r.warnings
+                 if not (at_full and classify_flag(f) == "over_voltage"))
+
+
+def _cell_spread(r: BatteryReading, v: _View) -> bool | None:
+    spread = SPREAD(v)
+    if spread is None:
+        return None
+    return spread > v.th["cell_spread"] and abs(r.current) < v.th["cell_spread_rest_a"]
+
+
+def _soc_falling(r: BatteryReading, v: _View) -> bool | None:
+    drop = SOC_DROP(v)
+    if drop is None:
+        return None
+    return v.ctx.mode is Mode.STORAGE and not r.charge_mos_on and drop > v.th["soc_falling"]
+
+
+def _balancing(v: _View) -> bool | None:
+    gap, top, spread = BOARD_GAP(v), MAX_CELL(v), SPREAD(v)
+    if gap is None or top is None or spread is None:
+        return None
+    return (gap >= v.th["balancing_temp_gap"] and top >= v.th["balancing_cell"]
+            and spread >= v.th["balancing_spread"])
+
+
+def _balancing_stopped(v: _View) -> bool | None:
+    gap, top, spread = BOARD_GAP(v), MAX_CELL(v), SPREAD(v)
+    if gap is None or top is None or spread is None:
+        return None
+    return (gap < v.th["balancing_temp_gap_clear"] or top < v.th["balancing_cell"]
+            or spread < v.th["balancing_spread"])
+
+
+def _above_band(r: BatteryReading, v: _View) -> bool:
+    return v.ctx.mode is Mode.STORAGE and r.soc > v.th["above_band"]
+
+
+def _mos_warm_charge_off(r: BatteryReading, v: _View) -> bool | None:
+    t = MOS_T(v)
+    return None if t is None else not r.charge_mos_on and t > v.th["mos_warm_charge_off"]
+
+
+def _or_not_storage(cond: Cond) -> Cond:
+    """A clear condition that also holds once the mode is no longer storage."""
+    def clear(v: _View) -> bool | None:
+        return True if v.ctx.mode is not Mode.STORAGE else cond(v)
+    return clear
+
+
+def _flag(attr: str) -> Cond:
+    return lambda v: getattr(v.ctx.decision, attr)
+
+
+def _no_charge_tier(ctx: Context) -> Tier:
+    return Tier.WARNING if ctx.shore_power_in_storage else Tier.INFO
+
+
+# --- the rules ---------------------------------------------------------------
+
+def _rule(key: str, title: str, tier, raise_: Cond, clear: Cond, message) -> Rule:
+    """A rule with one trigger whose hold time is <key>_hold_s."""
+    return Rule(key, title, tier, (Trigger(raise_, f"{key}_hold_s"),), clear, message)
+
+
+def _band(key: str, title: str, tier: Tier, get: Get, low: bool, message) -> Rule:
+    """Raise when get() crosses <key> (below if low, else above); clear at <key>_clear."""
+    raise_op, clear_op = (lt, ge) if low else (gt, le)
+    return _rule(key, title, tier, _cmp(get, raise_op, key), _cmp(get, clear_op, f"{key}_clear"),
+                 message)
+
+
+U, W = Tier.URGENT, Tier.WARNING
+
+RULES: list[Rule] = [
+    # urgent
+    _rule("protection", "Battery protection", U, _protection, _not(_protection),
+          lambda v: f"Battery protection or fault: {', '.join(v.unexpected or ())}"),
+    _band("soc_urgent", "Very low state of charge", U, SOC, True,
+          lambda v: f"State of charge {SOC(v)}% (below {v.th['soc_urgent']:g}%)"),
+    _band("cell_low", "Low cell voltage", U, MIN_CELL, True,
+          lambda v: f"Lowest cell {MIN_CELL(v):.3f} V (below {v.th['cell_low']:g} V)"),
+    Rule("cell_high", "High cell voltage", U,
+         (Trigger(_cmp(MAX_CELL, gt, "cell_high"), "cell_high_hold_s"),
+          Trigger(_cmp(MAX_CELL, gt, "cell_high_sustained"), "cell_high_sustained_hold_s")),
+         _cmp(MAX_CELL, le, "cell_high_clear"),
+         lambda v: f"Highest cell {MAX_CELL(v):.3f} V (limit {v.th['cell_high']:g} V, "
+                   f"or {v.th['cell_high_sustained']:g} V sustained)"),
+    _band("cell_temp_high", "High cell temperature", U, CELL_T, False,
+          lambda v: f"Cell temperature {CELL_T(v):.1f} C (above {v.th['cell_temp_high']:g} C)"),
+    _band("mos_temp_high", "High MOS temperature", U, MOS_T, False,
+          lambda v: f"MOS temperature {MOS_T(v):.1f} C (above {v.th['mos_temp_high']:g} C)"),
+    _band("cell_temp_low", "Low cell temperature", U, CELL_T, True,
+          lambda v: f"Cell temperature {CELL_T(v):.1f} C (below {v.th['cell_temp_low']:g} C)"),
+    _rule("battery_silent_urgent", "Battery silent", U,
+          _silent(lambda c: c.battery_age_s, "battery_silent_urgent"),
+          _battery_back,
+          lambda v: f"No battery data for {(v.ctx.battery_age_s or 0) / 60:.0f} min"),
+    _rule("write_failed", "Charge MOS write failed", U, _flag("write_failed"),
+          _not(_flag("write_failed")),
+          lambda v: "Charge MOS command not confirmed after all attempts"),
+    _rule("write_undelivered", "Charge MOS command not getting through", U,
+          _flag("write_undelivered"), _not(_flag("write_undelivered")),
+          lambda v: "Charge MOS command is not reaching the battery"),
+    # warning
+    _rule("battery_warning_flag", "Battery warning", W,
+          _when_battery(lambda r, v: bool(_unexpected_warnings(r, v))),
+          _when_battery(lambda r, v: not _unexpected_warnings(r, v)),
+          lambda v: "Battery warning: "
+                    + ", ".join(_unexpected_warnings(v.ctx.battery, v))),
+    _rule("battery_silent", "Battery silent", W,
+          _silent(lambda c: c.battery_age_s, "battery_silent"),
+          _battery_back,
+          lambda v: f"No battery data for {(v.ctx.battery_age_s or 0) / 60:.0f} min"),
+    _band("soc_low", "Low state of charge", W, SOC, True,
+          lambda v: f"State of charge {SOC(v)}% (below {v.th['soc_low']:g}%)"),
+    _rule("cell_spread", "Cell imbalance", W, _when_battery(_cell_spread),
+          _cmp(SPREAD, lt, "cell_spread_clear"),
+          lambda v: f"Cells {SPREAD(v) * 1000:.0f} mV apart at rest "
+                    f"(above {v.th['cell_spread'] * 1000:g} mV)"),
+    _band("temp_high", "High temperature", W, CELL_T, False,
+          lambda v: f"Cell temperature {CELL_T(v):.1f} C (above {v.th['temp_high']:g} C)"),
+    _rule("temp_rising", "Temperature rising", W, _cmp(RISE, gt, "temp_rising"),
+          _cmp(RISE, le, "temp_rising_clear"),
+          lambda v: f"Cell temperature rising {RISE(v):.1f} C per minute"),
+    _rule("no_charge_current", "No charge current", _no_charge_tier,
+          _when_battery(_no_current), _when_battery(_current_back),
+          lambda v: f"Charging wanted but current is {v.ctx.battery.current:.1f} A"),
+    _rule("soc_falling", "State of charge falling", W, _when_battery(_soc_falling),
+          _or_not_storage(_cmp(SOC_DROP, le, "soc_falling_clear")),
+          lambda v: f"State of charge fell {SOC_DROP(v):g}% in 24 h in storage"),
+    _rule("unrequested_mos_off", "Battery switched a MOS off", W,
+          _when_battery(_unrequested_off), _not(_when_battery(_unrequested_off)),
+          lambda v: "Battery switched off its "
+                    + ("discharge" if not v.ctx.battery.discharge_mos_on else "charge")
+                    + " path without being asked"),
+    _rule("discharge_guard", "Discharge guard", W, _flag("guard_active"),
+          _not(_flag("guard_active")),
+          lambda v: "Discharge guard on: charging allowed while drawing current"),
+    _rule("mos_warm_charge_off", "MOS warm with charge off", W,
+          _when_battery(_mos_warm_charge_off), _cmp(MOS_T, le, "mos_warm_charge_off_clear"),
+          lambda v: f"MOS temperature {MOS_T(v):.1f} C with Charge MOS off"),
+    _band("capacity_drop", "Capacity dropping", W, FULL_RATIO, True,
+          lambda v: f"Full capacity {v.ctx.battery.full_ah:.1f} Ah, "
+                    f"{FULL_RATIO(v) * 100:.0f}% of the best seen ({v.ctx.max_full_ah:.1f} Ah)"),
+    Rule("cold_blocked_long", "Charging blocked by cold", W,
+         (Trigger(_cold_blocked, "cold_blocked_long_s"),
+          Trigger(_cold_blocked_low_soc, "cold_blocked_long_hold_s")),
+         _not(_cold_blocked),
+         lambda v: "Charging blocked by cold" + (
+             "" if SOC(v) is None else f", state of charge {SOC(v)}%")),
+    _rule("above_band", "Above storage band", W, _when_battery(_above_band),
+          _or_not_storage(_cmp(SOC, le, "above_band_clear")),
+          lambda v: f"State of charge {SOC(v)}% in storage for a week; consider a discharge"),
+    _rule("charger_fault", "Charger fault", W, _charger_fault, _not(_charger_fault),
+          lambda v: f"Charger fault code 0x{int(CHG_FAULT(v)):x}"),
+    _band("charger_hot", "Charger hot", W, CHG_T, False,
+          lambda v: f"Charger temperature {CHG_T(v):g} C (above {v.th['charger_hot']:g} C)"),
+    _rule("charger_silent", "Charger silent", W, _charger_silent, _charger_back,
+          lambda v: f"No charger data for {(v.ctx.charger_age_s or 0) / 60:.0f} min"),
+    _band("voltage_mismatch", "Voltage mismatch", W, MISMATCH, False,
+          lambda v: f"Battery and charger disagree by {MISMATCH(v):.2f} V "
+                    f"(above {v.th['voltage_mismatch']:g} V)"),
+    # info
+    _rule("balancing", "Cell balancing (likely)", Tier.INFO, _balancing, _balancing_stopped,
+          lambda v: f"Cell balancing likely: board {BOARD_GAP(v):.1f} C above MOS, "
+                    f"cells {SPREAD(v) * 1000:.0f} mV apart, highest {MAX_CELL(v):.3f} V"),
+]
+
+# Rules that need only the charger. They run in an engine of their own, so the
+# charger's alerts never wait for the battery, nor the battery's for the charger.
+_CHARGER_KEYS = frozenset({"charger_fault", "charger_hot", "charger_silent"})
+CHARGER_RULES = [r for r in RULES if r.key in _CHARGER_KEYS]
+BATTERY_RULES = [r for r in RULES if r.key not in _CHARGER_KEYS]
+
+_EVENT_TIERS: dict[str, Tier] = {"calibration_timeout": Tier.WARNING}
+_EVENT_MESSAGES: dict[str, str] = {
+    "calibration_timeout": (
+        "Calibration charge stopped: battery did not reach full in the time allowed"
+    ),
+}
+_NOTE_KEYS = ("expected_cold_charge", "expected_over_voltage")
+
+
+class AlertEngine:
+    def __init__(
+        self, thresholds: dict[str, float], urgent_repeat_s: int, saved: dict | None = None,
+        rules: Sequence[Rule] = RULES,
+    ) -> None:
+        self._rules = rules
+        unknown = sorted(set(thresholds) - set(DEFAULT_THRESHOLDS))
+        if unknown:
+            raise ValueError(f"unknown alert threshold: {', '.join(unknown)}")
+        self._th = {**DEFAULT_THRESHOLDS, **thresholds}
+        self._repeat_s = urgent_repeat_s
+        # persisted (see snapshot)
+        self._active: dict[str, Tier] = {}
+        self._noted: set[str] = set()
+        # monotonic, never persisted
+        self._pending: dict[tuple[str, int], float] = {}
+        self._paused: dict[tuple[str, int], float] = {}  # when each hold timer was paused
+        self._last_repeat: dict[str, float | None] = {}
+        self._cold_warm_since: float | None = None
+        self._messages: dict[str, str] = {}
+        if saved:
+            self._restore(saved)
+
+    # --- persistence ---------------------------------------------------------
+
+    def snapshot(self) -> dict:
+        return {
+            "active": {key: tier.value for key, tier in self._active.items()},
+            "notes": sorted(self._noted),
+        }
+
+    def _restore(self, saved: dict) -> None:
+        keys = {r.key for r in self._rules}
+        tiers = {t.value: t for t in Tier}
+        active = saved.get("active")
+        if isinstance(active, dict):
+            for key, tier in active.items():
+                if key in keys and tier in tiers:
+                    self._active[key] = tiers[tier]
+                    self._last_repeat[key] = None  # restarts at the first evaluate
+        notes = saved.get("notes")
+        if isinstance(notes, list):
+            self._noted = {n for n in notes if n in _NOTE_KEYS}
+
+    # --- evaluation ----------------------------------------------------------
+
+    def evaluate(self, ctx: Context) -> list[AlertEvent]:
+        events: list[AlertEvent] = []
+        unexpected = self._expected_states(ctx, events)
+        for name in ctx.decision.events:
+            events.append(AlertEvent(
+                ctx.wall, name, _EVENT_TIERS.get(name, Tier.INFO), "note",
+                _EVENT_MESSAGES.get(name, name.replace("_", " "))))
+        view = _View(ctx, self._th, unexpected)
+        for rule in self._rules:
+            event = self._step(rule, view)
+            if event is not None:
+                events.append(event)
+        return events
+
+    def _step(self, rule: Rule, v: _View) -> AlertEvent | None:
+        key, mono, wall = rule.key, v.ctx.mono, v.ctx.wall
+        if key in self._active:
+            tier = self._active[key]
+            if rule.clear(v):
+                del self._active[key]
+                self._last_repeat.pop(key, None)
+                self._messages.pop(key, None)
+                return AlertEvent(wall, key, tier, "cleared", f"Cleared: {rule.title}")
+            if tier is Tier.URGENT:
+                last = self._last_repeat.get(key)
+                if last is None:
+                    self._last_repeat[key] = mono
+                elif mono - last >= self._repeat_s:
+                    self._last_repeat[key] = mono
+                    message = self._messages.get(key, rule.title)
+                    return AlertEvent(wall, key, tier, "repeat", f"Still active: {message}")
+            return None
+        for i, trigger in enumerate(rule.triggers):
+            k = (key, i)
+            result = trigger.cond(v)
+            if result is None:  # missing data: pause the hold timer
+                self._paused.setdefault(k, mono)
+                continue
+            if not result:  # false: reset the hold
+                self._pending.pop(k, None)
+                self._paused.pop(k, None)
+                continue
+            paused_at = self._paused.pop(k, None)
+            if paused_at is not None and k in self._pending:
+                self._pending[k] += mono - paused_at  # the gap is not evidence
+            since = self._pending.setdefault(k, mono)
+            if mono - since >= v.th[trigger.hold]:
+                return self._raise(rule, v)
+        return None
+
+    def _raise(self, rule: Rule, v: _View) -> AlertEvent:
+        tier = rule.tier(v.ctx) if callable(rule.tier) else rule.tier
+        for i in range(len(rule.triggers)):
+            self._pending.pop((rule.key, i), None)
+            self._paused.pop((rule.key, i), None)
+        self._active[rule.key] = tier
+        self._last_repeat[rule.key] = v.ctx.mono
+        message = self._messages[rule.key] = rule.message(v)
+        return AlertEvent(v.ctx.wall, rule.key, tier, "raised", message)
+
+    def _expected_states(self, ctx: Context, events: list[AlertEvent]) -> tuple[str, ...] | None:
+        """Split the battery's protection flags into expected states (INFO notes,
+        once per episode) and unexpected ones, returned for the protection rule."""
+        r, th = ctx.battery, self._th
+        if r is None:
+            return None  # missing data: protection holds, escalation timer untouched
+        t = _temp(r.cell_temp_c)
+        unexpected = list(r.faults)
+        cold: list[str] = []
+        over_seen = over_expected = False
+        for flag in r.protections:
+            kind = classify_flag(flag)
+            if kind == "cold_charge":
+                cold.append(flag)
+            elif kind == "over_voltage":
+                over_seen = True
+                if r.soc >= th["protection_full_soc"]:
+                    over_expected = True
+                else:
+                    unexpected.append(flag)
+            else:
+                unexpected.append(flag)
+
+        warm = cold and t is not None and t > th["protection_cold_warm_c"]
+        if warm and self._cold_warm_since is None:
+            self._cold_warm_since = ctx.mono
+        elif not warm and not (cold and t is None):
+            self._cold_warm_since = None  # cooled or flag gone; unknown temp holds the timer
+        if (cold and self._cold_warm_since is not None
+                and ctx.mono - self._cold_warm_since >= th["protection_cold_warm_hold_s"]):
+            unexpected += cold
+
+        self._note(ctx, events, "expected_cold_charge", bool(cold),
+                   bool(cold) and t is not None and t < ctx.limits.recover_c,
+                   lambda: f"Charge low-temperature protection at cell {t:.1f} C "
+                           f"(expected below {ctx.limits.recover_c:g} C)")
+        self._note(ctx, events, "expected_over_voltage", over_seen, over_expected,
+                   lambda: f"Over-voltage protection at {r.soc}% (expected at full charge)")
+        return tuple(unexpected)
+
+    def _note(self, ctx: Context, events: list[AlertEvent], key: str, present: bool,
+              expected: bool, message: Callable[[], str]) -> None:
+        if not present:
+            self._noted.discard(key)  # episode over
+        elif expected and key not in self._noted:
+            self._noted.add(key)
+            events.append(AlertEvent(ctx.wall, key, Tier.INFO, "note", message()))

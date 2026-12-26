@@ -1,0 +1,321 @@
+import httpx
+import pytest
+
+from bluepowmon.alerts import AlertEvent, Tier
+from bluepowmon.notify import LATE_AFTER_S, Dispatcher, LogNotifier, NtfyNotifier, deadman_ping
+from bluepowmon.store import Store
+
+URL = "https://ntfy.example/test-topic"
+NOW = 1_800_000_000.0
+
+
+def ev(tier=Tier.URGENT, kind="raised", key="soc_urgent", msg="SoC 10%", wall=NOW):
+    return AlertEvent(wall=wall, key=key, tier=tier, kind=kind, message=msg)
+
+
+def make_client(status=200, record=None, error=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if error:
+            raise error
+        if record is not None:
+            record.append(request)
+        return httpx.Response(status)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+@pytest.fixture
+def store():
+    s = Store(":memory:")
+    yield s
+    s.close()
+
+
+async def test_ntfy_urgent_headers_and_body():
+    reqs = []
+    n = NtfyNotifier(URL, token="tok", client=make_client(record=reqs))
+    assert await n.send(ev(Tier.URGENT)) is True
+    r = reqs[0]
+    assert r.method == "POST" and str(r.url) == URL
+    assert r.content == b"SoC 10%"
+    assert r.headers["Title"] == "bluepowmon: soc_urgent"
+    assert r.headers["Priority"] == "5"
+    assert r.headers["Tags"] == "rotating_light"
+    assert r.headers["Authorization"] == "Bearer tok"
+
+
+async def test_ntfy_warning_headers():
+    reqs = []
+    n = NtfyNotifier(URL, client=make_client(record=reqs))
+    assert await n.send(ev(Tier.WARNING, key="battery_silent")) is True
+    r = reqs[0]
+    assert r.headers["Priority"] == "3"
+    assert r.headers["Tags"] == "warning"
+    assert "Authorization" not in r.headers
+
+
+async def test_ntfy_info_not_posted():
+    reqs = []
+    n = NtfyNotifier(URL, client=make_client(record=reqs))
+    assert await n.send(ev(Tier.INFO, kind="note")) is True
+    assert reqs == []
+
+
+async def test_ntfy_failures_return_false():
+    assert await NtfyNotifier(URL, client=make_client(status=500)).send(ev()) is False
+    err = httpx.ConnectError("down")
+    assert await NtfyNotifier(URL, client=make_client(error=err)).send(ev()) is False
+
+
+async def test_dispatcher_failure_leaves_row(store):
+    d = Dispatcher(store, [NtfyNotifier(URL, client=make_client(status=500))], wall=lambda: NOW)
+    d.enqueue([ev()])
+    assert await d.flush() == 0
+    assert len(store.outbox_pending()) == 1
+
+
+async def test_flush_delivers_in_order_and_marks_done(store):
+    reqs = []
+    d = Dispatcher(store, [NtfyNotifier(URL, client=make_client(record=reqs))], wall=lambda: NOW)
+    d.enqueue([ev(msg="one"), ev(msg="two"), ev(msg="three")])
+    assert await d.flush() == 3
+    assert [r.content for r in reqs] == [b"one", b"two", b"three"]
+    assert store.outbox_pending() == []
+
+
+async def test_flush_stops_at_first_failure(store):
+    class Flaky:
+        name = "flaky"
+
+        def __init__(self):
+            self.seen = []
+
+        async def send(self, event):
+            self.seen.append(event.message)
+            return event.message != "two"
+
+    f = Flaky()
+    d = Dispatcher(store, [f], wall=lambda: NOW)
+    d.enqueue([ev(msg="one"), ev(msg="two"), ev(msg="three")])
+    assert await d.flush() == 1
+    assert f.seen == ["one", "two"]
+    assert len(store.outbox_pending()) == 2
+
+
+async def test_late_event_has_time_prefix(store):
+    reqs = []
+    notifier = NtfyNotifier(URL, client=make_client(record=reqs))
+    d = Dispatcher(store, [notifier], wall=lambda: NOW + 301)
+    d.enqueue([ev(wall=NOW)])
+    assert await d.flush() == 1
+    assert reqs[0].content.decode().startswith("[2027-01-15 08:00 UTC] SoC 10%")
+
+
+async def test_recent_event_has_no_prefix(store):
+    reqs = []
+    notifier = NtfyNotifier(URL, client=make_client(record=reqs))
+    d = Dispatcher(store, [notifier], wall=lambda: NOW + 299)
+    d.enqueue([ev()])
+    await d.flush()
+    assert reqs[0].content == b"SoC 10%"
+
+
+async def test_stale_repeat_dropped(store):
+    reqs = []
+    notifier = NtfyNotifier(URL, client=make_client(record=reqs))
+    d = Dispatcher(store, [notifier], wall=lambda: NOW + 301)
+    d.enqueue([ev(kind="repeat")])
+    await d.flush()
+    assert reqs == []
+    assert store.outbox_pending() == []
+
+
+async def test_malformed_row_dropped(store):
+    store.outbox_add("not json")
+    d = Dispatcher(store, [LogNotifier()], wall=lambda: NOW)
+    d.enqueue([ev()])
+    assert await d.flush() == 1
+    assert store.outbox_pending() == []
+
+
+async def test_log_notifier_true(caplog):
+    with caplog.at_level("INFO"):
+        assert await LogNotifier().send(ev()) is True
+    assert "soc_urgent" in caplog.text
+
+
+async def test_deadman_ping():
+    assert await deadman_ping(URL, make_client(status=200)) is True
+    assert await deadman_ping(URL, make_client(status=503)) is False
+    assert await deadman_ping(URL, make_client(error=httpx.ConnectError("x"))) is False
+
+
+class BrokenStore:
+    def __getattr__(self, name):
+        def fail(*args, **kwargs):
+            raise RuntimeError(f"store.{name} broken")
+
+        return fail
+
+
+class Rec:
+    name = "rec"
+
+    def __init__(self, ok=True):
+        self.ok = ok
+        self.events = []
+
+    async def send(self, event):
+        self.events.append(event)
+        return self.ok
+
+
+async def test_send_now_bypasses_store():
+    r = Rec()
+    d = Dispatcher(BrokenStore(), [r], wall=lambda: NOW)
+    assert await d.send_now(ev()) is True
+    assert r.events == [ev()]
+
+
+async def test_send_now_false_when_a_notifier_fails():
+    good, bad = Rec(), Rec(ok=False)
+    d = Dispatcher(BrokenStore(), [bad, good], wall=lambda: NOW)
+    assert await d.send_now(ev()) is False
+    assert good.events == [ev()] and bad.events == [ev()]  # every notifier is tried
+
+
+async def test_send_now_notifier_exception_is_a_failure():
+    class Raises:
+        name = "raises"
+
+        async def send(self, event):
+            raise RuntimeError("boom")
+
+    good = Rec()
+    d = Dispatcher(BrokenStore(), [Raises(), good], wall=lambda: NOW)
+    assert await d.send_now(ev()) is False
+    assert good.events == [ev()]
+
+
+# --- Task 8: no repeats, no permanent block ---------------------------------
+
+class Scripted:
+    """Fails the first `fail` sends, then accepts."""
+
+    def __init__(self, name, fail=0):
+        self.name = name
+        self.fail = fail
+        self.calls = 0
+
+    async def send(self, event):
+        self.calls += 1
+        if self.calls <= self.fail:
+            return False
+        return True
+
+
+async def test_log_notifier_not_repeated_while_ntfy_down(store):
+    first, second = Scripted("first"), Scripted("second", fail=3)
+    d = Dispatcher(store, [first, second], wall=lambda: NOW)
+    d.enqueue([ev()])
+    for _ in range(3):
+        assert await d.flush() == 0
+        assert len(store.outbox_pending()) == 1
+    assert await d.flush() == 1
+    assert first.calls == 1
+    assert store.outbox_pending() == []
+    assert d._sent == {}
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 413])
+async def test_permanent_4xx_drops_event_and_queue_moves_on(store, code, caplog):
+    reqs = []
+    status_codes = iter([code, 200])
+
+    def handler2(request):
+        reqs.append(request)
+        return httpx.Response(next(status_codes))
+
+    d = Dispatcher(
+        store,
+        [NtfyNotifier(URL, client=httpx.AsyncClient(transport=httpx.MockTransport(handler2)))],
+        wall=lambda: NOW,
+    )
+    d.enqueue([ev(msg="bad"), ev(msg="next")])
+    with caplog.at_level("ERROR"):
+        assert await d.flush() == 2
+    assert [r.content for r in reqs] == [b"bad", b"next"]
+    assert store.outbox_pending() == []
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
+@pytest.mark.parametrize("code", [429, 500])
+async def test_429_and_500_are_retried(store, code):
+    d = Dispatcher(store, [NtfyNotifier(URL, client=make_client(status=code))], wall=lambda: NOW)
+    d.enqueue([ev()])
+    assert await d.flush() == 0
+    assert len(store.outbox_pending()) == 1
+
+
+async def test_title_header_is_ascii():
+    reqs = []
+    n = NtfyNotifier(URL, client=make_client(record=reqs))
+    assert await n.send(ev(key="caf\u00e9")) is True
+    reqs[0].headers["Title"].encode("ascii")
+    assert reqs[0].headers["Title"] == "bluepowmon: caf?"
+
+
+async def test_flush_notifier_exception_is_a_failure(store):
+    class Raises:
+        name = "raises"
+
+        async def send(self, event):
+            raise RuntimeError("boom")
+
+    d = Dispatcher(store, [Raises()], wall=lambda: NOW)
+    d.enqueue([ev()])
+    assert await d.flush() == 0
+    assert d.backlog() == 1
+
+
+async def test_stale_partially_delivered_repeat_leaves_no_sent_entry(store):
+    now = {"t": NOW}
+    ok, flaky = Scripted("ok"), Scripted("flaky", fail=1)
+    d = Dispatcher(store, [ok, flaky], wall=lambda: now["t"])
+    d.enqueue([ev(kind="repeat")])
+    assert await d.flush() == 0
+    assert len(d._sent) == 1
+    now["t"] = NOW + LATE_AFTER_S + 1
+    await d.flush()
+    assert d._sent == {}
+    assert store.outbox_pending() == []
+
+
+# --- final review: a permanent drop is recorded for the dead-man check --------
+
+async def test_dispatcher_records_time_of_permanent_drop(store):
+    now = {"t": 500.0}
+    d = Dispatcher(store, [NtfyNotifier(URL, client=make_client(status=403))],
+                   wall=lambda: NOW, mono=lambda: now["t"])
+    assert d.last_drop_at is None
+    d.enqueue([ev()])
+    assert await d.flush() == 1  # still dropped: the queue moves on
+    assert store.outbox_pending() == []
+    assert d.last_drop_at == 500.0
+
+
+async def test_dispatcher_send_now_records_permanent_drop():
+    now = {"t": 700.0}
+    d = Dispatcher(BrokenStore(), [NtfyNotifier(URL, client=make_client(status=401))],
+                   wall=lambda: NOW, mono=lambda: now["t"])
+    assert await d.send_now(ev()) is True  # dropped, not retried
+    assert d.last_drop_at == 700.0
+
+
+async def test_dispatcher_no_drop_recorded_for_retryable_failure(store):
+    d = Dispatcher(store, [NtfyNotifier(URL, client=make_client(status=500))],
+                   wall=lambda: NOW, mono=lambda: 1.0)
+    d.enqueue([ev()])
+    await d.flush()
+    assert await d.send_now(ev()) is False
+    assert d.last_drop_at is None

@@ -1,0 +1,222 @@
+from dataclasses import fields
+from pathlib import Path
+
+import pytest
+
+from bluepowmon import config as config_module
+from bluepowmon.config import Config, ConfigError, load_config
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.toml"
+
+BASE = """
+[battery]
+address = "AA:BB:CC:DD:EE:01"
+
+[charger]
+address = "AA:BB:CC:DD:EE:02"
+"""
+
+
+def write(tmp_path: Path, text: str) -> Path:
+    p = tmp_path / "config.toml"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_example_config_loads():
+    cfg = load_config(EXAMPLE)
+    assert cfg.control.low_soc == 50 and cfg.control.high_soc == 60
+    assert cfg.control.allow_writes is False
+    assert cfg.control.calibration_max_hours == 48
+    assert cfg.battery.address == "AA:BB:CC:DD:EE:01"
+    assert cfg.charger.address == "AA:BB:CC:DD:EE:02"
+    assert cfg.notify.deadman_fail_after_s == 3600
+    assert cfg.notify.deadman_fail_suffix == "/fail"
+    assert cfg.keep_days == 90
+
+
+def test_deadman_fail_after_equal_to_interval_is_accepted(tmp_path):
+    text = BASE + "\n[notify]\ndeadman_interval_s = 600\ndeadman_fail_after_s = 600\n"
+    assert load_config(write(tmp_path, text)).notify.deadman_fail_after_s == 600
+
+
+def test_defaults_when_sections_missing(tmp_path):
+    cfg = load_config(write(tmp_path, BASE))
+    assert cfg.control.mode == "travel"
+    assert cfg.poll.interval_s == 60
+    assert cfg.notify.ntfy_url == ""
+    assert cfg.alerts == {}
+    assert cfg.db_path == "/var/lib/bluepowmon/bluepowmon.db"
+    assert cfg.charger.enabled is True
+
+
+def test_unknown_key_rejected(tmp_path):
+    with pytest.raises(ConfigError, match=r"control\.foo"):
+        load_config(write(tmp_path, BASE + "\n[control]\nfoo = 1\n"))
+
+
+def test_unknown_section_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="bogus"):
+        load_config(write(tmp_path, BASE + "\n[bogus]\nx = 1\n"))
+
+
+def test_low_must_be_below_high(tmp_path):
+    with pytest.raises(ConfigError, match="low_soc"):
+        load_config(write(tmp_path, BASE + "\n[control]\nlow_soc = 60\nhigh_soc = 50\n"))
+
+
+def test_bad_mode_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="mode"):
+        load_config(write(tmp_path, BASE + '\n[control]\nmode = "parked"\n'))
+
+
+def test_string_where_number_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="low_soc"):
+        load_config(write(tmp_path, BASE + '\n[control]\nlow_soc = "50"\n'))
+
+
+def test_bool_where_int_rejected(tmp_path):
+    with pytest.raises(ConfigError, match="interval_s"):
+        load_config(write(tmp_path, BASE + "\n[poll]\ninterval_s = true\n"))
+
+
+def test_int_accepted_for_float(tmp_path):
+    cfg = load_config(write(tmp_path, BASE + "\n[control]\ndischarge_guard_a = 7\n"))
+    assert cfg.control.discharge_guard_a == 7.0
+    assert isinstance(cfg.control.discharge_guard_a, float)
+
+
+def test_missing_battery_address_rejected(tmp_path):
+    with pytest.raises(ConfigError, match=r"battery\.address"):
+        load_config(write(tmp_path, '[charger]\naddress = "AA:BB:CC:DD:EE:02"\n'))
+
+
+def test_charger_can_be_disabled(tmp_path):
+    text = (
+        '[battery]\naddress = "AA:BB:CC:DD:EE:01"\n'
+        '[charger]\naddress = "AA:BB:CC:DD:EE:02"\nenabled = false\n'
+    )
+    assert load_config(write(tmp_path, text)).charger.enabled is False
+
+
+def test_alerts_any_numeric_name_accepted(tmp_path):
+    cfg = load_config(write(tmp_path, BASE + "\n[alerts]\nsome_name = 3\nother = 1.5\n"))
+    assert cfg.alerts == {"some_name": 3.0, "other": 1.5}
+
+
+def test_alerts_non_numeric_rejected(tmp_path):
+    with pytest.raises(ConfigError, match=r"alerts\.some_name"):
+        load_config(write(tmp_path, BASE + '\n[alerts]\nsome_name = "x"\n'))
+
+
+def test_invalid_toml_is_config_error(tmp_path):
+    with pytest.raises(ConfigError):
+        load_config(write(tmp_path, "[battery\n"))
+
+
+OUT_OF_RANGE = [
+    ('[battery]\naddress = ""\n[charger]\naddress = "AA:BB:CC:DD:EE:02"\n', "battery.address"),
+    ('[battery]\naddress = "AA:BB:CC:DD:EE:01"\n[charger]\naddress = ""\n', "charger.address"),
+    ("[charger]\ndevice_id = 0\n", "charger.device_id"),
+    ("[charger]\ndevice_id = 256\n", "charger.device_id"),
+    ("[control]\nlow_soc = -1\n", "control.low_soc"),
+    ("[control]\nhigh_soc = 101\n", "control.high_soc"),
+    ("[control]\ncalibration_days = -1\n", "control.calibration_days"),
+    ("[control]\ncalibration_max_hours = -1\n", "control.calibration_max_hours"),
+    ("[control]\ndischarge_guard_a = 0.0\n", "control.discharge_guard_a"),
+    ("[control]\ndischarge_release_a = 0.0\n", "control.discharge_release_a"),
+    (
+        "[control]\ndischarge_guard_a = 1.0\ndischarge_release_a = 2.0\n",
+        "control.discharge_release_a",
+    ),
+    ("[control]\ntemp_max_age_s = 0\n", "control.temp_max_age_s"),
+    ("[control]\ntemp_max_age_s = 301\n", "control.temp_max_age_s"),
+    ("[control]\nwrite_attempts = 0\n", "control.write_attempts"),
+    ("[control]\nwrite_attempts = 11\n", "control.write_attempts"),
+    ("[control]\ndischarge_guard_hold_s = 0\n", "control.discharge_guard_hold_s"),
+    ("[control]\ndischarge_release_s = 0\n", "control.discharge_release_s"),
+    ("[control]\nwrite_retry_s = 0\n", "control.write_retry_s"),
+    ("[control]\nwrite_failed_retry_s = 0\n", "control.write_failed_retry_s"),
+    ("[control]\nwrite_failed_retry_max_s = 0\n", "control.write_failed_retry_max_s"),
+    (
+        "[control]\nwrite_failed_retry_s = 600\nwrite_failed_retry_max_s = 599\n",
+        "control.write_failed_retry_max_s",
+    ),
+    ("[control]\nwrite_undelivered_s = 0\n", "control.write_undelivered_s"),
+    ("[poll]\ninterval_s = 4\n", "poll.interval_s"),
+    ("[poll]\ninterval_s = 111\n", "poll.interval_s"),
+    ("[poll]\nverify_interval_s = 0\n", "poll.verify_interval_s"),
+    ("[poll]\ninterval_s = 20\nverify_interval_s = 30\n", "poll.verify_interval_s"),
+    ("[notify]\ndeadman_interval_s = 29\n", "notify.deadman_interval_s"),
+    ("[notify]\ndeadman_fail_after_s = 0\n", "notify.deadman_fail_after_s"),
+    (
+        "[notify]\ndeadman_interval_s = 600\ndeadman_fail_after_s = 599\n",
+        "notify.deadman_fail_after_s",
+    ),
+    ("[notify]\nurgent_repeat_s = 59\n", "notify.urgent_repeat_s"),
+    ("[control]\ndischarge_guard_a = nan\n", "control.discharge_guard_a"),
+    ("[control]\ndischarge_release_a = inf\n", "control.discharge_release_a"),
+]
+
+
+@pytest.mark.parametrize("extra, key", OUT_OF_RANGE)
+def test_out_of_range_value_is_rejected(tmp_path, extra, key):
+    if extra.startswith("[battery]"):
+        text = extra
+    elif extra.startswith("[charger]"):
+        text = (
+            '[battery]\naddress = "AA:BB:CC:DD:EE:01"\n'
+            '[charger]\naddress = "AA:BB:CC:DD:EE:02"\n' + extra.split("\n", 1)[1]
+        )
+    else:
+        text = BASE + "\n" + extra
+    with pytest.raises(ConfigError, match=key.replace(".", r"\.")):
+        load_config(write(tmp_path, text))
+
+
+def test_charger_device_id_default_and_override(tmp_path):
+    assert load_config(write(tmp_path, BASE)).charger.device_id == 96
+    text = BASE + "device_id = 17\n"
+    assert load_config(write(tmp_path, text)).charger.device_id == 17
+
+
+def test_keep_days_default_and_override(tmp_path):
+    assert load_config(write(tmp_path, BASE)).keep_days == 90
+    assert load_config(write(tmp_path, "keep_days = 0\n" + BASE)).keep_days == 0
+
+
+@pytest.mark.parametrize("value", ["-1", "36501", '"all"', "true"])
+def test_bad_keep_days_rejected(tmp_path, value):
+    with pytest.raises(ConfigError, match="^keep_days: "):
+        load_config(write(tmp_path, f"keep_days = {value}\n" + BASE))
+
+
+def test_nan_alert_threshold_rejected(tmp_path):
+    with pytest.raises(ConfigError, match=r"alerts\.some_name"):
+        load_config(write(tmp_path, BASE + "\n[alerts]\nsome_name = nan\n"))
+    with pytest.raises(ConfigError, match=r"alerts\.other"):
+        load_config(write(tmp_path, BASE + "\n[alerts]\nother = inf\n"))
+
+
+HUGE = "9" * 400
+
+
+@pytest.mark.parametrize("extra, key", [
+    (f"[control]\ndischarge_guard_a = {HUGE}\n", "control.discharge_guard_a"),
+    (f"[alerts]\nsome_name = {HUGE}\n", "alerts.some_name"),
+])
+def test_huge_integer_is_a_config_error(tmp_path, extra, key):
+    with pytest.raises(ConfigError, match=key.replace(".", r"\.") + ".*out of range"):
+        load_config(write(tmp_path, BASE + "\n" + extra))
+
+
+def test_top_level_keys_are_the_config_fields(tmp_path):
+    assert config_module._TOP_LEVEL == {f.name for f in fields(Config)}
+    with pytest.raises(ConfigError, match="unknown key bogus"):
+        load_config(write(tmp_path, "bogus = 1\n" + BASE))
+
+
+def test_charger_hold_open_default_and_override(tmp_path):
+    assert load_config(write(tmp_path, BASE)).charger.hold_open is False
+    text = BASE + "hold_open = true\n"
+    assert load_config(write(tmp_path, text)).charger.hold_open is True

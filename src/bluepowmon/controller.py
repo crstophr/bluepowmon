@@ -1,0 +1,388 @@
+"""Charge controller: decides when to switch the battery's Charge MOS.
+
+Pure logic: no I/O, no clock calls. The caller passes a monotonic time (all
+timers) and a wall-clock time (calibration schedule only), and reports back
+whether each command it sent was acknowledged.
+
+Rules, in priority order (spec section 6):
+1. No reading, or one older than temp_max_age_s: do nothing, no opinion.
+2. Work out the wanted state (mode, storage band, discharge guard, calibration).
+3. Cold rule: never send "on" while the cell is cold, recovering, or unknown.
+4. Battery reports charge off with a charge-blocking protection flag: it is
+   protecting itself.
+5. Reported state already matches: nothing to send.
+6. Otherwise send, at most write_attempts times, write_retry_s apart. A send
+   that never reached the battery (confirm_sent delivered=False) is retried
+   without consuming an attempt, but once that has gone on for
+   write_undelivered_s the decision reports write_undelivered (an alert) and the
+   retries slow to write_failed_retry_s. After write_failed latches, "on" is still
+   re-sent, backing off: write_failed_retry_s, then double each time up to
+   write_failed_retry_max_s; "off" stays latched.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from enum import Enum
+
+from bluepowmon.config import ControlConfig
+from bluepowmon.readings import BatteryReading, ColdLimits, blocks_charge, classify_flag
+
+MIN_PLAUSIBLE_WALL = 1_700_000_000.0  # earlier than this, the clock is not set
+TEMP_RANGE_C = (-40.0, 100.0)  # outside this a cell temperature is nonsense
+
+
+class Mode(Enum):
+    STORAGE = "storage"
+    TRAVEL = "travel"
+
+
+class Command(Enum):
+    NONE = 0
+    CHARGE_ON = 1
+    CHARGE_OFF = 2
+
+
+@dataclass(frozen=True)
+class Decision:
+    command: Command
+    wanted_on: bool | None  # None = no opinion (no usable data)
+    cold_blocked: bool  # wanted on, but the cold rule forbids sending it
+    self_protecting: bool  # charge off with a charge-blocking protection flag while on is wanted
+    guard_active: bool
+    calibrating: bool
+    write_failed: bool  # attempts exhausted with no protection active
+    write_undelivered: bool  # sends have not reached the battery for write_undelivered_s
+    events: tuple[str, ...]
+
+
+def _cell_temp(reading: BatteryReading) -> float | None:
+    t = reading.cell_temp_c
+    if t is None or not TEMP_RANGE_C[0] <= t <= TEMP_RANGE_C[1]:
+        return None
+    return t
+
+
+_UNSET = object()  # "no mode seen yet", distinct from mode None
+
+
+class ChargeController:
+    def set_limits(self, limits: ColdLimits) -> None:
+        """Use new cold limits from the next step. The cold latch is left as it is:
+        it clears only by the normal rule (temperature reaching the recover value)."""
+        self._limits = limits
+
+    def __init__(
+        self, cfg: ControlConfig, limits: ColdLimits, saved: dict[str, str] | None = None
+    ) -> None:
+        self._cfg = cfg
+        self._limits = limits
+        # persisted across restarts (see snapshot)
+        self._storage_on: bool | None = None  # band memory: last wanted state in storage
+        self._cold_latched = False
+        self._last_calibration: float | None = None  # wall clock
+        self._calibrating = False
+        self._calibration_started: float | None = None  # wall clock
+        self._mode: object = _UNSET
+        # monotonic, never persisted
+        self._guard_active = False
+        self._guard_since: float | None = None
+        self._release_since: float | None = None
+        self._attempts = 0
+        self._last_send: float | None = None
+        self._write_failed = False
+        self._failed_resends = 0  # "on" re-sends since write_failed (back-off exponent)
+        self._undelivered_since: float | None = None  # first undelivered send of this run
+        self._write_undelivered = False
+        self._attempt_key: tuple[object, bool] | None = None
+        if saved:
+            self._restore(saved)
+
+    # --- persistence ---------------------------------------------------------
+
+    def snapshot(self) -> dict[str, str]:
+        snap = {
+            "cold_latched": "1" if self._cold_latched else "0",
+            "calibrating": "1" if self._calibrating else "0",
+        }
+        if self._calibration_started is not None:
+            snap["calibration_started"] = repr(self._calibration_started)
+        if self._storage_on is not None:
+            snap["storage_on"] = "1" if self._storage_on else "0"
+        if self._last_calibration is not None:
+            snap["last_calibration"] = repr(self._last_calibration)
+        if self._mode is not _UNSET:
+            snap["mode"] = self._mode.value if isinstance(self._mode, Mode) else ""
+        return snap
+
+    @staticmethod
+    def _finite(saved: dict[str, str], key: str) -> float | None:
+        """A saved float, or None if missing, garbage, nan or inf."""
+        try:
+            value = float(saved[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+    def _restore(self, saved: dict[str, str]) -> None:
+        flags = {"0": False, "1": True}
+        if saved.get("storage_on") in flags:
+            self._storage_on = flags[saved["storage_on"]]
+        if saved.get("cold_latched") in flags:
+            self._cold_latched = flags[saved["cold_latched"]]
+        if saved.get("calibrating") in flags:
+            self._calibrating = flags[saved["calibrating"]]
+        self._last_calibration = self._finite(saved, "last_calibration")
+        self._calibration_started = self._finite(saved, "calibration_started")
+        mode = saved.get("mode")
+        if mode == "":
+            self._mode = None
+        elif mode in {m.value for m in Mode}:
+            self._mode = Mode(mode)
+
+    # --- helpers -------------------------------------------------------------
+
+    def _fresh(self, reading: BatteryReading | None, age: float | None) -> bool:
+        return reading is not None and age is not None and age <= self._cfg.temp_max_age_s
+
+    def _cold_blocks(self, reading: BatteryReading) -> bool:
+        t = _cell_temp(reading)
+        return t is None or t < self._limits.trip_c or self._cold_latched
+
+    def _update_cold_latch(self, reading: BatteryReading) -> None:
+        t = _cell_temp(reading)
+        if t is None:
+            return
+        if t < self._limits.trip_c:
+            self._cold_latched = True
+        elif t >= self._limits.recover_c:
+            self._cold_latched = False
+
+    def _update_guard(self, mono: float, r: BatteryReading, events: list[str]) -> None:
+        cfg = self._cfg
+        if not self._guard_active:
+            if not r.charge_mos_on and r.current <= -cfg.discharge_guard_a:
+                if self._guard_since is None:
+                    self._guard_since = mono
+                if mono - self._guard_since >= cfg.discharge_guard_hold_s:
+                    self._guard_active = True
+                    self._guard_since = None
+                    self._release_since = None
+                    events.append("guard_on")
+            else:
+                self._guard_since = None
+            return
+        if r.current > -cfg.discharge_release_a:
+            if self._release_since is None:
+                self._release_since = mono
+            if mono - self._release_since >= cfg.discharge_release_s:
+                self._guard_active = False
+                self._release_since = None
+                events.append("guard_off")
+        else:
+            self._release_since = None
+
+    def _update_calibration(
+        self, wall: float, mode: Mode | None, r: BatteryReading, events: list[str]
+    ) -> None:
+        cfg = self._cfg
+        if self._calibrating:
+            if r.soc >= 100 or any(classify_flag(p) == "over_voltage" for p in r.protections):
+                self._calibrating = False
+                self._calibration_started = None
+                self._last_calibration = wall if wall >= MIN_PLAUSIBLE_WALL else None
+                events.append("calibration_done")
+                return
+            if mode is not Mode.STORAGE:
+                self._calibrating = False  # cancelled: not a completed calibration
+                self._calibration_started = None
+                return
+            if wall < MIN_PLAUSIBLE_WALL:
+                return  # clock not set: neither reset the start nor judge the limit
+            # The wall clock may jump either way: an unknown start, or a start in
+            # the future, is replaced by now so the limit counts from here.
+            if self._calibration_started is None or wall < self._calibration_started:
+                self._calibration_started = wall
+            if (
+                cfg.calibration_max_hours > 0
+                and wall - self._calibration_started >= cfg.calibration_max_hours * 3600
+            ):
+                self._calibrating = False
+                self._calibration_started = None
+                self._last_calibration = wall
+                events.append("calibration_timeout")
+            return
+        if wall < MIN_PLAUSIBLE_WALL:
+            return
+        if self._last_calibration is None or self._last_calibration > wall:
+            self._last_calibration = wall  # unset, or the clock went back
+        if (
+            mode is Mode.STORAGE
+            and cfg.calibration_days > 0
+            and cfg.shore_power_in_storage
+            and wall - self._last_calibration >= cfg.calibration_days * 86400
+        ):
+            self._calibrating = True
+            self._calibration_started = wall
+            events.append("calibration_start")
+
+    def _wanted(self, mode: Mode | None, r: BatteryReading) -> bool:
+        if mode is not Mode.STORAGE:
+            return True  # travel, or unknown mode: fail toward charging
+        if self._storage_on is None:
+            self._storage_on = r.charge_mos_on
+        if r.soc <= self._cfg.low_soc:
+            self._storage_on = True
+        elif r.soc >= self._cfg.high_soc:
+            self._storage_on = False
+        return self._guard_active or self._calibrating or self._storage_on
+
+    def _reset_attempts(self) -> None:
+        self._attempts = 0
+        self._last_send = None
+        self._write_failed = False
+        self._failed_resends = 0
+        self._undelivered_since = None
+        self._write_undelivered = False
+
+    # --- public API ----------------------------------------------------------
+
+    def step(
+        self,
+        mono: float,
+        wall: float,
+        mode: Mode | None,
+        reading: BatteryReading | None,
+        reading_age_s: float | None,
+    ) -> Decision:
+        # Rule 1: no usable data -> no opinion, nothing advances.
+        if not self._fresh(reading, reading_age_s):
+            return self._decision(Command.NONE, None, events=[])
+        r = reading
+        events: list[str] = []
+
+        if self._mode is _UNSET:
+            self._mode = mode
+        elif mode != self._mode:
+            self._mode = mode
+            self._storage_on = None  # new mode: band starts from what the battery reports
+            events.append("mode_changed")
+
+        self._update_cold_latch(r)
+        self._update_guard(mono, r, events)
+        self._update_calibration(wall, mode, r, events)
+
+        # Rule 2: wanted state.
+        wanted = self._wanted(mode, r)
+        if (mode, wanted) != self._attempt_key:
+            self._attempt_key = (mode, wanted)
+            self._reset_attempts()
+        # Sends that never reach the battery for write_undelivered_s: reported
+        # to the alerts, and the retry rate drops to write_failed_retry_s.
+        self._write_undelivered = (
+            self._undelivered_since is not None
+            and mono - self._undelivered_since >= self._cfg.write_undelivered_s
+        )
+
+        # Rule 3: cold rule.
+        if wanted and not r.charge_mos_on and self._cold_blocks(r):
+            # Nothing is being sent: an old undelivered streak says nothing now.
+            self._undelivered_since = None
+            self._write_undelivered = False
+            return self._decision(Command.NONE, wanted, events, cold_blocked=True)
+        # Rule 4: battery protecting itself (only flags that block charging count).
+        if wanted and not r.charge_mos_on and any(blocks_charge(p) for p in r.protections):
+            self._reset_attempts()
+            return self._decision(Command.NONE, wanted, events, self_protecting=True)
+        # Rule 5: already confirmed.
+        if r.charge_mos_on == wanted:
+            self._reset_attempts()
+            return self._decision(Command.NONE, wanted, events)
+        # Rule 6: send, with bounded retries.
+        if self._write_failed:
+            # Fail toward charging: keep offering "on" now and then (the
+            # write_failed alert stays raised); "off" stays latched.
+            gap = min(
+                self._cfg.write_failed_retry_s * 2**self._failed_resends,
+                self._cfg.write_failed_retry_max_s,
+            )
+            if not wanted or (self._last_send is not None and mono - self._last_send < gap):
+                return self._decision(Command.NONE, wanted, events)
+            self._last_send = mono  # the exponent advances in confirm_sent, if delivered
+            events.append("charge_on_sent")
+            return self._decision(Command.CHARGE_ON, wanted, events)
+        interval = (
+            self._cfg.write_failed_retry_s if self._write_undelivered else self._cfg.write_retry_s
+        )
+        due = self._last_send is None or mono - self._last_send >= interval
+        if not due:
+            return self._decision(Command.NONE, wanted, events)
+        if self._attempts >= self._cfg.write_attempts:
+            self._write_failed = True
+            events.append("write_failed")
+            return self._decision(Command.NONE, wanted, events)
+        self._attempts += 1
+        self._last_send = mono
+        command = Command.CHARGE_ON if wanted else Command.CHARGE_OFF
+        events.append("charge_on_sent" if wanted else "charge_off_sent")
+        return self._decision(command, wanted, events)
+
+    def confirm_sent(
+        self, mono: float, command: Command, ok: bool, delivered: bool = True
+    ) -> None:
+        """Record when a command actually went out.
+
+        ok=False with delivered=True (e.g. a dry run) is an unconfirmed attempt:
+        the retry path in step() handles it. delivered=False means the command
+        never reached the battery (link busy, timeout, no or bad ack): it does
+        not consume an attempt and is retried every write_retry_s while the
+        reading stays fresh, until write_undelivered_s has passed since the
+        first one: then write_undelivered is reported and retries slow to
+        write_failed_retry_s. Only a delivered send that a later fresh reading
+        still contradicts uses up an attempt.
+
+        Callers must call this after every command step() returns (the
+        write_failed back-off advances here)."""
+        if command is Command.NONE:
+            return
+        if self._last_send is not None:
+            self._last_send = max(self._last_send, mono)
+        if delivered:
+            self._undelivered_since = None
+            if self._write_failed and command is Command.CHARGE_ON:
+                self._failed_resends += 1  # back off only on re-sends that went out
+        else:
+            if self._undelivered_since is None:
+                self._undelivered_since = mono  # keep the earliest
+            if not self._write_failed and self._attempts > 0:
+                self._attempts -= 1
+
+    def shutdown_command(
+        self, reading: BatteryReading | None, reading_age_s: float | None
+    ) -> Command:
+        if not self._fresh(reading, reading_age_s):
+            return Command.NONE
+        if reading.charge_mos_on or self._cold_blocks(reading):
+            return Command.NONE
+        return Command.CHARGE_ON
+
+    def _decision(
+        self,
+        command: Command,
+        wanted: bool | None,
+        events: list[str],
+        cold_blocked: bool = False,
+        self_protecting: bool = False,
+    ) -> Decision:
+        return Decision(
+            command=command,
+            wanted_on=wanted,
+            cold_blocked=cold_blocked,
+            self_protecting=self_protecting,
+            guard_active=self._guard_active,
+            calibrating=self._calibrating,
+            write_failed=self._write_failed,
+            write_undelivered=self._write_undelivered,
+            events=tuple(events),
+        )

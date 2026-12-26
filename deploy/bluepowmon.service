@@ -1,0 +1,41 @@
+[Unit]
+Description=bluepowmon battery and charger monitor
+After=bluetooth.target
+Wants=bluetooth.target
+
+[Service]
+Type=notify
+User=bluepowmon
+Group=bluepowmon
+# BlueZ D-Bus access on Raspberry Pi OS
+SupplementaryGroups=bluetooth
+ExecStart=/opt/bluepowmon/.venv/bin/bluepowmon run --config /etc/bluepowmon/config.toml
+# pinged after each battery poll (the charger has its own loop): the longest
+# allowed wait (poll.interval_s up to 110 s) plus a worst-case poll (330 s)
+# must stay below it, with 70 s spare
+# (tests/test_deploy.py)
+WatchdogSec=510
+# READY=1 is sent after the first battery poll: worst case 4 driver calls x
+# 45 s (cold limits, settings, read, one write) plus 5 failed HTTP requests
+# (~30 s each: one direct send while the database is broken, the flush, the
+# dead-man ping, and a charger alert delivery to wait for) = 330 s, plus 60 s
+# (tests/test_deploy.py)
+TimeoutStartSec=390
+Restart=always
+# exit 78 = bad config: stop instead of restarting every 10 s for ever
+RestartPreventExitStatus=78
+RestartSec=10
+# SIGTERM lets the poll in progress finish (worst 330 s), then shutdown: one
+# fresh read and up to 3 "charge on" tries 5 s apart, each driver call up to
+# 45 s, up to 46 s for the charger poll to end, then a flush (worst 266 s);
+# 596 s total (tests/test_deploy.py)
+TimeoutStopSec=600
+StateDirectory=bluepowmon
+# sandbox; StateDirectory above stays writable
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
