@@ -90,10 +90,10 @@ A driver declares its writable settings and does the writing. The contract gains
 |---|---|---|---|
 | `charge_voltage_limit` | 13.8 to 14.6 V, 0.1 | DP 77, V x 100 | DP 70 bytes 30-31 |
 | `charge_current_limit` | 10 to 210 A, 1 | DP 84, amps + `0x4000` | DP 70 word at 66, low 14 bits, 0.1 A |
-| `discharge_current_limit` | 10 to 210 A, 1; not below the present discharge current | DP 86, amps + `0xC000` | DP 70 word at 75, low 14 bits, 0.1 A |
+| `discharge_current_limit` | 10 to 210 A, 1; not below the present discharge current, which must be known from a reading at most 3 minutes old | DP 86, amps + `0xC000` | DP 70 word at 75, low 14 bits, 0.1 A |
 | `discharge_cutoff_voltage` | 10.0 to 12.0 V, 0.1; below its recover value | DP 80, V x 100 | DP 70 bytes 45-46 |
 | `charge_high_temp` | 40 to 55 C, 1 | DP 2, C x 10 + 2730 | DP 1 item 0 |
-| `charge_low_temp` | 0 to 10 C, 1; at or below its recover value | DP 4 | DP 1 item 1 |
+| `charge_low_temp` | 0 to 10 C, 1; at or below its recover value and at most 10 C under it | DP 4 | DP 1 item 1 |
 | `discharge_high_temp` | 45 to 60 C, 1 | DP 6 | DP 1 item 2 |
 | `discharge_low_temp` | -20 to 5 C, 1; at or below its recover value | DP 8 | DP 1 item 3 |
 | `sleep_timeout` | 5 to 60 min, 1 | DP 56 | DP 50 word at 31 |
@@ -127,10 +127,10 @@ Order kept in user type: over-voltage above equalization, equalization at or abo
 
 ## Service options
 
-Changeable while running: `mode`, `charging`, `low_soc`, `high_soc`, `calibration_days`, `calibration_max_hours`, `shore_power_in_storage`, `poll_interval_s`, `urgent_repeat_s`, and every alert threshold as `alert.<name>`. The same checks as for the config file apply to the result.
+Changeable while running: `mode`, `charging`, `low_soc`, `high_soc`, `calibration_days`, `calibration_max_hours`, `shore_power_in_storage`, `poll_interval_s`, `urgent_repeat_s`, and every alert threshold as `alert.<name>`. The same checks as for the config file apply to the result, and an alert limit that would cross its own clear value is refused, because the alert would raise and clear over and over.
 
 - The service cannot write its config file, so changes are kept in the database as overrides, on top of the config file, and survive restarts. A null value removes the override. Active overrides are logged at start. They are checked together first, so a pair that is only valid together survives; if that fails, the ones that break the checks are ignored with a warning. An active `charging` is applied before the controller's first decision.
-- `charging` exists only as an override. `off` stops charging in either mode until changed, or until the charge falls to `low_soc` or 20%, whichever is higher, when it returns to `auto` with a WARNING note, so a forgotten "off" cannot drain the battery. The return takes effect even if the database cannot be written. The discharge guard still works. `on` charges in storage mode as in travel mode. It is refused while `allow_writes` is false, because it would do nothing.
+- `charging` exists only as an override. `off` stops charging in either mode until changed, or until the charge falls to `low_soc` or 20%, whichever is higher, when it returns to `auto` with a WARNING note, so a forgotten "off" cannot drain the battery. The return takes effect even if the database cannot be written. The discharge guard still works, and stopping the service still switches charging back on if the battery is warm enough. `on` charges in storage mode as in travel mode. It is refused while `allow_writes` is false, because it would do nothing.
 - Safety timing (discharge guard, temperature age, write retries), `keep_days` and `db_path` stay in the config file only.
 
 ## Database
