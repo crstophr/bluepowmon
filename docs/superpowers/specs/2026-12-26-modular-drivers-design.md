@@ -18,7 +18,7 @@ Before this change, support for one device was spread over the config loader, th
 
 ## Not included
 
-- Several batteries or several chargers at once. The controller, alerts and tables assume one of each. Running two would need device names in the config, a device column in the tables and one controller per battery.
+- Several batteries or several chargers at once (added later the same day: [multi-device design](2026-12-26-multi-device-design.md)). The controller, alerts and tables assume one of each. Running two would need device names in the config, a device column in the tables and one controller per battery.
 - Writing device settings. That feature is designed separately; its device-specific half will belong in the drivers.
 - Drivers for new hardware.
 

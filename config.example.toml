@@ -8,6 +8,8 @@ db_path = "/var/lib/bluepowmon/bluepowmon.db"
 # 0 keeps everything (about 1 GB a year at one poll a minute).
 keep_days = 90
 
+# Several batteries or chargers: see "More devices" at the end of this file.
+
 [battery]
 # Which driver reads the battery. Built in: "wattcycle".
 driver = "wattcycle"
@@ -71,6 +73,8 @@ allow_writes = false
 interval_s = 60
 # Seconds between polls while verifying a write.
 verify_interval_s = 15
+# How many devices are talked to at the same time, 1 to 32. The others wait their turn.
+max_parallel = 4
 
 [notify]
 # ntfy topic URL, for example https://ntfy.sh/your-topic (empty disables).
@@ -90,3 +94,26 @@ urgent_repeat_s = 1800
 
 [alerts]
 # Threshold overrides by alert name, for example: some_alert = 3.0
+
+# --- More devices ---------------------------------------------------------------
+# Any number of batteries and chargers, each in a section with a name of your own
+# (letters, digits, - and _). The name appears in alerts and in the database, so a
+# renamed device starts a new history. [battery] and [charger] above are devices
+# named "battery" and "charger": leave them as they are to keep their history.
+#
+# [batteries.trailer]
+# driver = "wattcycle"
+# address = "AA:BB:CC:DD:EE:03"
+#
+# Differences from [control] and [alerts] for this battery only:
+# [batteries.trailer.control]
+# mode = "storage"
+# allow_writes = false
+# [batteries.trailer.alerts]
+# soc_low = 30
+#
+# [chargers.solar]
+# driver = "renogy"
+# address = "AA:BB:CC:DD:EE:04"
+# The battery it charges, to compare their voltages. Needed only if there are several.
+# battery = "trailer"

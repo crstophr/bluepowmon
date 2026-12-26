@@ -31,8 +31,9 @@ Chargers use the group `bluepowmon.charger_drivers`. A built-in name cannot be r
 
 Rules for both:
 
-- Find the device with `await find(address)`, never with a scan of your own: BlueZ allows one scan at a time, and the other device may be using it.
+- Find the device with `await find(address)`, never with a scan of your own: BlueZ allows one scan at a time, and other devices may be using it.
 - Raise `DriverError` when anything goes wrong, and nothing else. Check length and checksum before using a reply. No reading is better than a wrong one.
+- There is one driver object per device, and its calls never overlap, apart from the cleanup of a cancelled one. Drivers of different devices do run at the same time, so keep state on the object, not in the module or class.
 - One call has 45 seconds at most, including finding the device. After that it is cancelled and the next call may start while its cleanup still runs. A cancelled call must stop and never send anything later, so no `asyncio.shield` and no threads that carry on.
 - `current` is positive into the battery.
 - Use `None` for a temperature that is missing or implausible, `()` for cell voltages the battery does not report, and 0.0 for a charger input that does not exist.
@@ -54,7 +55,7 @@ class MyConfig(DeviceConfig):
             raise ValueError(f"capacity_ah: must be above 0, got {self.capacity_ah}")
 ```
 
-The keys go directly in `[battery]` or `[charger]`. Unknown keys and wrong types are rejected for you. Keys can be text, whole numbers, decimals or true/false.
+The keys go directly in the device's section, such as `[battery]` or `[batteries.trailer]`. The names `control`, `alerts` and `battery` are taken by the service. Unknown keys and wrong types are rejected for you. Keys can be text, whole numbers, decimals or true/false.
 
 ## Optional
 
@@ -83,8 +84,8 @@ Prove the exact frames by hand on the real battery first, and run with `allow_wr
 
 ## Limits
 
-- One battery and one charger at a time.
-- When you replace a battery or charger with another, start a new database (`db_path`). The old history would otherwise be compared with the new device, for example as a drop in capacity.
+- When you replace a battery or charger with another, give the new one a new name (`[batteries.<name>]`). Under the old name its readings would be compared with the old device's, for example as a drop in capacity.
+- Batteries are controlled one by one. Nothing coordinates batteries in series or a parallel bank.
 - Devices that send their readings in Bluetooth advertisements, without a connection (such as Victron Instant Readout), do not fit yet: `find` returns the device, not its advertisement. That needs an addition to `drivers/scan.py`.
 - An alert rule of a new kind still has to be written in `alerts.py`, listed in `OPTIONAL_RULES`, and named by the driver in `alert_rules`.
 - Writing device settings is not part of the contract yet.
