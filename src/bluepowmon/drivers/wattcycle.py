@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import re
 import struct
 import time
@@ -33,6 +34,7 @@ from wattcycle_ble.protocol import (
 )
 
 from bluepowmon.drivers import (
+    _MAX_RECOVER_GAP_C,
     BatteryDriver,
     DeviceConfig,
     DriverError,
@@ -434,13 +436,17 @@ class WattcycleBattery(BatteryDriver):
             out["sleep_timeout"] = _word(dp50, 31)
         if reading is not None:
             out["discharge"] = reading.discharge_mos_on
-            out[_PRESENT_CURRENT] = max(0.0, -reading.current)  # reading: + is charging
+            current = reading.current  # + is charging
+            if current is not None and math.isfinite(current):
+                out[_PRESENT_CURRENT] = max(0.0, -current)
         return out
 
     def check_setting(self, key: str, value: Value, current: Mapping[str, Value]) -> None:
         if key == _DISCHARGE_LIMIT:
             present = current.get(_PRESENT_CURRENT)
-            if present is not None and value < present:
+            if present is None:
+                raise ValueError(f"{key}: present discharge current is not known")
+            if value < present:
                 raise ValueError(
                     f"{key}: must not be below the present discharge current of "
                     f"{present:.1f} A, got {value} A"
@@ -462,6 +468,12 @@ class WattcycleBattery(BatteryDriver):
             raise ValueError(
                 f"{key}: must be {rule} its recover value of {setting.show(recover)}, "
                 f"got {setting.show(value)}"
+            )
+        # check_cold_limits refuses a wider gap, which would end charge control
+        if key == "charge_low_temp" and recover - value > _MAX_RECOVER_GAP_C:
+            raise ValueError(
+                f"{key}: must not be more than {_MAX_RECOVER_GAP_C:g} C below its recover "
+                f"value of {setting.show(recover)}, got {setting.show(value)}"
             )
 
     async def write_setting(self, key: str, value: Value) -> None:

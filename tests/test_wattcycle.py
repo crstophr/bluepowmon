@@ -1,3 +1,4 @@
+import dataclasses
 import struct
 
 import pytest
@@ -593,7 +594,8 @@ def test_discharge_current_limit_is_not_set_below_the_present_current():
     drv.check_setting("discharge_current_limit", 43, current)
     with pytest.raises(ValueError, match="present discharge current"):
         drv.check_setting("discharge_current_limit", 42, current)
-    drv.check_setting("discharge_current_limit", 10, {})  # no reading: not checked
+    with pytest.raises(ValueError, match="present discharge current is not known"):
+        drv.check_setting("discharge_current_limit", 210, {})
     drv.check_setting("charge_current_limit", 10, current)
 
 
@@ -634,3 +636,20 @@ def test_check_setting_without_a_recover_rule():
     for key, value in (("charge_voltage_limit", 14.0), ("sleep_timeout", 15),
                        ("discharge", False), ("parallel_mode", True)):
         drv.check_setting(key, value, {})
+
+
+@pytest.mark.parametrize("current", [None, float("nan"), float("inf"), float("-inf")])
+def test_setting_values_leaves_out_an_unknown_discharge_current(current):
+    drv, _ = make({})
+    aq = AnalogQuantity(cell_temperatures=[20.0])
+    reading = dataclasses.replace(to_reading(aq, WarningInfo(), 1.0), current=current)
+    assert "present_discharge_current" not in drv.setting_values({}, reading)
+
+
+def test_charge_low_temp_stays_within_the_cold_limits_gap_of_its_recover():
+    drv, _ = make({})
+    current = {"charge_low_temp_recover": 14.0}
+    drv.check_setting("charge_low_temp", 4, current)  # exactly 10 C below
+    with pytest.raises(ValueError, match="more than 10 C below its recover value"):
+        drv.check_setting("charge_low_temp", 3, current)
+    drv.check_setting("discharge_low_temp", -20, {"discharge_low_temp_recover": 0})
