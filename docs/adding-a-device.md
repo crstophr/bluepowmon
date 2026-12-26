@@ -55,7 +55,7 @@ class MyConfig(DeviceConfig):
             raise ValueError(f"capacity_ah: must be above 0, got {self.capacity_ah}")
 ```
 
-The keys go directly in the device's section, such as `[battery]` or `[batteries.trailer]`. The names `control`, `alerts` and `battery` are taken by the service. Unknown keys and wrong types are rejected for you. Keys can be text, whole numbers, decimals or true/false.
+The keys go directly in the device's section, such as `[battery]` or `[batteries.trailer]`. The names `control`, `alerts` and `battery` are taken by the service. If several devices can sit behind one address, return what tells them apart from the `unit` property; if the driver stays connected between calls, return `True` from `keeps_connection`. Unknown keys and wrong types are rejected for you. Keys can be text, whole numbers, decimals or true/false.
 
 ## Optional
 
@@ -65,7 +65,7 @@ The keys go directly in the device's section, such as `[battery]` or `[batteries
 | `watched_settings` | A note when one of those settings changes |
 | `comparable_setting` | A clock or counter inside a setting ignored in that comparison |
 | `describe_settings`, `describe_live` | Readable names in `snapshot --full` |
-| `alert_defaults` | Alert thresholds that suit the device. The defaults suit a 12 V LiFePO4 battery. Set a threshold and its `_clear` value together. A charger may set only the `charger_` and `voltage_mismatch` names. The user's `[alerts]` section still wins |
+| `alert_defaults` | Alert thresholds that suit the device. The defaults suit a 12 V LiFePO4 battery. Set a threshold and its `_clear` value together. A charger may set only the `charger_` and `voltage_mismatch` names, a battery none of those. The user's `[alerts]` section still wins |
 | `alert_rules` | An optional alert rule, such as `balancing`, which is inferred from how WattCycle's board warms up |
 | `close` | A connection held open between reads, ended cleanly at shutdown |
 

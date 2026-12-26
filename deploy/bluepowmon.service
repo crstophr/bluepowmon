@@ -11,7 +11,7 @@ Group=bluepowmon
 SupplementaryGroups=bluetooth
 ExecStart=/opt/bluepowmon/.venv/bin/bluepowmon run --config /etc/bluepowmon/config.toml
 # Pinged every 30 s while every device is being polled. A device that is away or
-# hung does not stop the pings; a polling loop that is stuck or has ended does.
+# hung does not stop the pings; a loop of the service that is stuck or has ended does.
 WatchdogSec=510
 # READY=1 is sent once every device has been polled. That takes longer the more
 # devices there are, so until then the service asks for 3 more minutes every 30 s

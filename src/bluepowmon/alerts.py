@@ -111,6 +111,11 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
 }
 
 
+def is_charger_threshold(name: str) -> bool:
+    """Whether a charger's rules use the threshold; all others are a battery's."""
+    return name.startswith(("charger_", "voltage_mismatch"))
+
+
 @dataclass(frozen=True)
 class _View:
     """What a condition sees: the context, thresholds, and the unexpected

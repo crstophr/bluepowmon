@@ -67,6 +67,14 @@ class RenogyConfig(DeviceConfig):
         if not 1 <= self.device_id <= 255:
             raise ValueError(f"device_id: must be from 1 to 255, got {self.device_id}")
 
+    @property
+    def unit(self) -> int:
+        return self.device_id
+
+    @property
+    def keeps_connection(self) -> bool:
+        return self.hold_open
+
 
 def modbus_crc(data: bytes) -> bytes:
     """CRC-16/MODBUS, two bytes, low byte first."""

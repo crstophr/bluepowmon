@@ -33,7 +33,7 @@ More devices go in sections with names of their own, `[batteries.<name>]` and `[
 
 - Every device is polled on its own, so one that is away or hangs does not hold up the others. They share the Bluetooth adapter: at most `poll.max_parallel` devices (4) are talked to at a time. If your adapter handles fewer connections, lower it; with many devices on an adapter that handles more, raise it. More than two connections at once have not been tried on real hardware yet.
 - Each battery is controlled by itself. Do not enable `allow_writes` for batteries wired in series: one of them switching charging off stops the whole string, and the service does not coordinate them.
-- `hold_open` keeps a charger's connection open all the time, and those connections come on top of `max_parallel`. Do not use it for chargers that share one Bluetooth module.
+- `hold_open` keeps a charger's connection open all the time, and those connections come on top of `max_parallel`. It is refused for chargers that share one Bluetooth module.
 - With several devices of a kind, alerts start with the device's name.
 
 The ntfy topic name is effectively a password: anyone who knows it can read your alerts. Keep it in the config file only, and make that file readable only by root and the service user. A bad config stops the service with exit status 78 and the unit does not restart it.
@@ -55,7 +55,7 @@ bluepowmon run --config /etc/bluepowmon/config.toml
 
 Every poll, into the SQLite database, with the name of the device: every battery value and status bit, and all raw live registers of the charger. Once a day each device's settings are snapshotted into the `device_settings` table (battery data points 1, 30, 50, 70 and 146; the charger's setting blocks; the live data points 140 and 141 are kept raw with every poll instead). When a watched setting differs from the previous snapshot the service raises an INFO `settings_changed` note. Battery DP 50 (live values) and the charger's clock are stored but not compared. A failed settings read never blocks control or alerts. Serial numbers and firmware strings stay in the local database. See [docs/protocols.md](docs/protocols.md).
 
-A database from before devices had names is converted when the service first opens it. Its readings then belong to the devices `battery` and `charger`.
+A database from before devices had names is converted when the service first opens it. Its readings then belong to the devices `battery` and `charger`. Back it up first, and have at least twice its size free on the disk: without that the conversion fails, nothing is lost, but the service does not start.
 
 The unit's time limits do not depend on the number of devices: while starting and stopping, the service asks systemd for more time as long as it is making progress.
 

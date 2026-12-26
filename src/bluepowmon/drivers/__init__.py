@@ -43,6 +43,16 @@ class DeviceConfig:
     def validate(self) -> None:
         """Check the values; raise ValueError("<key>: what is wrong")."""
 
+    @property
+    def unit(self) -> object:
+        """Tells devices behind one address apart, for a driver where that is possible."""
+        return None
+
+    @property
+    def keeps_connection(self) -> bool:
+        """The driver stays connected between calls, so nothing else can use the address."""
+        return False
+
 
 class Driver(ABC):
     """What batteries and chargers have in common.
@@ -58,7 +68,7 @@ class Driver(ABC):
     watched_settings: ClassVar[frozenset[int]] = frozenset()
     # alert thresholds that suit this device better than alerts.DEFAULT_THRESHOLDS;
     # the user's [alerts] section still wins. Set <key> and <key>_clear together.
-    # A charger may set only the charger_* and voltage_mismatch* names.
+    # A charger may set only the charger_* and voltage_mismatch* names, a battery none of them.
     alert_defaults: ClassVar[Mapping[str, float]] = {}
     # rules from alerts.OPTIONAL_RULES that make sense for this device
     alert_rules: ClassVar[frozenset[str]] = frozenset()
