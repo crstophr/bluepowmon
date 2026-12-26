@@ -1,10 +1,13 @@
+import asyncio
+
 import pytest
 
-from bluepowmon.drivers import DriverError
+from bluepowmon.drivers import DriverError, WriteRejected
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.drivers.renogy import (
     RenogyCharger,
     build_read,
+    build_write,
     modbus_crc,
     parse_read_reply,
     to_charger_reading,
@@ -458,3 +461,325 @@ async def test_close_without_hold_open_is_harmless():
     await charger.read()
     await charger.close()
     assert stub.disconnected
+
+
+# --- setting writes -----------------------------------------------------------
+
+# captured from the phone app on 2026-12-26, or built the same way
+WRITE_FRAMES = [
+    ("max_charging_current", 10, "60 06 e0 01 03 e8 e7 05"),
+    ("max_charging_current", 30, "60 06 e0 01 0b b8 e0 f9"),
+    ("low_solar_cutoff", 6, "60 06 e0 38 02 58 37 2c"),
+    ("low_solar_cutoff", 7, "60 06 e0 38 02 bc 37 67"),
+    ("boost_voltage", 13.9, "60 06 e0 08 00 8b 77 de"),
+    ("boost_voltage", 14.0, "60 06 e0 08 00 8c 36 1c"),
+    ("lithium_activation", False, "60 06 e0 1b 00 00 c6 7c"),
+    ("lithium_activation", True, "60 06 e0 1b 00 01 07 bc"),
+    ("battery_type", "user", "60 06 e0 04 00 00 f7 ba"),
+    ("battery_type", "lithium", "60 06 e0 04 00 04 f6 79"),
+    ("float_voltage", 13.8, "60 06 e0 09 00 8a e7 de"),
+    ("over_voltage_protection", 15.9, "60 06 e0 05 00 9f e6 12"),
+    ("low_voltage_recover", 12.6, "60 06 e0 0b 00 7e 47 99"),
+    ("low_voltage_warning", 12.0, "60 06 e0 0c 00 78 76 5a"),
+    ("low_voltage_disconnect", 11.1, "60 06 e0 0d 00 6f 67 94"),
+    ("equalization_duration", 110, "60 06 e0 11 00 6e 67 92"),
+    ("boost_duration", 110, "60 06 e0 12 00 6e 97 92"),
+    ("equalization_interval", 28, "60 06 e0 13 00 1c 46 77"),
+]
+WRITE_10A = bytes.fromhex(WRITE_FRAMES[0][2])
+REFUSAL = bytes.fromhex("60 86 04 12 7d")
+
+
+@pytest.mark.parametrize("key, value, frame", WRITE_FRAMES)
+async def test_write_setting_sends_the_captured_frame_once(key, value, frame):
+    sent = bytes.fromhex(frame)
+    stub = StubClient({sent: split(sent, 3)})  # the charger echoes the frame
+    charger = RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: stub)
+    await charger.write_setting(key, value)
+    assert stub.writes == [sent]
+    assert stub.disconnected and not stub.notifying
+
+
+def test_build_write():
+    assert build_write(0x60, 0xE001, 1000) == WRITE_10A
+
+
+async def test_write_setting_uses_the_configured_device_id():
+    sent = build_write(0x61, 0xE001, 1000)
+    stub = StubClient({sent: [sent]})
+    charger = RenogyCharger("AA:BB:CC:DD:EE:02", 0x61, client_factory=lambda a: stub)
+    await charger.write_setting("max_charging_current", 10)
+    assert stub.writes == [sent]
+
+
+async def test_write_setting_refusal_is_write_rejected():
+    stub = StubClient({WRITE_10A: [REFUSAL]})
+    charger = RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: stub, timeout=1)
+    with pytest.raises(WriteRejected):
+        await charger.write_setting("max_charging_current", 10)
+    assert stub.writes == [WRITE_10A]
+    assert stub.disconnected
+
+
+@pytest.mark.parametrize("reply", [
+    bytes.fromhex("60 06 e0 01 0b b8 e0 f9"),  # the echo of another value
+    WRITE_10A[:-1] + bytes([WRITE_10A[-1] ^ 1]),  # bad CRC
+    WRITE_10A[:6],  # short
+    WRITE_10A + bytes(1),  # long
+    with_crc(bytes([0x61, 0x86, 0x04])),  # another device's refusal
+    with_crc(bytes([0x60, 0x83, 0x02])),  # a refused read
+    REFUSAL[:-1] + bytes([REFUSAL[-1] ^ 1]),  # refusal with a bad CRC
+    None,  # silence
+])
+async def test_write_setting_without_a_proper_echo_is_a_driver_error(reply):
+    stub = StubClient({} if reply is None else {WRITE_10A: [reply]})
+    charger = RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: stub, timeout=0.05)
+    with pytest.raises(DriverError) as ei:
+        await charger.write_setting("max_charging_current", 10)
+    assert not isinstance(ei.value, WriteRejected)
+    assert stub.writes == [WRITE_10A]  # never repeated
+    assert stub.disconnected
+
+
+async def test_write_setting_error_does_not_quote_the_reply():
+    stub = StubClient({WRITE_10A: [block_reply(0x001F, 9)[0]]})  # a stray serial number
+    charger = RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: stub)
+    with pytest.raises(DriverError) as ei:
+        await charger.write_setting("max_charging_current", 10)
+    assert "00 1f" not in str(ei.value) and "001f" not in str(ei.value)
+
+
+@pytest.mark.parametrize("key, value", [
+    ("no_such_setting", 1),
+    ("max_charging_current", 40),
+    ("battery_type", "gel"),
+])
+async def test_write_setting_sends_nothing_for_a_bad_request(key, value):
+    stub = StubClient({})
+    charger = RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: stub)
+    with pytest.raises(DriverError):
+        await charger.write_setting(key, value)
+    assert stub.writes == []
+
+
+async def test_write_setting_connect_failure_is_driver_error():
+    stub = StubClient({}, fail_connect=True)
+    with pytest.raises(DriverError):
+        await RenogyCharger(
+            "AA:BB:CC:DD:EE:02", client_factory=lambda a: stub
+        ).write_setting("max_charging_current", 10)
+    assert stub.writes == []
+
+
+async def test_write_setting_keeps_a_held_link_and_drops_it_on_failure():
+    charger, stubs = held_charger({**LIVE_REPLIES, WRITE_10A: [WRITE_10A]}, timeout=0.05)
+    await charger.read()
+    await charger.write_setting("max_charging_current", 10)
+    assert len(stubs) == 1 and stubs[0].is_connected
+    with pytest.raises(DriverError):
+        await charger.write_setting("max_charging_current", 30)  # never answered
+    assert not stubs[0].is_connected and not stubs[0].notifying
+
+
+async def test_late_echo_of_a_failed_write_is_not_taken_for_the_next():
+    charger, stubs = held_charger({}, timeout=0.05)
+    with pytest.raises(DriverError):
+        await charger.write_setting("max_charging_current", 10)
+    stubs[0].handler(None, bytearray(WRITE_10A))  # arrives after the link was given up
+    with pytest.raises(DriverError, match="timed out"):
+        await charger.write_setting("max_charging_current", 10)
+    assert len(stubs) == 2
+
+
+async def test_leftover_bytes_on_a_held_link_are_not_taken_for_the_echo():
+    charger, stubs = held_charger(timeout=0.05)
+    await charger.read()
+    stubs[0].handler(None, bytearray(WRITE_10A))  # unasked for, before the write
+    with pytest.raises(DriverError, match="timed out"):
+        await charger.write_setting("max_charging_current", 10)
+
+
+async def test_cancelled_write_drops_the_link():
+    charger, stubs = held_charger({}, timeout=30)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(charger.write_setting("max_charging_current", 10), 0.05)
+    assert not stubs[0].is_connected and len(stubs[0].writes) == 1
+
+
+# --- setting values and rules -------------------------------------------------
+
+
+def raw_blocks(**changes):
+    """Raw settings blocks as read_settings returns them; changes by register,
+    as r_E004=0."""
+    regs = {0xE001: [0] * 47, 0xE034: [0] * 5}
+    values = {
+        0xE001: 3000, 0xE004: 4, 0xE005: 160, 0xE007: 146, 0xE008: 142, 0xE009: 138,
+        0xE00B: 126, 0xE00C: 120, 0xE00D: 111, 0xE011: 120, 0xE012: 90, 0xE013: 28,
+        0xE01B: 1, 0xE038: 700,
+    }
+    values.update({int(name[2:], 16): value for name, value in changes.items()})
+    for register, value in values.items():
+        start = 0xE034 if register >= 0xE034 else 0xE001
+        regs[start][register - start] = value
+    return {
+        start: b"".join(r.to_bytes(2, "big") for r in block) for start, block in regs.items()
+    }
+
+
+def charger_under_test():
+    return RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: StubClient({}))
+
+
+VALUES = {
+    "max_charging_current": 30, "battery_type": "lithium", "over_voltage_protection": 16.0,
+    "equalization_voltage": 14.6, "boost_voltage": 14.2, "float_voltage": 13.8,
+    "low_voltage_recover": 12.6, "low_voltage_warning": 12.0, "low_voltage_disconnect": 11.1,
+    "equalization_duration": 120, "boost_duration": 90, "equalization_interval": 28,
+    "lithium_activation": True, "low_solar_cutoff": 7,
+}
+
+
+def test_declared_settings_match_the_spec():
+    declared = {
+        s.key: (s.kind, s.unit, s.lo, s.hi, s.step, s.choices) for s in RenogyCharger.settings
+    }
+    volts = ("number", "V", 12.0, 14.6, 0.1, ())
+    low_volts = ("number", "V", 10.0, 13.5, 0.1, ())
+    duration = ("number", "min", 10, 180, 10, ())
+    assert declared == {
+        "max_charging_current": ("number", "A", 10, 30, 10, ()),
+        "battery_type": ("choice", "", None, None, None, ("lithium", "user")),
+        "over_voltage_protection": ("number", "V", 14.0, 16.0, 0.1, ()),
+        "equalization_voltage": volts,
+        "boost_voltage": volts,
+        "float_voltage": volts,
+        "low_voltage_recover": low_volts,
+        "low_voltage_warning": low_volts,
+        "low_voltage_disconnect": low_volts,
+        "equalization_duration": duration,
+        "boost_duration": duration,
+        "equalization_interval": ("number", "days", 1, 30, 1, ()),
+        "lithium_activation": ("switch", "", None, None, None, ()),
+        "low_solar_cutoff": ("number", "A", 0, 10, 1, ()),
+    }
+    warned = {s.key: s.warning for s in RenogyCharger.settings if s.warning}
+    assert list(warned) == ["battery_type"]
+    assert "14.8 V" in warned["battery_type"] and "14.6 V" in warned["battery_type"]
+    assert not any(s.live for s in RenogyCharger.settings)
+    assert RenogyCharger.private_labels == {"serial number"}
+
+
+def test_private_label_is_the_serial_number_row():
+    rows = dict(charger_under_test().describe_settings({0x001F: b"TESTSERIAL01"}))
+    assert set(rows) == RenogyCharger.private_labels
+
+
+def test_setting_values():
+    values = charger_under_test().setting_values(raw_blocks())
+    assert values == VALUES
+    assert values["lithium_activation"] is True
+
+
+@pytest.mark.parametrize("code, name", [
+    (0, "user"), (1, "flooded"), (2, "sealed"), (3, "gel"), (4, "lithium"),
+])
+def test_setting_values_battery_types(code, name):
+    charger = charger_under_test()
+    assert charger.setting_values(raw_blocks(r_E004=code))["battery_type"] == name
+    assert ("battery type", name) in charger.describe_settings(raw_blocks(r_E004=code))
+
+
+def test_setting_values_leave_out_what_is_unknown():
+    values = charger_under_test().setting_values(raw_blocks(r_E004=9, r_E01B=2))
+    assert "battery_type" not in values and "lithium_activation" not in values
+
+
+def test_setting_values_from_missing_or_short_blocks():
+    charger = charger_under_test()
+    assert charger.setting_values({}) == {}
+    assert charger.setting_values({0x000C: bytes(16)}) == {}
+    short = raw_blocks()
+    short[0xE001] = short[0xE001][:2 * 4 + 1]  # ends inside the fifth register
+    del short[0xE034]
+    assert charger.setting_values(short) == {
+        "max_charging_current": 30, "battery_type": "lithium",
+    }
+
+
+def test_lithium_activation_is_described():
+    charger = charger_under_test()
+    assert ("lithium activation", "on") in charger.describe_settings(raw_blocks())
+    assert ("lithium activation", "off") in charger.describe_settings(raw_blocks(r_E01B=0))
+    assert ("lithium activation", "2") in charger.describe_settings(raw_blocks(r_E01B=2))
+
+
+ALWAYS = ("max_charging_current", "battery_type", "low_solar_cutoff")
+USER_ONLY = (
+    "over_voltage_protection", "equalization_voltage", "float_voltage", "low_voltage_recover",
+    "low_voltage_warning", "low_voltage_disconnect", "equalization_duration",
+    "boost_duration", "equalization_interval",
+)
+
+
+@pytest.mark.parametrize("key", USER_ONLY)
+def test_user_only_setting_is_refused_in_lithium(key):
+    with pytest.raises(ValueError, match=f"{key}.*type user.*lithium"):
+        charger_under_test().check_setting(key, VALUES[key], VALUES)
+
+
+def test_boost_voltage_and_lithium_activation_types():
+    charger = charger_under_test()
+    charger.check_setting("boost_voltage", 12.0, VALUES)  # no order kept in lithium
+    charger.check_setting("lithium_activation", False, VALUES)
+    with pytest.raises(ValueError, match="lithium or user.*gel"):
+        charger.check_setting("boost_voltage", 14.0, {**VALUES, "battery_type": "gel"})
+    with pytest.raises(ValueError, match="type lithium.*user"):
+        charger.check_setting("lithium_activation", True, {**VALUES, "battery_type": "user"})
+
+
+@pytest.mark.parametrize("key", [*USER_ONLY, "boost_voltage", "lithium_activation"])
+def test_unknown_battery_type_is_refused(key):
+    current = {k: v for k, v in VALUES.items() if k != "battery_type"}
+    with pytest.raises(ValueError, match="unknown"):
+        charger_under_test().check_setting(key, VALUES[key], current)
+
+
+@pytest.mark.parametrize("key", ALWAYS)
+def test_settings_allowed_in_any_type(key):
+    charger = charger_under_test()
+    for current in (VALUES, {**VALUES, "battery_type": "gel"}, {}):
+        charger.check_setting(key, VALUES[key], current)
+
+
+USER = {**VALUES, "battery_type": "user", "over_voltage_protection": 15.0,
+        "equalization_voltage": 14.4, "boost_voltage": 14.2}
+
+
+@pytest.mark.parametrize("key, good, bad, other", [
+    ("over_voltage_protection", 14.5, 14.4, "equalization_voltage"),
+    ("equalization_voltage", 14.2, 14.1, "boost_voltage"),
+    ("equalization_voltage", 14.6, 15.0, "over_voltage_protection"),
+    ("boost_voltage", 14.4, 14.5, "equalization_voltage"),
+    ("boost_voltage", 13.8, 13.7, "float_voltage"),
+    ("float_voltage", 14.2, 14.3, "boost_voltage"),
+    ("low_voltage_recover", 12.1, 12.0, "low_voltage_warning"),
+    ("low_voltage_warning", 12.5, 12.6, "low_voltage_recover"),
+    ("low_voltage_warning", 11.2, 11.1, "low_voltage_disconnect"),
+    ("low_voltage_disconnect", 11.9, 12.0, "low_voltage_warning"),
+])
+def test_order_rules_in_user_type(key, good, bad, other):
+    charger = charger_under_test()
+    charger.check_setting(key, good, USER)
+    with pytest.raises(ValueError, match=f"{key}.*{other}"):
+        charger.check_setting(key, bad, USER)
+
+
+def test_order_that_cannot_be_checked_is_refused():
+    current = {k: v for k, v in USER.items() if k != "equalization_voltage"}
+    with pytest.raises(ValueError, match="equalization_voltage.*unknown"):
+        charger_under_test().check_setting("boost_voltage", 14.0, current)
+
+
+def test_durations_have_no_order_rule():
+    charger_under_test().check_setting("boost_duration", 10, {"battery_type": "user"})

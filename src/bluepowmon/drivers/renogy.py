@@ -1,8 +1,10 @@
 """Renogy DC-DC charger driver: a minimal Modbus-RTU-over-BLE client.
 
-Only function 03 (read holding registers) is ever sent.  Every reply is fully
+Reading uses function 03 (read holding registers).  Every reply is fully
 validated (device id, function, byte count, length, CRC) before any value is
 decoded, so a corrupt reply never yields plausible-looking wrong numbers.
+Function 06 (write one register) is sent only by ``write_setting``, once, and
+counts only if the charger echoes the frame.
 """
 from __future__ import annotations
 
@@ -16,8 +18,16 @@ from typing import Any, TypeVar
 
 from bleak import BleakClient
 
-from bluepowmon.drivers import ChargerDriver, DeviceConfig, DriverError, Find, Rows
+from bluepowmon.drivers import (
+    ChargerDriver,
+    DeviceConfig,
+    DriverError,
+    Find,
+    Rows,
+    WriteRejected,
+)
 from bluepowmon.readings import ChargerReading
+from bluepowmon.settings import Setting, Value
 
 __all__ = [
     "CHARGER_SETTINGS_BLOCKS",
@@ -26,6 +36,7 @@ __all__ = [
     "RenogyCharger",
     "RenogyConfig",
     "build_read",
+    "build_write",
     "decode_charger_live",
     "decode_charger_settings",
     "modbus_crc",
@@ -41,10 +52,12 @@ WRITE_CHAR = "0000ffd1-0000-1000-8000-00805f9b34fb"
 NOTIFY_CHAR = "0000fff1-0000-1000-8000-00805f9b34fb"
 
 _FUNC_READ = 0x03
+_FUNC_WRITE = 0x06
 _MODEL_REG, _MODEL_COUNT = 0x000C, 8
 _LIVE_REG, _LIVE_COUNT = 0x0101, 37
 _LIVE_MIN = 34  # the registers the decoded fields come from
 _EXCEPTION_FRAME_LEN = 5
+_WRITE_FRAME_LEN = 8  # the request, and the echo that acknowledges it
 _TEMP_MIN_C, _TEMP_MAX_C = -40, 100  # outside this a charger temperature is nonsense
 # (start register, count) read for the daily settings snapshot, all seen read
 # by the phone app; 0xE003 x 27 lies inside 0xE001 x 47
@@ -56,6 +69,67 @@ _WATCHED_BLOCKS = frozenset({0x000C, 0x0014, 0xE001, 0xE034})
 # the charger's clock, registers 0xE022..0xE027, as bytes of the 0xE001 block
 _CLOCK_BLOCK = 0xE001
 _CLOCK_BYTES = slice(33 * 2, 39 * 2)
+
+_BATTERY_TYPES = {0: "user", 1: "flooded", 2: "sealed", 3: "gel", 4: "lithium"}
+
+
+@dataclass(frozen=True)
+class _Writable:
+    setting: Setting
+    register: int
+    scale: int = 1  # register value per unit
+    types: tuple[str, ...] = ()  # battery types that allow it; empty = any
+
+
+def _volts(
+    key: str, title: str, register: int, lo: float, hi: float, types: tuple[str, ...] = ("user",)
+) -> _Writable:
+    setting = Setting(key=key, title=title, kind="number", unit="V", lo=lo, hi=hi, step=0.1)
+    return _Writable(setting, register, 10, types)
+
+
+def _number(
+    key: str, title: str, register: int, unit: str, lo: int, hi: int, step: int,
+    scale: int = 1, types: tuple[str, ...] = (),
+) -> _Writable:
+    setting = Setting(key=key, title=title, kind="number", unit=unit, lo=lo, hi=hi, step=step)
+    return _Writable(setting, register, scale, types)
+
+
+# in register order; every write here was captured from the phone app
+_WRITABLE = {item.setting.key: item for item in (
+    _number("max_charging_current", "Max charging current", 0xE001, "A", 10, 30, 10, scale=100),
+    _Writable(Setting(
+        key="battery_type", title="Battery type", kind="choice", choices=("lithium", "user"),
+        warning="Choosing user loads the charger's presets, including 14.8 V equalization, "
+                "which is above this battery's 14.6 V limit.",
+    ), 0xE004),
+    _volts("over_voltage_protection", "Over voltage protection", 0xE005, 14.0, 16.0),
+    _volts("equalization_voltage", "Equalization voltage", 0xE007, 12.0, 14.6),
+    _volts("boost_voltage", "Boost voltage", 0xE008, 12.0, 14.6, ("lithium", "user")),
+    _volts("float_voltage", "Float voltage", 0xE009, 12.0, 14.6),
+    _volts("low_voltage_recover", "Low voltage recover", 0xE00B, 10.0, 13.5),
+    _volts("low_voltage_warning", "Low voltage warning", 0xE00C, 10.0, 13.5),
+    _volts("low_voltage_disconnect", "Low voltage disconnect", 0xE00D, 10.0, 13.5),
+    _number("equalization_duration", "Equalization duration", 0xE011, "min", 10, 180, 10,
+            types=("user",)),
+    _number("boost_duration", "Boost duration", 0xE012, "min", 10, 180, 10, types=("user",)),
+    _number("equalization_interval", "Equalization interval", 0xE013, "days", 1, 30, 1,
+            types=("user",)),
+    _Writable(Setting(key="lithium_activation", title="Lithium activation", kind="switch"),
+              0xE01B, types=("lithium",)),
+    _number("low_solar_cutoff", "Low solar current shutdown (0 = off)", 0xE038, "A", 0, 10, 1,
+            scale=100),
+)}
+
+# (higher, lower, may be equal): the order the charger's app keeps in user type
+_ORDER = (
+    ("over_voltage_protection", "equalization_voltage", False),
+    ("equalization_voltage", "boost_voltage", True),
+    ("boost_voltage", "float_voltage", True),
+    ("low_voltage_recover", "low_voltage_warning", False),
+    ("low_voltage_warning", "low_voltage_disconnect", False),
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,6 +155,23 @@ def modbus_crc(data: bytes) -> bytes:
 def build_read(device_id: int, register: int, count: int) -> bytes:
     body = struct.pack(">BBHH", device_id, _FUNC_READ, register, count)
     return body + modbus_crc(body)
+
+
+def build_write(device_id: int, register: int, value: int) -> bytes:
+    body = struct.pack(">BBHH", device_id, _FUNC_WRITE, register, value)
+    return body + modbus_crc(body)
+
+
+def _check_write_reply(reply: bytes, frame: bytes) -> None:
+    """Raise unless the reply to a write is its echo. The reply is not quoted in
+    the message: a stray one could carry the serial number."""
+    if reply == frame:
+        return
+    refusal = bytes([frame[0], _FUNC_WRITE | 0x80])
+    if (len(reply) == _EXCEPTION_FRAME_LEN and reply[:2] == refusal
+            and modbus_crc(reply[:-2]) == reply[-2:]):
+        raise WriteRejected(f"charger refused the write: Modbus exception code 0x{reply[2]:02x}")
+    raise DriverError(f"write not acknowledged: {len(reply)} bytes that are not the echo")
 
 
 def parse_read_reply(frame: bytes, device_id: int, count: int) -> list[int]:
@@ -157,6 +248,8 @@ class _Rx:
 class RenogyCharger(ChargerDriver):
     config_type = RenogyConfig
     watched_settings = _WATCHED_BLOCKS
+    settings = tuple(item.setting for item in _WRITABLE.values())
+    private_labels = frozenset({"serial number"})
 
     @classmethod
     def from_config(cls, cfg: RenogyConfig, find: Find) -> RenogyCharger:
@@ -189,21 +282,25 @@ class RenogyCharger(ChargerDriver):
         self._hold_open = hold_open
         self._link: tuple[Any, _Rx] | None = None
 
-    async def _request(self, client: Any, rx: _Rx, register: int, count: int) -> list[int]:
-        expected = 3 + 2 * count + 2
+    async def _exchange(self, client: Any, rx: _Rx, frame: bytes, expected: int) -> bytes:
+        """Send one frame and collect the reply."""
         rx.expected = expected
-        rx.buf.clear()
+        rx.buf.clear()  # nothing left from an earlier exchange may answer this one
         rx.done.clear()
-        await client.write_gatt_char(
-            WRITE_CHAR, build_read(self._device_id, register, count), response=False
-        )
+        await client.write_gatt_char(WRITE_CHAR, frame, response=False)
         try:
             await asyncio.wait_for(rx.done.wait(), self._timeout)
         except TimeoutError:
             raise DriverError(
                 f"timed out waiting for reply ({len(rx.buf)} of {expected} bytes)"
             ) from None
-        return parse_read_reply(bytes(rx.buf), self._device_id, count)
+        return bytes(rx.buf)
+
+    async def _request(self, client: Any, rx: _Rx, register: int, count: int) -> list[int]:
+        reply = await self._exchange(
+            client, rx, build_read(self._device_id, register, count), 3 + 2 * count + 2
+        )
+        return parse_read_reply(reply, self._device_id, count)
 
     async def _open(self) -> tuple[Any, _Rx]:
         try:
@@ -302,12 +399,78 @@ class RenogyCharger(ChargerDriver):
     def describe_live(self, reading: ChargerReading) -> Rows:
         return decode_charger_live(reading.registers)
 
+    def setting_values(
+        self, raw: Mapping[int, bytes], reading: ChargerReading | None = None
+    ) -> dict[str, Value]:
+        registers: dict[int, int] = {}
+        for start in (0xE001, 0xE034):
+            block = raw.get(start, b"")
+            for i in range(len(block) // 2):
+                registers[start + i] = int.from_bytes(block[2 * i:2 * i + 2], "big")
+        values: dict[str, Value] = {}
+        for key, item in _WRITABLE.items():
+            word = registers.get(item.register)
+            if word is None:
+                continue
+            if item.setting.kind == "choice":
+                if word in _BATTERY_TYPES:
+                    values[key] = _BATTERY_TYPES[word]
+            elif item.setting.kind == "switch":
+                if word in (0, 1):
+                    values[key] = bool(word)
+            else:
+                values[key] = word / item.scale if item.scale > 1 else word
+        return values
+
+    def check_setting(self, key: str, value: Value, current: Mapping[str, Value]) -> None:
+        item = _WRITABLE.get(key)
+        if item is None or not item.types:
+            return
+        battery_type = current.get("battery_type")
+        if battery_type not in item.types:
+            raise ValueError(
+                f"{key}: can only be set with battery type {' or '.join(item.types)}; "
+                f"it is {battery_type or 'unknown'}")
+        if battery_type != "user":
+            return
+        for higher, lower, may_equal in _ORDER:
+            if key not in (higher, lower):
+                continue
+            other = lower if key == higher else higher
+            present = current.get(other)
+            if present is None:
+                raise ValueError(f"{key}: cannot be checked, {other} is unknown")
+            high, low = (value, present) if key == higher else (present, value)
+            if high > low or (may_equal and high == low):
+                continue
+            side = "above" if key == higher else "below"
+            relation = f"at or {side}" if may_equal else side
+            shown = _WRITABLE[other].setting.show(present)
+            raise ValueError(f"{key}: must be {relation} {other}, which is {shown}")
+
+    async def write_setting(self, key: str, value: Value) -> None:
+        item = _WRITABLE.get(key)
+        if item is None:
+            raise DriverError(f"the charger has no writable setting {key!r}")
+        try:
+            value = item.setting.parse(value)  # never send a value outside the range
+        except ValueError as exc:
+            raise DriverError(str(exc)) from exc
+        if item.setting.kind == "choice":
+            word = next(code for code, name in _BATTERY_TYPES.items() if name == value)
+        else:
+            word = round(value * item.scale)
+        frame = build_write(self._device_id, item.register, word)
+
+        async def work(client: Any, rx: _Rx) -> None:
+            _check_write_reply(await self._exchange(client, rx, frame, _WRITE_FRAME_LEN), frame)
+
+        await self._session(work)
+
 
 # --- raw settings and live registers in words, for `snapshot --full` ----------
 # Known items get a name and a unit; everything else is shown as raw hex.
 # Nothing here raises on odd input.
-
-_BATTERY_TYPES = {4: "lithium"}
 
 # register offset from 0xE001 -> (label, kind); kinds: a = x0.01 A, v = x0.1 V,
 # ah, s, min, days
@@ -373,6 +536,8 @@ def _decode_e001(start: int, regs: list[int]) -> Rows:
             rows.append(("system voltage (assumed)", f"{v >> 8} V / {v & 0xFF} V"))
         elif reg == 0xE004:
             rows.append(("battery type", _BATTERY_TYPES.get(v, str(v))))
+        elif reg == 0xE01B:
+            rows.append(("lithium activation", {0: "off", 1: "on"}.get(v, str(v))))
         else:
             rows.append(_reg_row(reg, v))
     return rows
