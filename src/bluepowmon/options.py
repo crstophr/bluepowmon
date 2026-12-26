@@ -16,8 +16,9 @@ from collections.abc import Mapping
 from dataclasses import replace
 from types import MappingProxyType
 
-from bluepowmon.alerts import CHARGER_THRESHOLDS, DEFAULT_THRESHOLDS
+from bluepowmon.alerts import DEFAULT_THRESHOLDS, is_charger_threshold
 from bluepowmon.config import (
+    KINDS,
     POLL_INTERVAL_MAX_S,
     Config,
     Device,
@@ -73,8 +74,9 @@ def _alert_setting(name: str) -> Setting:
 
 
 _ALERT_SETTINGS = {
-    "battery": tuple(_alert_setting(n) for n in DEFAULT_THRESHOLDS if n not in CHARGER_THRESHOLDS),
-    "charger": tuple(_alert_setting(n) for n in DEFAULT_THRESHOLDS if n in CHARGER_THRESHOLDS),
+    kind: tuple(_alert_setting(name) for name in DEFAULT_THRESHOLDS
+                if is_charger_threshold(name) == (kind == "charger"))
+    for kind in KINDS
 }
 # A device's options and its own settings share the target name, so no driver may
 # declare a setting with one of these keys (drivers/registry.py).
