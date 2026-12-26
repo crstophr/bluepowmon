@@ -1,3 +1,4 @@
+import dataclasses
 import sqlite3
 
 import pytest
@@ -203,3 +204,18 @@ def test_the_connection_is_read_only(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         query_history(str(path), "battery", ["soc"], 0, 1)
     assert not path.exists()
+
+
+def test_averages_of_integers_are_not_truncated(db):
+    path, s = db
+    s.add_battery(bat(T0, soc=40))
+    s.add_battery(bat(T0 + 1, soc=41))
+    s.add_charger(dataclasses.replace(chg(T0), controller_temp_c=-40))
+    s.add_charger(dataclasses.replace(chg(T0 + 1), controller_temp_c=-41))
+    [c] = query_history(path, "charger", ["controller_temp_c"], T0, T0 + 10, 1)["points"]
+    assert c["controller_temp_c"] == {"avg": -40.5, "min": -41, "max": -40}
+    [b] = query_history(path, "battery", ["soc"], T0, T0 + 10, 1)["points"]
+    assert b["soc"]["avg"] == 40.5
+    s.prune(T0 + 200 * DAY)
+    [b] = query_history(path, "battery", ["soc"], T0, T0 + 10, 1)["points"]
+    assert b["soc"]["avg"] == 40.5

@@ -250,14 +250,37 @@ class Store:
 
     def add_change(
         self, ts: float, target: str, key: str, old: str, new: str, result: str, detail: str
-    ) -> None:
-        """``target`` is a device name or "service"."""
+    ) -> int:
+        """Record a change and return its id. ``target`` is a device name or
+        "service".
+
+        Call with result "started" before writing to a device, then
+        :meth:`finish_change`. The write can cut the Pi's own power, so this
+        commit is synced to disk.
+        """
+        self._db.commit()  # the pragma is refused inside a transaction
+        self._db.execute("PRAGMA synchronous=FULL")
+        try:
+            with self._db:
+                cur = self._db.execute(
+                    "INSERT INTO changes (ts, target, key, old, new, result, detail) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (ts, target, key, old, new, result, detail),
+                )
+        finally:
+            self._db.execute("PRAGMA synchronous=NORMAL")
+        if cur.lastrowid is None:
+            raise RuntimeError("change insert returned no row id")
+        return cur.lastrowid
+
+    def finish_change(self, change_id: int, old: str, result: str, detail: str) -> None:
         with self._db:
-            self._db.execute(
-                "INSERT INTO changes (ts, target, key, old, new, result, detail) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (ts, target, key, old, new, result, detail),
+            cur = self._db.execute(
+                "UPDATE changes SET old = ?, result = ?, detail = ? WHERE rowid = ?",
+                (old, result, detail, change_id),
             )
+        if cur.rowcount == 0:
+            raise ValueError(f"no change with id {change_id}")
 
     def changes(self, limit: int = 50) -> list[dict[str, object]]:
         """Newest first."""

@@ -61,8 +61,10 @@ def _sql(kind: str, fields: Sequence[str]) -> str:
     for i, field in enumerate(fields):
         avg, low, high = _HOURLY[kind].get(field, ("NULL", "NULL", "NULL"))
         hourly += f", {avg} AS a{i}, {low} AS lo{i}, {high} AS hi{i}"
+    # * 1.0: SQLite divides two integer sums as integers
     totals = "".join(
-        f", SUM(a{i} * n) / SUM(CASE WHEN a{i} IS NOT NULL THEN n END), MIN(lo{i}), MAX(hi{i})"
+        f", SUM(a{i} * n) * 1.0 / SUM(CASE WHEN a{i} IS NOT NULL THEN n END)"
+        f", MIN(lo{i}), MAX(hi{i})"
         for i in range(len(fields))
     )
     return (

@@ -619,3 +619,61 @@ def test_old_database_gains_events_and_changes(tmp_path):
         assert len(s.events(0.0)) == 1 and len(s.changes()) == 1
     finally:
         s.close()
+
+
+def test_a_change_is_started_then_finished(tmp_path):
+    s = Store(str(tmp_path / "c.db"))
+    try:
+        first = s.add_change(10.0, "charger", "boost_v", "", "14.2", "started", "")
+        second = s.add_change(20.0, "service", "keep_days", "90", "30", "started", "")
+        assert isinstance(first, int) and first != second
+        s.finish_change(first, "14.0", "confirmed", "read back 14.2")
+        assert s.changes() == [
+            {"ts": 20.0, "target": "service", "key": "keep_days", "old": "90", "new": "30",
+             "result": "started", "detail": ""},
+            {"ts": 10.0, "target": "charger", "key": "boost_v", "old": "14.0", "new": "14.2",
+             "result": "confirmed", "detail": "read back 14.2"},
+        ]
+    finally:
+        s.close()
+
+
+def test_finish_change_of_an_unknown_id_raises(store):
+    with pytest.raises(ValueError):
+        store.finish_change(99, "a", "confirmed", "")
+
+
+def test_add_change_works_in_memory(store):
+    change_id = store.add_change(1.0, "service", "k", "1", "2", "started", "")
+    store.finish_change(change_id, "1", "confirmed", "")
+    assert store.changes()[0]["result"] == "confirmed"
+
+
+def test_add_change_alone_is_committed_with_full_sync(tmp_path):
+    s = Store(str(tmp_path / "c.db"))
+    seen = []
+    try:
+        s._db.set_trace_callback(seen.append)
+        change_id = s.add_change(1.0, "charger", "k", "1", "2", "started", "")
+        s._db.set_trace_callback(None)
+        words = [q.split()[0] if "synchronous" not in q else q for q in seen]
+        assert words == [
+            "PRAGMA synchronous=FULL", "BEGIN", "INSERT", "COMMIT", "PRAGMA synchronous=NORMAL",
+        ]
+        assert s._db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        s.finish_change(change_id, "1", "confirmed", "")
+        assert s._db.execute("PRAGMA synchronous").fetchone()[0] == 1
+    finally:
+        s.close()
+
+
+def test_add_change_restores_normal_sync_when_the_insert_fails(tmp_path):
+    s = Store(str(tmp_path / "c.db"))
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            s.add_change(1.0, None, "k", "1", "2", "started", "")
+        assert s._db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert not s._db.in_transaction
+        assert s.changes() == []
+    finally:
+        s.close()
