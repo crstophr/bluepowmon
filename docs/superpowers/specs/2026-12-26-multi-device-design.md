@@ -27,9 +27,9 @@
 - `delivery.py`: monitors only queue alerts. One separate loop sends them, so a slow network delays no poll.
 - `service.py`: builds the monitors, runs the loops, and handles pruning, the dead-man ping, systemd and shutdown.
 - **Config:** `[batteries.<name>]` and `[chargers.<name>]`, with `[battery]` and `[charger]` as the devices of those names. `[control]` and `[alerts]` are defaults that a device can override. A charger names the battery it charges, so that their voltages can be compared.
-- **Database:** the reading tables have a `device` column in their primary key. Old tables are converted in one transaction, and the previous version can still use the result for `battery` and `charger`.
-- **systemd:** a heartbeat replaces the ping after each poll. It stops when a loop is stuck or has ended. While starting and stopping it asks for more time, so the unit does not depend on the number of devices.
-- **Shutdown:** the batteries come first, up to `max_parallel` at a time. Chargers, alerts and connections follow.
+- **Database:** the reading tables have a `device` column in their primary key. Old tables are converted in one transaction, and the previous version can still add and read `battery` and `charger` readings, though it can no longer reduce old ones to hourly summaries.
+- **systemd:** a heartbeat replaces the ping after each poll. It stops when a polling loop or the delivery loop is stuck or has ended. While starting and stopping it asks for more time, so the unit does not depend on the number of devices.
+- **Shutdown:** the batteries come first, after at most the calls already in progress, up to `max_parallel` at a time. Chargers, alerts and connections follow.
 
 ## Scale
 

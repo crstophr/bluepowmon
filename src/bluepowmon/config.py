@@ -207,9 +207,30 @@ def _tables(raw: dict[str, Any]) -> list[tuple[str, str, str, dict[str, Any]]]:
     return found
 
 
-def _identity(cfg: DeviceConfig) -> DeviceConfig:
-    """What tells two devices apart: everything but being enabled."""
-    return replace(cfg, address=cfg.address.upper(), enabled=True)
+def _own_alerts(name: str, raw: Any, kind: str) -> dict[str, float]:
+    """A device's own thresholds: only ones that its rules use."""
+    from bluepowmon.alerts import DEFAULT_THRESHOLDS, is_charger_threshold  # imports us
+
+    alerts = _alerts(name, raw)
+    for key in alerts:
+        if key not in DEFAULT_THRESHOLDS:
+            raise ConfigError(f"{name}.{key}: unknown alert threshold")
+        if is_charger_threshold(key) != (kind == "charger"):
+            raise ConfigError(f"{name}.{key}: not a {kind} threshold")
+    return alerts
+
+
+def _check_shared_address(table: str, kind: str, cfg: DeviceConfig,
+                          others: list[Device]) -> None:
+    for other in others:
+        if other.config.address.upper() != cfg.address.upper():
+            continue
+        if other.kind == kind and other.config.unit == cfg.unit:
+            raise ConfigError(f"{table}: the same device as {other.name}")
+        if (cfg.enabled and other.config.enabled
+                and (cfg.keeps_connection or other.config.keeps_connection)):
+            raise ConfigError(f"{table}: shares its address with {other.name}, so neither "
+                              "may keep its connection open (hold_open)")
 
 
 def _devices(raw: dict[str, Any], control: ControlConfig,
@@ -223,9 +244,11 @@ def _devices(raw: dict[str, Any], control: ControlConfig,
     controllable = False
     for kind, name, table_name, table in tables:
         table = dict(table)
-        own_alerts = _alerts(f"{table_name}.alerts", table.pop("alerts", {}))
+        own_alerts = _own_alerts(f"{table_name}.alerts", table.pop("alerts", {}), kind)
         own_control = table.pop("control", {}) if kind == "battery" else {}
-        link = table.pop("battery", "") if kind == "charger" else ""
+        link = ""
+        if kind == "charger":
+            link = _check_type(f"{table_name}.battery", table.pop("battery", ""), "")
         cfg, driver = _driver_config(kind, table_name, table)
         effective = control
         if kind == "battery":
@@ -242,9 +265,7 @@ def _devices(raw: dict[str, Any], control: ControlConfig,
                 raise ConfigError(f"{table_name}.battery: there is no battery {link!r}")
         elif len(batteries) == 1:
             link = batteries[0]
-        for other in devices:
-            if other.kind == kind and _identity(other.config) == _identity(cfg):
-                raise ConfigError(f"{table_name}: the same device as {other.name}")
+        _check_shared_address(table_name, kind, cfg, devices)
         devices.append(Device(name, kind, cfg, effective, {**alerts, **own_alerts}, link))
     if control.allow_writes and not controllable:
         drivers = ", ".join(sorted({d.config.driver for d in devices if d.kind == "battery"}))
@@ -295,7 +316,7 @@ def _validate_control(name: str, control: ControlConfig) -> None:
     if control.write_failed_retry_max_s < control.write_failed_retry_s:
         raise ConfigError(
             f"{name}.write_failed_retry_max_s ({control.write_failed_retry_max_s}) must not "
-            f"be below control.write_failed_retry_s ({control.write_failed_retry_s})"
+            f"be below {name}.write_failed_retry_s ({control.write_failed_retry_s})"
         )
 
 

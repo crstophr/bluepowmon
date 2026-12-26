@@ -58,7 +58,7 @@ INTERNAL_ERROR_KEY = "internal_error"
 HEARTBEAT_S = 30
 EXTEND_S = 180
 STALL_MARGIN_S = 60
-DELIVERY_END_S = 60  # at shutdown, for the delivery round in progress
+DELIVERY_END_S = 60  # at shutdown, for the delivery round in progress and for the last one
 
 
 def _send_unix(addr: str, data: bytes) -> None:
@@ -137,6 +137,8 @@ class Service:
         self.stages = Stages()
         self._tasks: dict[str, asyncio.Task] = {}  # the loop of each device
         self._delivering: asyncio.Task | None = None
+        self._dispatcher = dispatcher
+        self._delivered_at = mono()  # when the last delivery round ended
         self._pruned_at: float | None = None
         self._deadman_at: float | None = None
         self._internal_sent_at: float | None = None  # internal_error active since/last repeat
@@ -230,7 +232,7 @@ class Service:
     async def run(self, stop: asyncio.Event) -> None:
         """Poll every device until stop is set. Polls and deliveries in progress go
         on; shutdown() waits for them."""
-        now = self._mono()
+        now = self._delivered_at = self._mono()
         for name, monitor in self.devices.items():
             monitor.progress_at = now
             self._tasks[name] = asyncio.create_task(monitor.loop(stop), name=f"poll {name}")
@@ -246,6 +248,7 @@ class Service:
         while not stop.is_set():
             self.delivery.wake.clear()
             await self.deliver()
+            self._delivered_at = self._mono()
             await wait_first(self._sleep(self._cfg.poll.interval_s), stop, self.delivery.wake)
 
     async def _heartbeat(self, stop: asyncio.Event) -> None:
@@ -272,14 +275,18 @@ class Service:
         return self._cfg.poll.interval_s + turns * shared * poll_s + STALL_MARGIN_S
 
     def _any_stalled(self) -> bool:
-        """A device loop that has ended or got stuck, which only a fault in this
-        program can cause. The watchdog then restarts the service."""
+        """A device loop or the delivery loop that has ended or got stuck, which
+        only a fault in this program can cause. The watchdog then restarts the service."""
         mono, limit = self._mono(), self.stall_after_s()
         stalled = frozenset(
             name for name, m in self.devices.items()
             if mono - m.progress_at > limit or (name in self._tasks and self._tasks[name].done()))
+        delivered = max(self._delivered_at, self._dispatcher.active_at)
+        if self._delivering is not None and (
+                self._delivering.done() or mono - delivered > limit):
+            stalled |= {"alert delivery"}
         if stalled and stalled != self._stalled:
-            log.error("not being polled: %s", ", ".join(sorted(stalled)))
+            log.error("not running: %s", ", ".join(sorted(stalled)))
         self._stalled = stalled
         return bool(stalled)
 
@@ -298,9 +305,10 @@ class Service:
                 await self._end({self._delivering}, DELIVERY_END_S)
             await self._each("close", [(m.name, m.close()) for m in self.devices.values()])
             with self.stages.stage("flush"):
-                await self.delivery.flush(self._mono())
+                await asyncio.wait_for(
+                    self.delivery.flush(self._mono()), DELIVERY_END_S)  # the rest is kept
             with self.stages.stage("close http"):
-                await self._http.aclose()
+                await asyncio.wait_for(self._http.aclose(), HTTP_TIMEOUT_S)
         finally:
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)

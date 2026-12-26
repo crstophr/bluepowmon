@@ -25,6 +25,7 @@ from bluepowmon.alerts import (
     AlertEvent,
     Context,
     Tier,
+    is_charger_threshold,
     rules_for,
 )
 from bluepowmon.config import Device, PollConfig
@@ -143,6 +144,7 @@ class DeviceMonitor(ABC):
         self.wake = asyncio.Event()  # set it to have the device polled now
         self.reading: Any = None  # last good reading...
         self.reading_at: float | None = None  # ...and the monotonic time it was obtained
+        self._stop: asyncio.Event | None = None  # set when the service is stopping
         self.polled = False  # the first poll has ended
         self.progress_at = rt.mono()  # when the loop last finished a poll
         self._started = rt.mono()
@@ -171,6 +173,7 @@ class DeviceMonitor(ABC):
             yield
 
     async def poll(self, stop: asyncio.Event | None = None) -> None:
+        self._stop = stop
         async with self.exclusive():
             if stop is not None and stop.is_set():
                 return  # stopped while waiting for a turn: leave the radio free
@@ -277,6 +280,8 @@ class DeviceMonitor(ABC):
     # --- settings copy --------------------------------------------------------
 
     def _settings_due(self) -> bool:
+        if self._stop is not None and self._stop.is_set():
+            return False  # a battery may be waiting for the radio to be made safe
         mono = self._rt.mono()
         if self._settings_at is not None and mono - self._settings_at < SETTINGS_REFRESH_S:
             return False
@@ -340,11 +345,21 @@ class ChargerMonitor(DeviceMonitor):
 
     def _make_engine(self) -> AlertEngine:
         for key in self.driver.alert_defaults:
-            if not key.startswith(("charger_", "voltage_mismatch")):
+            if not is_charger_threshold(key):
                 raise ValueError(f"the charger driver may not set alert threshold {key}")
         saved = self._load_state(self._state_key("alerts"))
         if saved is None and self.name == self.kind:
             saved = self._load_state("alerts")  # where it was before 2026-12-23
+        # until 2026-12-26 the battery's state held voltage_mismatch; its first poll
+        # drops it there, so this happens once
+        if (self.name == self.kind and self._battery is not None
+                and self._battery.name == self._battery.kind):
+            old = (self._load_state("alerts") or {}).get("active")
+            if isinstance(old, dict) and "voltage_mismatch" in old:
+                saved = saved or {}
+                active = saved.get("active")
+                saved["active"] = {**(active if isinstance(active, dict) else {}),
+                                   "voltage_mismatch": old["voltage_mismatch"]}
         return AlertEngine({**self.driver.alert_defaults, **self.device.alerts},
                            self._rt.urgent_repeat_s, saved=saved,
                            rules=rules_for(CHARGER_RULES, self.driver.alert_rules))
@@ -409,6 +424,9 @@ class BatteryMonitor(DeviceMonitor):
         self._awaiting: bool | None = None  # Charge MOS state sent, not yet reported
 
     def _make_engine(self) -> AlertEngine:
+        for key in self.driver.alert_defaults:
+            if is_charger_threshold(key):
+                raise ValueError(f"the battery driver may not set alert threshold {key}")
         return AlertEngine({**self.driver.alert_defaults, **self.device.alerts},
                            self._rt.urgent_repeat_s,
                            saved=self._load_state(self._state_key("alerts")),

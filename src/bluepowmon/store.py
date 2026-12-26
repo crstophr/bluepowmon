@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 # Every row of a reading carries the name of its device. The defaults are the names
 # that [battery] and [charger] have, and that all rows had before 2026-12-26; with
-# them the version before that can still write to the database.
+# them the version before that can still add and read readings, but not prune old ones.
 _TABLES = {
     "battery": """
         device TEXT NOT NULL DEFAULT 'battery', ts REAL NOT NULL,

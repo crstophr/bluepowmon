@@ -11,7 +11,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from bluepowmon import service
+from bluepowmon import notify, service
 from bluepowmon.alerts import Tier
 from bluepowmon.config import Config, ControlConfig, Device, NotifyConfig, PollConfig
 from bluepowmon.drivers import DeviceConfig, DriverError
@@ -478,7 +478,104 @@ async def test_watchdog_and_dead_man_stop_when_a_loop_is_stuck(
         await svc.shutdown()
 
     await fleet.vt.drive(body(), 5000)
-    assert "not being polled: b" in caplog.text
+    assert "not running: b" in caplog.text
+
+
+@pytest.mark.parametrize("ended", [False, True])
+async def test_watchdog_stops_when_alert_delivery_is_stuck(store, notified, caplog, ended):
+    fleet = Fleet(store)
+    fleet.battery("b")
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def stuck(stop):
+        if not ended:
+            await stop.wait()
+
+    svc._delivery_loop = stuck
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(60 if ended else svc.stall_after_s() + 60)
+        beats = notified.count("WATCHDOG=1")
+        await fleet.vt.sleep(600)
+        assert notified.count("WATCHDOG=1") == beats
+        stop.set()
+        await task
+        await svc.shutdown()
+
+    await fleet.vt.drive(body(), 5000)
+    assert "not running: alert delivery" in caplog.text
+
+
+async def test_a_send_that_never_ends_is_given_up(store, notified, monkeypatch):
+    monkeypatch.setattr(notify, "SEND_LIMIT_S", 0.01)
+    monkeypatch.setattr(service, "DELIVERY_END_S", 0.05)
+
+    class Stuck(Recorder):
+        async def send(self, event):
+            self.events.append(event)
+            await asyncio.Event().wait()
+
+    fleet = Fleet(store, notifier=Stuck())
+    fleet.battery("b", [bat(10)])
+    svc = fleet.build()
+
+    async def body():
+        for _ in range(3):
+            await fleet.vt.sleep(60)
+            await svc.poll_once()
+        await svc.shutdown()
+
+    await fleet.vt.drive(body(), 5000)
+    assert len(fleet.rec.events) >= 2  # tried, given up, tried again
+    assert store.outbox_count() >= 1  # and kept for the next start
+
+
+async def test_shutdown_does_not_wait_for_an_unbounded_flush(fleet, monkeypatch):
+    monkeypatch.setattr(service, "DELIVERY_END_S", 0.05)
+    b = fleet.battery("b", [bat(55, on=False)])
+    svc = fleet.build()
+
+    async def hang(mono):
+        await asyncio.Event().wait()
+
+    svc.delivery.flush = hang
+    async with asyncio.timeout(5):
+        await fleet.vt.drive(svc.shutdown())
+    assert b.closes == 1
+
+
+async def test_no_settings_copy_once_stopping(fleet):
+    c = fleet.charger("c")
+    monitor, stop, copies = fleet.build().devices["c"], asyncio.Event(), []
+
+    async def copy():
+        copies.append(1)
+        return []
+
+    monitor._copy_settings = copy
+
+    async def body():
+        poll = asyncio.create_task(monitor.poll(stop))
+        await fleet.vt.sleep(2)
+        stop.set()
+        await poll
+
+    await fleet.vt.drive(body())
+    assert c.reads == 1 and copies == []
+
+
+async def test_voltage_mismatch_moves_from_the_battery_state_once(store):
+    store.set_state("alerts", '{"active": {"voltage_mismatch": "warning"}, "notes": []}')
+    store.set_state("alerts_charger", '{"active": {}, "notes": []}')
+    cleared = []
+    for _ in range(2):  # the second start must not bring it back
+        fleet = Fleet(store)
+        fleet.battery("battery")
+        fleet.charger("charger", battery="battery")
+        await fleet.run(300)
+        cleared.append(sum(e.key == "voltage_mismatch" for e in fleet.rec.events))
+    assert cleared == [1, 0]
 
 
 async def test_hung_devices_are_not_mistaken_for_a_stuck_loop(store, notified):

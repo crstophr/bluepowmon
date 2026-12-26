@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -19,6 +20,9 @@ log = logging.getLogger(__name__)
 
 LATE_AFTER_S = 300
 HTTP_TIMEOUT_S = 10
+# On a whole send. httpx's limit is per read or write, so a server that answers in
+# drips could otherwise hold it up for ever.
+SEND_LIMIT_S = 30
 # ntfy answers these when the request itself is wrong; retrying cannot help.
 PERMANENT_STATUS = frozenset({400, 401, 403, 404, 413})
 
@@ -117,6 +121,7 @@ class Dispatcher:
         self._notifiers = notifiers
         self._wall = wall
         self._mono = mono
+        self.active_at = mono()  # when the last send ended
         # monotonic time a notifier last dropped an event for good
         self.last_drop_at: float | None = None
         # row id -> names of notifiers that already accepted it (memory only)
@@ -126,13 +131,16 @@ class Dispatcher:
         """One notifier's attempt. A permanent rejection counts as accepted
         (the event is dropped) and its time is recorded."""
         try:
-            return await n.send(event)
+            async with asyncio.timeout(SEND_LIMIT_S):
+                return await n.send(event)
         except PermanentRejection:
             self.last_drop_at = self._mono()
             return True
         except Exception as exc:
             log.warning("%s send failed: %r", n.name, exc)
             return False
+        finally:
+            self.active_at = self._mono()
 
     def _done(self, row_id: int) -> None:
         self._store.outbox_done(row_id)
@@ -192,7 +200,8 @@ class Dispatcher:
 
 async def deadman_ping(url: str, client: httpx.AsyncClient) -> bool:
     try:
-        resp = await client.get(url, timeout=HTTP_TIMEOUT_S)
+        async with asyncio.timeout(SEND_LIMIT_S):
+            resp = await client.get(url, timeout=HTTP_TIMEOUT_S)
     except Exception as exc:
         log.warning("dead-man ping failed: %r", exc)
         return False
