@@ -82,11 +82,14 @@ class ChargeController:
 
     def set_charging(self, value: str) -> None:
         """The charging option, "auto" | "on" | "off", from the next step. It only
-        changes the wanted state: every rule on sending still applies. Not part of
-        the snapshot, so the caller sets it again after a restart."""
+        changes the wanted state: every rule on sending still applies. A change
+        starts the send attempts afresh, so it is tried even after write_failed.
+        Not part of the snapshot, so the caller sets it again after a restart."""
         if value not in _CHARGING:
             raise ValueError(f"charging: must be one of {', '.join(_CHARGING)}, got {value!r}")
-        self._charging = value
+        if value != self._charging:
+            self._charging = value
+            self._reset_attempts()
 
     def __init__(
         self, cfg: ControlConfig, limits: ColdLimits, saved: dict[str, str] | None = None
@@ -203,8 +206,13 @@ class ChargeController:
         self, wall: float, mode: Mode | None, r: BatteryReading, events: list[str]
     ) -> None:
         cfg = self._cfg
-        # charging held off: the battery cannot get full, so none starts or runs
-        possible = mode is Mode.STORAGE and self._charging != "off"
+        # otherwise none starts, and a running one is cancelled
+        possible = (
+            mode is Mode.STORAGE
+            and self._charging != "off"
+            and cfg.calibration_days > 0
+            and cfg.shore_power_in_storage
+        )
         if self._calibrating:
             if r.soc >= 100 or any(classify_flag(p) == "over_voltage" for p in r.protections):
                 self._calibrating = False
@@ -235,12 +243,7 @@ class ChargeController:
             return
         if self._last_calibration is None or self._last_calibration > wall:
             self._last_calibration = wall  # unset, or the clock went back
-        if (
-            possible
-            and cfg.calibration_days > 0
-            and cfg.shore_power_in_storage
-            and wall - self._last_calibration >= cfg.calibration_days * 86400
-        ):
+        if possible and wall - self._last_calibration >= cfg.calibration_days * 86400:
             self._calibrating = True
             self._calibration_started = wall
             events.append("calibration_start")

@@ -24,7 +24,7 @@ CHANGES = {
     "mode": "storage", CHARGING: "off", "low_soc": 40, "high_soc": 70,
     "calibration_days": 0, "calibration_max_hours": 12, "shore_power_in_storage": False,
     "poll_interval_s": 30, "urgent_repeat_s": 600,
-    **{f"alert.{name}": round(value + 1, 3) for name, value in DEFAULT_THRESHOLDS.items()},
+    **{f"alert.{name}": round(value + 0.001, 3) for name, value in DEFAULT_THRESHOLDS.items()},
 }
 
 
@@ -48,10 +48,10 @@ def test_no_overrides_change_nothing():
 def test_text_values_become_the_config_types():
     cfg, charging = apply_overrides(BASE, {
         "low_soc": "40", "shore_power_in_storage": "off", "charging": "ON",
-        "alert.soc_low": "30"})
+        "alert.soc_low": "26"})
     assert cfg.control.low_soc == 40 and type(cfg.control.low_soc) is int
     assert cfg.control.shore_power_in_storage is False
-    assert cfg.alerts == {"soc_low": 30.0} and type(cfg.alerts["soc_low"]) is float
+    assert cfg.alerts == {"soc_low": 26.0} and type(cfg.alerts["soc_low"]) is float
     assert charging == "on"
 
 
@@ -97,10 +97,47 @@ def test_verify_interval_never_exceeds_the_poll_interval(interval, verify):
     assert cfg.poll == PollConfig(interval_s=interval, verify_interval_s=verify)
 
 
-def test_inverted_alert_pair_is_accepted_as_in_the_config_file():
-    # neither load_config nor AlertEngine refuses one
-    cfg, _ = apply_overrides(BASE, {"alert.soc_low": 30, "alert.soc_low_clear": 20})
-    assert cfg.alerts == {"soc_low": 30.0, "soc_low_clear": 20.0}
+@pytest.mark.parametrize("overrides, message", [
+    ({"alert.soc_low": 35}, "alert.soc_low 35 must not be above alert.soc_low_clear 28; "
+                            "change alert.soc_low_clear first"),
+    ({"alert.soc_low_clear": 20}, "alert.soc_low 25 must not be above alert.soc_low_clear 20; "
+                                  "change alert.soc_low first"),
+    ({"alert.temp_high": 40}, "alert.temp_high 40 must not be below alert.temp_high_clear 43; "
+                              "change alert.temp_high_clear first"),
+    ({"alert.soc_low": 35, "alert.soc_low_clear": 30},
+     "alert.soc_low 35 must not be above alert.soc_low_clear 30; change the other one first"),
+])
+def test_override_that_inverts_an_alert_pair_is_refused(overrides, message):
+    with pytest.raises(ValueError) as err:
+        apply_overrides(BASE, overrides)
+    assert str(err.value) == message
+
+
+def test_alert_pair_moves_when_the_clear_value_goes_first():
+    first = {"alert.soc_low_clear": 40}
+    apply_overrides(BASE, first)
+    both = {**first, "alert.soc_low": 35}
+    assert apply_overrides(BASE, both)[0].alerts == {"soc_low": 35.0, "soc_low_clear": 40.0}
+
+
+def test_equal_alert_pair_is_allowed():
+    apply_overrides(BASE, {"alert.soc_low": 28})
+    # equal by default: either order is fine
+    apply_overrides(BASE, {"alert.above_band": 70})
+    apply_overrides(BASE, {"alert.above_band": 60})
+
+
+def test_pair_inverted_in_the_config_file_is_left_alone_until_touched():
+    base = replace(BASE, alerts={"soc_low": 35.0})
+    assert apply_overrides(base, {"alert.temp_high": 46})[0].alerts["soc_low"] == 35.0
+    with pytest.raises(ValueError, match="soc_low"):
+        apply_overrides(base, {"alert.soc_low": 34})
+
+
+def test_charging_warning_says_when_off_ends():
+    warning = option_settings(BASE)[CHARGING].warning
+    assert "low_soc or 20%, whichever is higher" in warning
+    assert "Stopping the service" in warning
 
 
 # --- saved overrides ---------------------------------------------------------
@@ -117,6 +154,8 @@ def test_valid_overrides_keeps_the_good_entries(caplog):
 @pytest.mark.parametrize("saved", [
     {"low_soc": 70, "high_soc": 80}, {"high_soc": 80, "low_soc": 70},
     {"high_soc": 30, "low_soc": 20}, {"low_soc": 20, "high_soc": 30},
+    {"alert.soc_low": 35, "alert.soc_low_clear": 40},
+    {"alert.soc_low_clear": 12, "alert.soc_low": 10},
 ])
 def test_values_valid_only_together_are_kept_whatever_their_order(saved, caplog):
     assert valid_overrides(BASE, saved) == saved

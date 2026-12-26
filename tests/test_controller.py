@@ -924,3 +924,54 @@ def test_shutdown_command_ignores_the_override():
         c = forced(value)
         assert c.shutdown_command(reading(charge_on=False), 5) is Command.CHARGE_ON
         assert c.shutdown_command(reading(temp=-1.0, charge_on=False), 5) is Command.NONE
+
+
+@pytest.mark.parametrize("change", [{"calibration_days": 0}, {"shore_power_in_storage": False}])
+@pytest.mark.parametrize("restart", [False, True])
+def test_calibration_stops_when_it_is_disabled(change, restart):
+    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY), "storage_on": "0"})
+    assert step(c, 0, S, reading(soc=55, charge_on=True)).calibrating
+    if restart:
+        c = ctl(saved=c.snapshot(), **change)
+    else:
+        c.reconfigure(ControlConfig(**change))
+    d = step(c, 60, S, reading(soc=55, charge_on=True))
+    assert not d.calibrating and d.command is Command.CHARGE_OFF
+    assert d.events == ("charge_off_sent",)
+    # cancelled, not completed: it is still due once enabled again
+    c.reconfigure(ControlConfig())
+    assert "calibration_start" in step(c, 120, S, reading(soc=55, charge_on=False)).events
+
+
+def _off_write_failed():
+    """Charging "off" in travel mode, every attempt used up."""
+    c = forced("off", write_attempts=1)
+    r = reading(charge_on=True)
+    assert step(c, 0, T, r).command is Command.CHARGE_OFF
+    c.confirm_sent(0, Command.CHARGE_OFF, True)
+    assert step(c, 15, T, r).write_failed
+    return c, r
+
+
+def test_changed_charging_option_is_tried_again_after_write_failed():
+    c, r = _off_write_failed()
+    c.set_charging("auto")
+    c.set_charging("off")  # no step in between, so the wanted state never changed
+    d = step(c, 20, T, r)
+    assert d.command is Command.CHARGE_OFF and not d.write_failed
+
+
+def test_same_charging_option_again_keeps_write_failed():
+    c, r = _off_write_failed()
+    c.set_charging("off")
+    d = step(c, 20, T, r)
+    assert d.command is Command.NONE and d.write_failed
+
+
+def test_changing_the_charging_option_keeps_the_cold_latch():
+    c = ctl()
+    step(c, 0, T, reading(temp=-1.0, charge_on=True))
+    c.set_charging("off")
+    c.set_charging("on")
+    d = step(c, 60, T, reading(temp=1.0, charge_on=False))
+    assert d.command is Command.NONE and d.cold_blocked

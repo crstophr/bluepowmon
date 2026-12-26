@@ -23,8 +23,10 @@ _SETTINGS = (
     Setting(key="mode", title="Mode", kind="choice", choices=("storage", "travel")),
     Setting(
         key=CHARGING, title="Charging", kind="choice", choices=("auto", "on", "off"),
-        warning="off stops charging in either mode until it is changed or the state of charge "
-                "falls to low_soc; on charges in storage mode as in travel mode"),
+        warning="Off stops charging in either mode until it is changed, or until the state of "
+                "charge falls to low_soc or 20%, whichever is higher; it then returns to auto. "
+                "Stopping the service switches charging back on if the battery is warm enough. "
+                "On charges in storage mode as in travel mode"),
     Setting(key="low_soc", title="Storage mode: charge at or below", kind="number", unit="%",
             lo=0, hi=100, step=1),
     Setting(key="high_soc", title="Storage mode: stop charging at or above", kind="number",
@@ -75,6 +77,29 @@ def _parse(settings: Mapping[str, Setting], key: str, value: object) -> Value:
     return settings[key].parse(value)
 
 
+def _check_alert_pairs(
+    settings: Mapping[str, Setting], alerts: Mapping[str, float], touched: Mapping[str, Value]
+) -> None:
+    """Refuse an override that puts a raise value on the wrong side of its clear
+    value: the alert would raise and clear over and over. The defaults tell which
+    side is right. Pairs set only in the config file are the owner's business."""
+    for name, default in DEFAULT_THRESHOLDS.items():
+        clear = f"{name}_clear"
+        keys = _ALERT + name, _ALERT + clear
+        if clear not in DEFAULT_THRESHOLDS or not any(key in touched for key in keys):
+            continue
+        gap = default - DEFAULT_THRESHOLDS[clear]
+        values = [alerts.get(n, DEFAULT_THRESHOLDS[n]) for n in (name, clear)]
+        if gap * (values[0] - values[1]) >= 0:
+            continue
+        untouched = [key for key in keys if key not in touched]
+        raise_text, clear_text = (
+            f"{key} {settings[key].show(value)}" for key, value in zip(keys, values, strict=True))
+        raise ValueError(
+            f"{raise_text} must not be {'above' if gap < 0 else 'below'} {clear_text}; "
+            f"change {untouched[0] if untouched else 'the other one'} first")
+
+
 def apply_overrides(base: Config, overrides: Mapping[str, Value]) -> tuple[Config, str]:
     """The effective config and the charging option ("auto" | "on" | "off");
     ValueError names what is wrong."""
@@ -93,6 +118,7 @@ def apply_overrides(base: Config, overrides: Mapping[str, Value]) -> tuple[Confi
                                   for key, value in values.items() if key.startswith(_ALERT)}},
     )
     validate_config(cfg)
+    _check_alert_pairs(settings, cfg.alerts, values)
     return cfg, values.get(CHARGING, "auto")
 
 
@@ -116,8 +142,9 @@ def valid_overrides(base: Config, saved: object) -> dict[str, Value]:
         return left
     except ValueError:
         pass  # find out which ones
-    # Some values are valid only together (low_soc and high_soc both moved past
-    # the config's), so refused ones are tried again after a round that kept any.
+    # Some values are valid only together (low_soc and high_soc, or both halves of
+    # an alert pair, moved past the config's), so refused ones are tried again
+    # after a round that kept any.
     kept: dict[str, Value] = {}
     reasons: dict[str, ValueError] = {}
     progress = True
