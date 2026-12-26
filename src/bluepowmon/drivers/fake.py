@@ -71,6 +71,7 @@ class FakeBattery(_SettingWrites, BatteryDriver):
     alert_rules = WattcycleBattery.alert_rules
     describe_settings = WattcycleBattery.describe_settings
     settings = WattcycleBattery.settings
+    private_settings = WattcycleBattery.private_settings
     setting_values = WattcycleBattery.setting_values
     check_setting = WattcycleBattery.check_setting
 
@@ -154,6 +155,7 @@ class FakeCharger(_SettingWrites, ChargerDriver):
     describe_settings = RenogyCharger.describe_settings
     describe_live = RenogyCharger.describe_live
     settings = RenogyCharger.settings
+    private_settings = RenogyCharger.private_settings
     setting_values = RenogyCharger.setting_values
     check_setting = RenogyCharger.check_setting
 

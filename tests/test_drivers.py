@@ -205,7 +205,7 @@ def test_driver_with_settings_it_can_write_is_accepted(plugins):
 
 async def test_a_driver_has_no_settings_unless_it_says_so():
     driver = ExampleCharger(None, None)
-    assert driver.settings == () and driver.private_labels == frozenset()
+    assert driver.settings == () and driver.private_settings == frozenset()
     assert driver.setting_values({1: b"\x00"}) == {}
     assert driver.check_setting("x", 1, {}) is None
     with pytest.raises(DriverError, match="cannot write settings"):
