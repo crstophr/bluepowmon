@@ -133,6 +133,7 @@ class Fleet:
         self.store = store
         self.poll = PollConfig(max_parallel=max_parallel)
         self.notify = NotifyConfig(**notify)
+        self.control = ControlConfig()
         self.rec = notifier or Recorder()
         self.requests = []
         self.devices, self.drivers = [], {}
@@ -157,7 +158,8 @@ class Fleet:
             self.requests.append(request)
             return httpx.Response(200)
 
-        cfg = Config(devices=tuple(self.devices), poll=self.poll, notify=self.notify)
+        cfg = Config(devices=tuple(self.devices), poll=self.poll, notify=self.notify,
+                     control=self.control)
         self.svc = Service(
             cfg, self.drivers, self.store,
             Dispatcher(self.store, [self.rec], wall=self.vt.wall, mono=self.vt.mono),

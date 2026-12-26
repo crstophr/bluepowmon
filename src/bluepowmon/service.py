@@ -10,26 +10,31 @@ thread only.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
 import socket
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping
-from typing import cast
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from dataclasses import replace
+from typing import Any, cast
 
 import httpx
 
 from bluepowmon.alerts import AlertEvent, Tier
-from bluepowmon.config import Config
+from bluepowmon.config import Config, Device
 from bluepowmon.delivery import Delivery
 from bluepowmon.drivers import BatteryDriver, ChargerDriver, Driver
 from bluepowmon.monitor import (
     DRIVER_TIMEOUT_S,
+    OP_DRIVER_CALLS,
+    OP_SETTLE_S,
     POLL_CALLS,
     BatteryMonitor,
     ChargerMonitor,
+    DeviceBusy,
     DeviceMonitor,
     Runtime,
     Stages,
@@ -43,7 +48,16 @@ from bluepowmon.notify import (
     NtfyNotifier,
     deadman_ping,
 )
+from bluepowmon.options import (
+    CHARGING,
+    apply_device,
+    apply_service,
+    device_settings,
+    service_settings,
+    valid_overrides,
+)
 from bluepowmon.radio import Radio
+from bluepowmon.settings import Value
 from bluepowmon.store import Store
 
 log = logging.getLogger(__name__)
@@ -58,7 +72,11 @@ INTERNAL_ERROR_KEY = "internal_error"
 HEARTBEAT_S = 30
 EXTEND_S = 180
 STALL_MARGIN_S = 60
+OP_END_MARGIN_S = 10  # at shutdown, for what an operation does besides driver calls
 DELIVERY_END_S = 60  # at shutdown, for the delivery round in progress and for the last one
+
+SERVICE = "service"  # target of the options that belong to no device
+OPTIONS_KEY = "options"  # state key: {target: {option: value}}
 
 
 def _send_unix(addr: str, data: bytes) -> None:
@@ -99,6 +117,10 @@ def build_dispatcher(
     return Dispatcher(store, notifiers, wall=wall, mono=mono)
 
 
+def _controllable(driver: Driver) -> bool:
+    return isinstance(driver, BatteryDriver) and driver.controls_charge
+
+
 class Service:
     def __init__(
         self,
@@ -113,29 +135,49 @@ class Service:
         driver_timeout_s: float = DRIVER_TIMEOUT_S,
     ) -> None:
         """drivers: one per enabled device, by device name."""
-        self._cfg = cfg
+        self._file = cfg  # as in the config file; options are always applied to this
         self._store = store
         self._mono = mono
         self._wall = wall
         self._sleep = sleep
         self._http = http or httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
-        self.delivery = Delivery(dispatcher, mono)
+        saved = self._load_options()
+        self._options = valid_overrides(cfg, saved.pop(SERVICE, None))
+        options = {d.name: self._usable(d, drivers[d.name], saved.pop(d.name, None))
+                   for d in cfg.devices if d.config.enabled and d.name in drivers}
+        for target, values in {SERVICE: self._options, **options}.items():
+            if values:
+                log.info("%s: options changed from the config file: %s", target, values)
+        # those of devices that may come back
+        self._unused_options = saved
+        if saved:
+            log.warning("saved options kept but not used, no such device enabled: %s",
+                        ", ".join(sorted(saved)))
+        # the config in force: the file with all options applied
+        self.config = cfg = replace(
+            apply_service(cfg, self._options) if self._options else cfg,
+            devices=tuple(self._effective(d, drivers[d.name], options[d.name])
+                          if options.get(d.name) else d for d in cfg.devices))
+        self.delivery = Delivery(dispatcher, store, mono)
         self._rt = Runtime(
             store=store, post=self.delivery.post, radio=Radio(cfg.poll.max_parallel),
             poll=cfg.poll, urgent_repeat_s=cfg.notify.urgent_repeat_s, mono=mono, wall=wall,
-            sleep=sleep, driver_timeout_s=driver_timeout_s)
+            sleep=sleep, driver_timeout_s=driver_timeout_s, save_options=self._save_options)
         # every enabled device by name, batteries first
         self.devices: dict[str, DeviceMonitor] = {}
         batteries, chargers = cfg.enabled("battery"), cfg.enabled("charger")
         for d in batteries:
             self.devices[d.name] = BatteryMonitor(
-                d, cast(BatteryDriver, drivers[d.name]), self._rt, len(batteries) > 1)
+                d, cast(BatteryDriver, drivers[d.name]), self._rt, len(batteries) > 1,
+                options=options[d.name])
         for d in chargers:
             self.devices[d.name] = ChargerMonitor(
                 d, cast(ChargerDriver, drivers[d.name]), self._rt, len(chargers) > 1,
-                battery=cast("BatteryMonitor | None", self.devices.get(d.battery)))
+                battery=cast("BatteryMonitor | None", self.devices.get(d.battery)),
+                options=options[d.name], allow_writes=cfg.control.allow_writes)
         self.stages = Stages()
         self._tasks: dict[str, asyncio.Task] = {}  # the loop of each device
+        self._operations: set[asyncio.Task] = set()  # see run_operation
         self._delivering: asyncio.Task | None = None
         self._dispatcher = dispatcher
         self._delivered_at = mono()  # when the last delivery round ended
@@ -152,6 +194,123 @@ class Service:
     def chargers(self) -> list[ChargerMonitor]:
         return [m for m in self.devices.values() if isinstance(m, ChargerMonitor)]
 
+    # --- options -----------------------------------------------------------------
+
+    def _load_options(self) -> dict[str, Any]:
+        """The saved overrides, unchecked. Without them the service still starts."""
+        try:
+            saved = json.loads(self._store.get_state(OPTIONS_KEY) or "{}")
+        except Exception as exc:
+            log.warning("saved options ignored, cannot be read: %r", exc)
+            return {}
+        if not isinstance(saved, dict):
+            log.warning("saved options ignored: expected a table")
+            return {}
+        return saved
+
+    @staticmethod
+    def _usable(device: Device, driver: Driver, saved: object) -> dict[str, Value]:
+        """The saved overrides of a device that hold on the present config file."""
+        options = valid_overrides(device, saved, _controllable(driver),
+                                  alert_defaults=driver.alert_defaults)
+        if CHARGING in options and not device.control.allow_writes:
+            log.warning("%s: saved option %s ignored: allow_writes is false",
+                        device.name, CHARGING)
+            del options[CHARGING]
+        return options
+
+    @staticmethod
+    def _effective(device: Device, driver: Driver, options: Mapping[str, Value]) -> Device:
+        return apply_device(device, options, _controllable(driver),
+                            alert_defaults=driver.alert_defaults)[0]
+
+    def option_overrides(self) -> dict[str, dict[str, Value]]:
+        """The overrides in force, by target; targets without any are left out.
+        ``charging`` is only there when it is not "auto"."""
+        found = {SERVICE: self._options, **{m.name: m.options for m in self.devices.values()}}
+        return {target: dict(options) for target, options in found.items() if options}
+
+    def _save_options(self, changed: Mapping[str, dict[str, Value]] | None = None) -> None:
+        """Save the overrides in force, with ``changed`` in place of a target's own."""
+        options = {**self._unused_options, **self.option_overrides(), **(changed or {})}
+        self._store.set_state(OPTIONS_KEY, json.dumps({t: o for t, o in options.items() if o}))
+
+    def set_option(self, target: str, key: str, value: Value | None) -> None:
+        """Change an option of the service or of a device; None goes back to the
+        config file. ValueError says why a change is refused. That and a database
+        error, which is passed on, leave everything as it was."""
+        monitor = self.devices.get(target)
+        if target == SERVICE:
+            settings, options = service_settings(), dict(self._options)
+        elif monitor is not None:
+            settings = device_settings(monitor.device, _controllable(monitor.driver))
+            options = dict(monitor.options)
+        else:
+            raise ValueError(f"no enabled device is called {target!r}")
+        setting = next((s for s in settings if s.key == key), None)
+        if setting is None:
+            raise ValueError(f"unknown option: {key}")
+        options.pop(key, None)
+        if value is not None:
+            value = setting.parse(value)
+            if key != CHARGING:
+                options[key] = value
+            elif value != "auto":  # auto is what applies without an override
+                if monitor is None or not monitor.allow_writes:
+                    raise ValueError("charging: has no effect while allow_writes is false; "
+                                     "the owner sets that in the config file")
+                options[key] = value
+        if monitor is None:
+            cfg = replace(apply_service(self._file, options), devices=self.config.devices)
+        else:
+            file = next(d for d in self._file.devices if d.name == target)
+            device = self._effective(file, monitor.driver, options)
+            cfg = replace(self.config, devices=tuple(
+                device if d.name == target else d for d in self.config.devices))
+        self._save_options({target: options})
+        # nothing below can fail
+        self.config = cfg
+        if monitor is None:
+            self._options = options
+            self._rt.poll = cfg.poll
+            self._rt.urgent_repeat_s = cfg.notify.urgent_repeat_s
+            for m in self.devices.values():
+                m.reconfigure(m.device, m.options)
+                m.wake.set()  # it may be sleeping for the old interval
+        else:
+            monitor.reconfigure(device, options)
+            monitor.wake.set()
+        log.info("%s: option %s: %s", target, key, "removed" if value is None else value)
+
+    # --- for the control API -------------------------------------------------------
+
+    @property
+    def stopping(self) -> bool:
+        return self._rt.stop.is_set()
+
+    def post(self, event: AlertEvent) -> None:
+        """Queue an event for delivery and add it to the history. Never raises."""
+        self.delivery.post([event])
+
+    def run_operation(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
+        """Run work on a device to its end, whatever happens to the caller:
+        shutdown() waits for it, and nothing here cancels it. Await the task through
+        asyncio.shield. DeviceBusy if the service is stopping."""
+        if self.stopping:
+            coro.close()
+            raise DeviceBusy("the service is stopping")
+        task = asyncio.create_task(coro)
+        self._operations.add(task)
+        task.add_done_callback(self._operations.discard)
+        return task
+
+    def snapshot(self) -> dict[str, object]:
+        """The state of every enabled device by name, as DeviceMonitor.status gives
+        it. Readings are complete: raw data in their details is not for outside."""
+        return {name: m.status() for name, m in self.devices.items()}
+
+    # --- polling -------------------------------------------------------------------
+
     async def poll_once(self) -> None:
         """Every device once, one after the other, then one delivery round
         (run() does all of this in parallel)."""
@@ -167,7 +326,7 @@ class Service:
         with self.stages.stage("prune"):
             if self._pruned_at is None or mono - self._pruned_at >= PRUNE_EVERY_S:
                 self._pruned_at = mono
-                self._store.prune(wall, keep_days=self._cfg.keep_days)
+                self._store.prune(wall, keep_days=self.config.keep_days)
         self.delivery.start_round()
         with self.stages.stage("enqueue"):
             await self.delivery.push()
@@ -206,7 +365,7 @@ class Service:
                               kind="cleared", message="Cleared: internal error")
         if self._internal_sent_at is None:
             kind = "raised"
-        elif mono - self._internal_sent_at >= self._cfg.notify.urgent_repeat_s:
+        elif mono - self._internal_sent_at >= self.config.notify.urgent_repeat_s:
             kind = "repeat"
         else:
             return None
@@ -216,7 +375,7 @@ class Service:
                           message=f"Internal error in {name}: {error!r}")
 
     async def _deadman(self, mono: float) -> None:
-        cfg = self._cfg.notify
+        cfg = self.config.notify
         if not cfg.deadman_url or self._any_stalled():
             return  # stalled: silence is the alarm
         if self._deadman_at is not None and mono - self._deadman_at < cfg.deadman_interval_s:
@@ -232,6 +391,7 @@ class Service:
     async def run(self, stop: asyncio.Event) -> None:
         """Poll every device until stop is set. Polls and deliveries in progress go
         on; shutdown() waits for them."""
+        self._rt.stop = stop
         now = self._delivered_at = self._mono()
         for name, monitor in self.devices.items():
             monitor.progress_at = now
@@ -249,7 +409,7 @@ class Service:
             self.delivery.wake.clear()
             await self.deliver()
             self._delivered_at = self._mono()
-            await wait_first(self._sleep(self._cfg.poll.interval_s), stop, self.delivery.wake)
+            await wait_first(self._sleep(self.config.poll.interval_s), stop, self.delivery.wake)
 
     async def _heartbeat(self, stop: asyncio.Event) -> None:
         ready = False
@@ -266,13 +426,18 @@ class Service:
     def stall_after_s(self) -> float:
         """Longest time between two finished polls of a device when everything
         that can hang does: the interval, the wait for a turn on the radio behind
-        all other devices, and its own poll."""
+        all other devices, and its own poll. Each device can have an operation
+        besides its poll."""
         monitors = self.devices.values()
-        turns = math.ceil(len(self.devices) / self._cfg.poll.max_parallel)
+        turns = math.ceil(len(self.devices) / self.config.poll.max_parallel)
         shared = max(Counter(m.device.config.address.upper() for m in monitors).values(),
                      default=1)
-        poll_s = POLL_CALLS * self._rt.driver_timeout_s
-        return self._cfg.poll.interval_s + turns * shared * poll_s + STALL_MARGIN_S
+        turn_s = POLL_CALLS * self._rt.driver_timeout_s + self._operation_s()
+        return self.config.poll.interval_s + turns * shared * turn_s + STALL_MARGIN_S
+
+    def _operation_s(self) -> float:
+        """The longest operation once it has the device."""
+        return OP_DRIVER_CALLS * self._rt.driver_timeout_s + OP_SETTLE_S
 
     def _any_stalled(self) -> bool:
         """A device loop or the delivery loop that has ended or got stuck, which
@@ -294,12 +459,16 @@ class Service:
 
     async def shutdown(self) -> None:
         """Charge on for every battery that is warm (honours allow_writes), then
-        end the chargers, deliver what is queued and close everything."""
+        end the chargers, deliver what is queued and close everything. An operation
+        in progress ends first, one that waits for its turn is dropped."""
+        self._rt.stop.set()
         beat = asyncio.create_task(self._stopping_heartbeat())
         try:
-            # all batteries at once, each after its own poll in progress
+            # all batteries at once, each after its own poll or operation in progress
             await self._each("shutdown", [(b.name, b.shutdown()) for b in self.batteries])
-            # the batteries are safe first; only then wait for the chargers
+            # the batteries are safe first; only then wait for the chargers, and for
+            # what operations still have to record
+            await self._end_operations()
             await self._end(set(self._tasks.values()), 2 * self._rt.driver_timeout_s)
             if self._delivering is not None:
                 await self._end({self._delivering}, DELIVERY_END_S)
@@ -333,6 +502,15 @@ class Service:
             task.cancel()
         if running:
             await asyncio.wait(running, timeout=1.0)
+
+    async def _end_operations(self) -> None:
+        """Wait for them, but never cancel one: it may be writing to a device."""
+        if not self._operations:
+            return
+        _, running = await asyncio.wait(
+            self._operations, timeout=self._operation_s() + OP_END_MARGIN_S)
+        if running:
+            log.error("%d operation(s) did not end; stopping without them", len(running))
 
     async def _stopping_heartbeat(self) -> None:
         """Keep systemd from killing the service before the last battery is safe.

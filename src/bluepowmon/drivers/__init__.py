@@ -154,7 +154,7 @@ class ChargerDriver(Driver):
         """Raises DriverError."""
 
 
-_TRIP_RANGE_C = (-30.0, 10.0)  # plausible charge low-temperature trip values
+COLD_TRIP_RANGE_C = (-30.0, 10.0)  # plausible charge low-temperature trip values
 _MAX_RECOVER_GAP_C = 10.0  # recover is at most this far above trip
 
 
@@ -162,7 +162,7 @@ def check_cold_limits(limits: ColdLimits) -> ColdLimits:
     """Return the limits, or raise DriverError if they are implausible: wrong
     values (or NaN, which compares false) would silently disable the cold rule."""
     trip_c, recover_c = limits.trip_c, limits.recover_c
-    if not _TRIP_RANGE_C[0] <= trip_c <= _TRIP_RANGE_C[1]:
+    if not COLD_TRIP_RANGE_C[0] <= trip_c <= COLD_TRIP_RANGE_C[1]:
         raise DriverError(f"implausible charge low-temperature trip {trip_c:.1f} C")
     if not trip_c <= recover_c <= trip_c + _MAX_RECOVER_GAP_C:
         raise DriverError(

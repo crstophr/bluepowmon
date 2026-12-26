@@ -2,7 +2,7 @@
 
 Device monitors only ``post`` events, which touches the database but never the
 network. The service's delivery loop does the sending, so a slow or dead network
-holds up no device.
+holds up no device. Posting also adds each event to the history of past events.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.notify import Dispatcher
+from bluepowmon.store import Store
 
 log = logging.getLogger(__name__)
 
@@ -23,9 +24,11 @@ DIRECT_SENDS_PER_ROUND = 1
 
 class Delivery:
     def __init__(
-        self, dispatcher: Dispatcher, mono: Callable[[], float] = time.monotonic
+        self, dispatcher: Dispatcher, store: Store,
+        mono: Callable[[], float] = time.monotonic,
     ) -> None:
         self._dispatcher = dispatcher
+        self._store = store
         self._mono = mono
         self.wake = asyncio.Event()  # set when there is something to deliver
         self._unqueued: list[AlertEvent] = []  # events whose enqueue failed, oldest first
@@ -44,6 +47,11 @@ class Delivery:
         except Exception:
             log.warning("outbox not writable; alerts are held in memory", exc_info=True)
         self.wake.set()
+        for e in events:  # after queueing: the history matters less than the alert
+            try:
+                self._store.add_event(e.wall, e.device, e.key, e.tier.value, e.kind, e.message)
+            except Exception:
+                log.warning("event %s not added to the history", e.key, exc_info=True)
 
     def _queue_held(self) -> None:
         """Move the held events to the outbox, oldest first, one at a time."""

@@ -353,12 +353,12 @@ class Store:
         return None if row is None else row[0]
 
     def set_state(self, key: str, value: str) -> None:
-        self._db.execute(
-            "INSERT INTO state (key, value) VALUES (?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-        self._db.commit()
+        with self._db:  # a value whose commit failed must not be kept by a later one
+            self._db.execute(
+                "INSERT INTO state (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
 
     # --- outbox -----------------------------------------------------------
 

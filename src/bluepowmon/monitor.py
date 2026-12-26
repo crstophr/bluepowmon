@@ -15,7 +15,7 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
 from bluepowmon.alerts import (
@@ -31,6 +31,7 @@ from bluepowmon.alerts import (
 from bluepowmon.config import Device, PollConfig
 from bluepowmon.controller import TEMP_RANGE_C, ChargeController, Command, Decision, Mode
 from bluepowmon.drivers import (
+    COLD_TRIP_RANGE_C,
     BatteryDriver,
     ChargerDriver,
     Driver,
@@ -38,8 +39,10 @@ from bluepowmon.drivers import (
     WriteRejected,
     check_cold_limits,
 )
+from bluepowmon.options import CHARGING
 from bluepowmon.radio import Radio
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
+from bluepowmon.settings import Value
 from bluepowmon.store import Store
 
 log = logging.getLogger(__name__)
@@ -56,6 +59,12 @@ SHUTDOWN_RETRY_S = 5.0  # ...this far apart
 DRIVER_TIMEOUT_S = 45.0
 # Driver calls in the longest poll: cold limits, reading, one write, settings.
 POLL_CALLS = 4
+# The longest operation (DeviceMonitor.operation): read, write, wait, read back.
+OP_DRIVER_CALLS = 3
+OP_SETTLE_S = 3.0
+OP_WAIT_S = 60.0  # an operation that has not got its turn by then is refused
+# Charging option "off" returns to "auto" at low_soc or this, whichever is higher.
+CHARGING_OFF_MIN_SOC = 20
 # The "SOC 24 h ago" comparison only uses a reading within this long of the
 # 24 h mark, so a gap in the data (service off, battery unreachable) is not
 # read as a fall in charge.
@@ -72,6 +81,10 @@ NO_DECISION = Decision(
 # false, so no "expected cold charge" note is issued; the controller is not
 # stepped at all until real limits are known.
 UNKNOWN_LIMITS = ColdLimits(trip_c=math.nan, recover_c=math.nan)
+
+
+class DeviceBusy(Exception):
+    """An operation did not get the device; nothing was sent."""
 
 
 def _discard_result(task: asyncio.Future) -> None:
@@ -126,22 +139,34 @@ class Runtime:
     wall: Callable[[], float]
     sleep: Callable[[float], Awaitable[None]]
     driver_timeout_s: float = DRIVER_TIMEOUT_S
+    save_options: Callable[[], None] = lambda: None  # write all present overrides
+    # set when the service is stopping: no operation starts any more
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class DeviceMonitor(ABC):
-    def __init__(self, device: Device, driver: Driver, rt: Runtime, labelled: bool) -> None:
-        """labelled: put the device's name in front of its alert messages."""
+    allow_writes: bool  # whether anything at all may be written to the device
+
+    def __init__(self, device: Device, driver: Driver, rt: Runtime, labelled: bool,
+                 options: dict[str, Value] | None = None) -> None:
+        """labelled: put the device's name in front of its alert messages.
+        options: the overrides that ``device`` already contains."""
         self.device = device
+        self.options: dict[str, Value] = options or {}
         self.name = device.name
         self.kind = device.kind
         self.driver = driver
         self._rt = rt
         self._label = f"{device.name}: " if labelled else ""
         self.stages = Stages(device.name if labelled else "")
-        # held for a whole poll; take it (exclusive) for anything else that talks
-        # to the device
+        # held for a whole poll; anything else that talks to the device takes it
+        # through operation()
         self.lock = asyncio.Lock()
+        self._operating = False  # an operation holds the device or waits for it
         self.wake = asyncio.Event()  # set it to have the device polled now
+        self._poll_waiters: list[asyncio.Future[bool]] = []  # answered by the next poll
+        self._good_reads = 0
+        self.last_poll_ok: bool | None = None  # it gave a reading; None = not polled yet
         self.reading: Any = None  # last good reading...
         self.reading_at: float | None = None  # ...and the monotonic time it was obtained
         self._stop: asyncio.Event | None = None  # set when the service is stopping
@@ -160,6 +185,22 @@ class DeviceMonitor(ABC):
     def _make_engine(self) -> AlertEngine:
         """Raises ValueError for an unknown threshold or rule: fail at startup."""
 
+    def _thresholds(self) -> dict[str, float]:
+        return {**self.driver.alert_defaults, **self.device.alerts}
+
+    def reconfigure(self, device: Device, options: dict[str, Value]) -> None:
+        """Use changed options: ``device`` with the overrides ``options`` applied.
+        Also called when only the shared urgent_repeat_s has changed."""
+        self.device, self.options = device, options
+        self.engine.reconfigure(self._thresholds(), self._rt.urgent_repeat_s)
+
+    def status(self) -> dict[str, object]:
+        return {
+            "kind": self.kind, "reading": self.reading, "age_s": self.age(self._rt.mono()),
+            "last_poll_ok": self.last_poll_ok, "alerts": self.engine.active(),
+            "allow_writes": self.allow_writes,
+        }
+
     @abstractmethod
     async def _poll(self) -> None:
         """One poll, with the device and a radio slot held."""
@@ -172,13 +213,74 @@ class DeviceMonitor(ABC):
         async with self.lock, self._rt.radio.slot(self.device.config.address):
             yield
 
+    @property
+    def _stopping(self) -> bool:
+        return self._rt.stop.is_set() or (self._stop is not None and self._stop.is_set())
+
+    @contextlib.asynccontextmanager
+    async def operation(self) -> AsyncIterator[None]:
+        """exclusive() for work from outside, of at most OP_DRIVER_CALLS driver
+        calls (made with ``call``) and OP_SETTLE_S of waiting. DeviceBusy if there is
+        another operation already, no turn came within OP_WAIT_S, or the service is
+        stopping: then the batteries need the radio."""
+        if self._stopping:
+            raise DeviceBusy(f"{self.name}: the service is stopping")
+        if self._operating:
+            raise DeviceBusy(f"{self.name} is busy with another operation")
+        self._operating = True
+        try:
+            async with contextlib.AsyncExitStack() as held:
+                try:
+                    async with asyncio.timeout(OP_WAIT_S):
+                        await held.enter_async_context(self.exclusive())
+                except TimeoutError:
+                    raise DeviceBusy(
+                        f"{self.name} was not free within {OP_WAIT_S:g} s") from None
+                if self._stopping:
+                    raise DeviceBusy(f"{self.name}: the service is stopping")
+                yield
+        finally:
+            self._operating = False
+
+    async def call(self, awaitable: Awaitable[T]) -> T:
+        """A driver call within operation(), with the usual time limit."""
+        return await self._bounded(awaitable)
+
+    async def request_poll(self, timeout_s: float = 100.0) -> bool:
+        """Have the device polled now and wait for a poll that began after this
+        call. True if it gave a new reading. Needs the loop to be running."""
+        if self._stopping:
+            return False
+        answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._poll_waiters.append(answer)
+        self.wake.set()
+        try:
+            done, _ = await asyncio.wait({answer}, timeout=timeout_s)
+        finally:
+            if answer in self._poll_waiters:
+                self._poll_waiters.remove(answer)
+        return bool(done) and answer.result()
+
+    @staticmethod
+    def _answer(waiters: list[asyncio.Future[bool]], ok: bool) -> None:
+        for w in waiters:
+            if not w.done():
+                w.set_result(ok)
+
     async def poll(self, stop: asyncio.Event | None = None) -> None:
         self._stop = stop
         async with self.exclusive():
-            if stop is not None and stop.is_set():
+            if self._stopping:
                 return  # stopped while waiting for a turn: leave the radio free
-            with self.stages.stage("poll"):
-                await self._poll()
+            self.wake.clear()  # this poll serves everyone who asked until now...
+            waiters, self._poll_waiters = self._poll_waiters, []  # ...and nobody later
+            before = self._good_reads
+            try:
+                with self.stages.stage("poll"):
+                    await self._poll()
+            finally:
+                self.last_poll_ok = self._good_reads > before
+                self._answer(waiters, self.last_poll_ok)
         self.polled = True
         self.progress_at = self._rt.mono()
 
@@ -187,12 +289,14 @@ class DeviceMonitor(ABC):
         return self._rt.poll.interval_s
 
     async def loop(self, stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            started = self._rt.mono()
-            self.wake.clear()
-            await self.poll(stop)
-            delay = max(0.0, self.interval_s - (self._rt.mono() - started))
-            await wait_first(self._rt.sleep(delay), stop, self.wake)
+        try:
+            while not stop.is_set():
+                started = self._rt.mono()
+                await self.poll(stop)
+                delay = max(0.0, self.interval_s - (self._rt.mono() - started))
+                await wait_first(self._rt.sleep(delay), stop, self.wake)
+        finally:
+            self._answer(self._poll_waiters, False)  # no poll will come
 
     def age(self, mono: float) -> float | None:
         """Seconds since the last good reading; None if there was none."""
@@ -214,6 +318,7 @@ class DeviceMonitor(ABC):
             log.exception("%s read failed", self.name)
             return None
         self.reading, self.reading_at = r, self._rt.mono()
+        self._good_reads += 1
         return r
 
     def _post(self, events: list[AlertEvent]) -> None:
@@ -280,7 +385,7 @@ class DeviceMonitor(ABC):
     # --- settings copy --------------------------------------------------------
 
     def _settings_due(self) -> bool:
-        if self._stop is not None and self._stop.is_set():
+        if self._stopping:
             return False  # a battery may be waiting for the radio to be made safe
         mono = self._rt.mono()
         if self._settings_at is not None and mono - self._settings_at < SETTINGS_REFRESH_S:
@@ -338,10 +443,12 @@ class ChargerMonitor(DeviceMonitor):
     reading: ChargerReading | None
 
     def __init__(self, device: Device, driver: ChargerDriver, rt: Runtime, labelled: bool,
-                 battery: BatteryMonitor | None = None) -> None:
+                 battery: BatteryMonitor | None = None,
+                 options: dict[str, Value] | None = None, allow_writes: bool = False) -> None:
         self._battery = battery  # the one it charges, for comparing voltages
         self._battery_used_at: float | None = None  # its last reading already compared
-        super().__init__(device, driver, rt, labelled)
+        self.allow_writes = allow_writes  # that of [control]: a charger has none of its own
+        super().__init__(device, driver, rt, labelled, options)
 
     def _make_engine(self) -> AlertEngine:
         for key in self.driver.alert_defaults:
@@ -360,8 +467,7 @@ class ChargerMonitor(DeviceMonitor):
                 active = saved.get("active")
                 saved["active"] = {**(active if isinstance(active, dict) else {}),
                                    "voltage_mismatch": old["voltage_mismatch"]}
-        return AlertEngine({**self.driver.alert_defaults, **self.device.alerts},
-                           self._rt.urgent_repeat_s, saved=saved,
+        return AlertEngine(self._thresholds(), self._rt.urgent_repeat_s, saved=saved,
                            rules=rules_for(CHARGER_RULES, self.driver.alert_rules))
 
     async def _poll(self) -> None:
@@ -403,8 +509,8 @@ class BatteryMonitor(DeviceMonitor):
     reading: BatteryReading | None
 
     def __init__(self, device: Device, driver: BatteryDriver, rt: Runtime,
-                 labelled: bool) -> None:
-        super().__init__(device, driver, rt, labelled)
+                 labelled: bool, options: dict[str, Value] | None = None) -> None:
+        super().__init__(device, driver, rt, labelled, options)
         self.control = device.control
         self.mode = Mode(device.control.mode)
         # best full capacity seen: loaded once, then raised by each new reading
@@ -422,13 +528,40 @@ class BatteryMonitor(DeviceMonitor):
         self._pre_command = False  # last reading predates a successful send
         self.decision: Decision | None = None  # last real controller decision
         self._awaiting: bool | None = None  # Charge MOS state sent, not yet reported
+        # discharge was switched off on purpose: no alert about it until a reading
+        # shows it on again. Set it before the write.
+        self.discharge_off_requested = False
+        self._options_unsaved = False  # the return to "auto" is not in the database yet
+
+    @property
+    def allow_writes(self) -> bool:  # type: ignore[override]
+        return self.control.allow_writes
+
+    @property
+    def charging(self) -> str:
+        """The charging option: "auto" | "on" | "off"."""
+        return str(self.options.get(CHARGING, "auto"))
+
+    def reconfigure(self, device: Device, options: dict[str, Value]) -> None:
+        super().reconfigure(device, options)
+        self.control = device.control
+        self.mode = Mode(device.control.mode)
+        if self.controller is not None:
+            self.controller.reconfigure(self.control)
+            self.controller.set_charging(self.charging)
+
+    def status(self) -> dict[str, object]:
+        return {
+            **super().status(), "limits": self.limits,
+            "decision": None if self.decision is None else self._masked(self.decision),
+            "mode": self.mode.value, "charging": self.charging,
+        }
 
     def _make_engine(self) -> AlertEngine:
         for key in self.driver.alert_defaults:
             if is_charger_threshold(key):
                 raise ValueError(f"the battery driver may not set alert threshold {key}")
-        return AlertEngine({**self.driver.alert_defaults, **self.device.alerts},
-                           self._rt.urgent_repeat_s,
+        return AlertEngine(self._thresholds(), self._rt.urgent_repeat_s,
                            saved=self._load_state(self._state_key("alerts")),
                            rules=rules_for(BATTERY_RULES, self.driver.alert_rules))
 
@@ -449,6 +582,10 @@ class BatteryMonitor(DeviceMonitor):
         with self.stages.stage("store"):
             if new is not None:
                 self._rt.store.add_battery(self.name, new)
+        if new is not None:
+            self._end_charging_off(new.soc)
+        if self._options_unsaved:
+            self._save_options()
 
         decision = self._held_decision()
         with self.stages.stage("controller"):
@@ -483,7 +620,31 @@ class BatteryMonitor(DeviceMonitor):
             self._max_full_ah = r.full_ah
         if self._awaiting is not None and r.charge_mos_on == self._awaiting:
             self._awaiting = None  # confirmed
+        if r.discharge_mos_on:
+            self.discharge_off_requested = False
         return r
+
+    def _end_charging_off(self, soc: int) -> None:
+        """A forgotten charging option "off" must not drain the battery. It ends in
+        memory first, so also when the database cannot be written."""
+        if self.charging != "off" or soc > max(self.control.low_soc, CHARGING_OFF_MIN_SOC):
+            return
+        self.options = {k: v for k, v in self.options.items() if k != CHARGING}
+        if self.controller is not None:
+            self.controller.set_charging(self.charging)
+        self._options_unsaved = True
+        self._post([AlertEvent(
+            wall=self._rt.wall(), key="charging_resumed", tier=Tier.WARNING, kind="note",
+            message=f'Charging option returned from "off" to "auto" at {soc}% state of charge')])
+
+    def _save_options(self) -> None:
+        try:
+            self._rt.save_options()
+        except Exception:
+            log.warning("%s: options not saved, trying again at the next poll", self.name,
+                        exc_info=True)
+        else:
+            self._options_unsaved = False
 
     # --- cold limits ----------------------------------------------------------
 
@@ -503,17 +664,35 @@ class BatteryMonitor(DeviceMonitor):
         self.controller = ChargeController(self.control, self.limits,
                                             saved=self._load_state(
                                                 self._state_key("controller")))
+        self.controller.set_charging(self.charging)  # before its first step
+
+    def forget_cold_limits(self) -> None:
+        """The battery's limits were changed: read them again at the next poll. Call
+        this inside the operation that writes them, so that no poll comes between.
+        The old ones stay in force until then, but see _on_allowed."""
+        self._limits_at = self._limits_failed_at = None
+
+    def _on_allowed(self) -> bool:
+        """While changed limits have not been read again, the old ones may be too
+        low: "on" then needs a cell at or above the highest limit there can be."""
+        if self._limits_at is not None:
+            return True
+        t = None if self.reading is None else self.reading.cell_temp_c
+        return t is not None and t >= COLD_TRIP_RANGE_C[1]
 
     def _limits_refresh_due(self) -> bool:
+        if self._limits_at is None:  # forgotten: every poll until it works
+            return True
         mono = self._rt.mono()
-        if self._limits_at is not None and mono - self._limits_at < LIMITS_REFRESH_S:
+        if mono - self._limits_at < LIMITS_REFRESH_S:
             return False
         return self._limits_failed_at is None or mono - self._limits_failed_at >= LIMITS_RETRY_S
 
     async def _refresh_limits(self) -> None:
-        """Daily re-read of the cold limits. Not a counted stage: a battery that
+        """Re-read of the cold limits, daily or after a change. Not a counted stage: a battery that
         is merely unreachable must not raise internal_error. A failed read keeps
-        the old limits and is tried again LIMITS_RETRY_S later."""
+        the old limits and is tried again LIMITS_RETRY_S later, after a change at
+        the next poll."""
         try:
             new = check_cold_limits(await self._bounded(self.driver.read_cold_limits()))
         except DriverError as exc:
@@ -565,6 +744,8 @@ class BatteryMonitor(DeviceMonitor):
             self.controller.confirm_sent(self._rt.mono(), d.command, ok=False)
             return d  # write_failed is masked for dry runs in _context
         try:
+            if on and not self._on_allowed():
+                raise DriverError("cold limits were changed and not read again yet")
             await self._bounded(self.driver.set_charge_mos(on))
         except WriteRejected as exc:
             # the battery got it and said no: that uses up an attempt
@@ -582,9 +763,11 @@ class BatteryMonitor(DeviceMonitor):
 
     # --- alerts ----------------------------------------------------------------
 
+    def _masked(self, decision: Decision) -> Decision:
+        """In a dry run nothing is sent, so nothing has failed."""
+        return decision if self.control.allow_writes else replace(decision, write_failed=False)
+
     def _context(self, mono: float, wall: float, decision: Decision) -> Context:
-        if not self.control.allow_writes:
-            decision = replace(decision, write_failed=False)
         return Context(
             mono=mono,
             wall=wall,
@@ -595,13 +778,14 @@ class BatteryMonitor(DeviceMonitor):
             battery_age_s=self._silence(mono),
             charger=None,
             charger_age_s=None,
-            decision=decision,
+            decision=self._masked(decision),
             limits=self.limits or UNKNOWN_LIMITS,
             soc_24h_ago=self._soc_24h_ago(wall),
             cell_temp_rise_per_min=self._temp_rise_per_min(mono),
             max_full_ah=self._max_full_ah,
             charger_enabled=False,
             shore_power_in_storage=self.control.shore_power_in_storage,
+            discharge_off_requested=self.discharge_off_requested,
         )
 
     def _soc_24h_ago(self, wall: float) -> int | None:
@@ -640,9 +824,11 @@ class BatteryMonitor(DeviceMonitor):
     # --- shutdown ----------------------------------------------------------------
 
     async def shutdown(self) -> None:
-        """After the poll in progress: one fresh reading, then charge on if warm
-        (honours allow_writes)."""
+        """After the poll or operation in progress: one fresh reading, then charge
+        on if warm (honours allow_writes)."""
         async with self.exclusive():
+            if self.limits is not None and self._limits_at is None:
+                await self._refresh_limits()  # changed since the last poll
             new = await self._read_battery()
             with self.stages.stage("store"):
                 if new is not None:
@@ -661,7 +847,10 @@ class BatteryMonitor(DeviceMonitor):
         cmd = self.controller.shutdown_command(reading, self.age(self._rt.mono()))
         if cmd is not Command.CHARGE_ON:
             return
-        if self.control.allow_writes:
+        if not self._on_allowed():
+            log.warning("%s shutdown: CHARGE_ON not sent: the cold limits were changed and "
+                        "cannot be read", self.name)
+        elif self.control.allow_writes:
             await self._shutdown_charge_on()
         else:
             log.info("%s shutdown: would send CHARGE_ON (allow_writes = false)", self.name)
