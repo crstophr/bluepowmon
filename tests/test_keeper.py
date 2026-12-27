@@ -12,6 +12,7 @@ from test_service import WALL0, Clock, Rig, bat, chg, config
 
 from bluepowmon import backup
 from bluepowmon import keeper as keeper_module
+from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.backup import DAY_S, Damaged
 from bluepowmon.config import BackupConfig
@@ -259,6 +260,62 @@ async def test_saved_options_that_cannot_be_read_do_not_undo_a_change(system, mo
     assert s.events("options_unread") == ["note"]
 
 
+async def test_saved_options_are_read_at_a_later_round(system, monkeypatch):
+    options = {"battery": {"mode": "storage", "low_soc": 40}}
+    s = system(FakeBattery([bat(55)]), state={"options": options})
+    s.svc.set_option("battery", "low_soc", 45)
+    real, broken = Store.get_state, [True]
+
+    def get_state(self, key):
+        if key == "options" and broken[0] and not self.in_memory:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(self, key)
+
+    monkeypatch.setattr(Store, "get_state", get_state)
+    await s.back()
+    await s.keeper.round()
+    assert s.bat.mode.value == "travel" and json.loads(s.saved("options")) == options
+    broken[0] = False
+    await s.keeper.round()
+    assert s.bat.mode.value == "storage" and s.bat.control.low_soc == 45
+    assert json.loads(s.saved("options")) == {"battery": {"mode": "storage", "low_soc": 45}}
+    s.svc.set_option("battery", "mode", None)
+    await s.keeper.round()  # not again
+    assert s.bat.mode.value == "travel"
+    await s.svc.deliver()
+    assert s.events("options_unread") == ["note"]
+
+
+async def test_a_change_after_the_return_wins_over_options_read_later(system, monkeypatch):
+    s = system(FakeBattery([bat(55)]), state={
+        "options": {"battery": {"mode": "storage", "low_soc": 40}}})
+    real, failures = Store.get_state, [3]
+
+    def get_state(self, key):
+        if key == "options" and failures[0] and not self.in_memory:
+            failures[0] -= 1
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(self, key)
+
+    monkeypatch.setattr(Store, "get_state", get_state)
+    await s.back()
+    s.svc.set_option("battery", "low_soc", 45)
+    await s.keeper.round()
+    assert s.bat.mode.value == "storage" and s.bat.control.low_soc == 45
+
+
+async def test_saved_options_that_cannot_be_applied_are_kept(system, monkeypatch):
+    options = {"battery": {"mode": "storage"}, "gone": {"low_soc": 1}}
+    s = system(FakeBattery([bat(55)]), state={"options": options})
+
+    def fault(*_args):
+        raise RuntimeError("a fault")
+
+    monkeypatch.setattr(s.svc, "_usable", fault)
+    await s.back()
+    assert json.loads(s.saved("options")) == options
+
+
 async def test_options_that_could_not_be_saved_at_the_return_are_saved_later(system, monkeypatch):
     s = system(FakeBattery([bat(55)]))
     s.svc.set_option("battery", "high_soc", 70)
@@ -355,7 +412,7 @@ async def test_a_latch_of_this_run_is_written_at_once_and_synced(system):
 
 async def test_cold_seen_without_a_controller_is_written(system):
     b = FakeBattery([bat(45, on=False, temp=-4.5)], limit_failures=NEVER)
-    s = system(b, state={"cold_seen": "-2"})
+    s = system(b, state={"cold_seen": "-2", "controller": CONTROLLER})
     await s.polls()
     assert s.bat.controller is None
     await s.back()
@@ -452,6 +509,169 @@ async def test_a_return_while_on_is_being_prepared(system):
     b.read_cold_limits = read
     await s.polls()
     assert not s.store.in_memory and b.writes == []
+
+
+async def test_a_refusal_in_the_file_reaches_a_controller_that_runs(system):
+    b = FakeBattery([bat(61), bat(45, on=False)])  # warm enough for any limits in doubt
+    s = system(b, state={"limits_refused": REFUSED})
+    await s.polls()
+    b._limit_failures = NEVER
+    s.bat.forget_cold_limits()  # so nothing newer than the refusal is known
+    await s.back()
+    assert s.bat.limits_refused == ColdLimits(40.0, 45.0)
+    await s.polls(2)
+    assert b.writes == []
+
+
+async def next_start(s, temp=1.0):
+    """What is written after a restart with the database, between trip and recover."""
+    s.store.close()
+    s.store = Store(s.path)
+    b = FakeBattery([bat(45, on=False, temp=temp)])
+    rig = Rig(s.clock, s.store, config(), b)
+    await rig.polls(2)
+    return b.writes
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+async def test_a_lost_state_is_still_unknown_after_a_run_without_a_controller(system, damaged):
+    s = system(FakeBattery([bat(45, on=False, temp=20.0)], limit_failures=NEVER))
+    await s.polls()
+    if damaged:
+        s.folder.mkdir()
+        with open(s.path, "wb") as f:
+            f.write(b"not a database\n" * 200)
+        await s.keeper.round()
+    else:  # a file without any state
+        await s.back()
+    await s.polls()
+    assert s.bat.controller is None and s.saved("cold_seen") == "unknown"
+    assert await next_start(s) == []
+    s.clock.advance(60)
+    assert await next_start(s, 2.0) == [True]
+    assert s.saved("cold_seen") == ENDED
+
+
+async def test_a_file_replaced_before_the_exchange_failed_is_marked(system, monkeypatch):
+    s = system(FakeBattery([bat(55)]))
+    s.folder.mkdir()
+    with open(s.path, "wb") as f:
+        f.write(b"not a database\n" * 200)
+
+    def fails(self, other):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(Store, "add_rows_of", fails)
+    await s.keeper.round()
+    assert s.store.in_memory and s.saved("cold_seen") == "unknown"
+    assert await next_start(s) == []
+
+
+async def test_a_good_controller_state_in_the_file_is_not_unknown(system):
+    s = system(FakeBattery([bat(45, on=False, temp=20.0)], limit_failures=NEVER),
+               state={"controller": CONTROLLER})
+    await s.polls()
+    await s.back()
+    assert s.saved("cold_seen") is None
+    assert await next_start(s) == [True]
+
+
+# --- the end of the service ------------------------------------------------------------
+
+async def test_no_round_takes_the_file_back_while_stopping(system):
+    s = system(FakeBattery([bat(55)]))
+    s.card()
+    s.svc._rt.stop.set()
+    await s.keeper.round()
+    assert s.store.in_memory
+
+
+async def test_the_last_try_saves_what_was_in_memory(system):
+    b = FakeBattery([bat(45, on=False, temp=-1.0)])
+    s = system(b, state={"controller": CONTROLLER})
+    await s.polls()
+    s.svc.set_option("battery", "high_soc", 70)
+    s.card()
+    await s.svc.shutdown()
+    await s.keeper.last_try()
+    assert not s.store.in_memory and b.writes == []
+    assert json.loads(s.saved("controller"))["cold_latched"] == "1"
+    assert json.loads(s.saved("options")) == {"battery": {"high_soc": 70}}
+    assert s.store.latest_battery("battery").soc == 45
+    assert await next_start(s) == []
+
+
+async def test_the_last_try_does_not_hang_or_raise(system, monkeypatch):
+    s = system(FakeBattery([bat(55)]))
+    await s.keeper.last_try()  # no folder
+    s.card()
+    monkeypatch.setattr(keeper_module, "LAST_TRY_S", 0.01)
+    never = asyncio.Event()
+    operation = s.svc.run_operation(never.wait())
+    await s.keeper.last_try()
+    assert s.store.in_memory
+    os.replace(s.path, s.path + "2")  # the file was closed
+    os.replace(s.path + "2", s.path)
+    never.set()
+    await operation
+
+    def fault(*_args, **_kwargs):
+        raise RuntimeError("a fault")
+
+    monkeypatch.setattr(keeper_module, "open_store", fault)
+    await s.keeper.last_try()
+
+
+async def test_the_last_try_with_a_database_that_works_does_nothing(system, monkeypatch):
+    s = system(FakeBattery([bat(55)]))
+    await s.back()
+    monkeypatch.setattr(keeper_module, "open_store", None)
+    await s.keeper.last_try()
+
+
+# --- a database in the old format ---------------------------------------------------------
+
+def old_format(path):
+    db = sqlite3.connect(path)
+    db.executescript("DROP TABLE charger; CREATE TABLE charger (ts REAL PRIMARY KEY);")
+    db.close()
+
+
+async def test_a_conversion_that_failed_is_not_tried_again(system, monkeypatch, caplog):
+    s = system(FakeBattery([bat(55)]))
+    old_format(s.prepared)
+    s.card()
+    columns_of, tries = store_module._columns_of, []
+
+    def full(table):
+        tries.append(table)
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(store_module, "_columns_of", full)
+    for _ in range(3):
+        await s.keeper.round()
+    assert s.store.in_memory and len(tries) == 1
+    assert caplog.text.count("conversion") == 1
+    api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
+    note = api.status()["database"]
+    assert "conversion" in note and "disk is full" in note and "restart" in note
+    # a file that needs none is still taken back
+    monkeypatch.setattr(store_module, "_columns_of", columns_of)
+    await s.keeper.round()
+    assert s.store.in_memory
+    os.remove(s.path)
+    await s.keeper.round()
+    assert not s.store.in_memory
+
+
+async def test_the_last_try_does_not_convert(system):
+    s = system(FakeBattery([bat(55)]))
+    old_format(s.prepared)
+    s.card()
+    await s.keeper.last_try()
+    assert s.store.in_memory
+    await s.keeper.round()
+    assert not s.store.in_memory
 
 
 # --- nothing may hold ids of rows -----------------------------------------------------
@@ -713,7 +933,7 @@ async def test_nothing_is_copied_while_the_database_is_away(filed, monkeypatch):
     old = s.earlier(days=30)
     s.svc.database_unavailable("card gone")
 
-    def open_store(*args):
+    def open_store(*args, **kwargs):
         raise OSError("card gone")
 
     with monkeypatch.context() as patch:

@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from bluepowmon import store as store_module
 from bluepowmon.readings import BatteryReading, ChargerReading
 from bluepowmon.store import Store, open_store
 
@@ -877,3 +878,24 @@ def test_trim():
         assert s.outbox_count() == 1
     finally:
         s.close()
+
+
+@pytest.mark.parametrize(("code", "failed"), [
+    (sqlite3.SQLITE_FULL, True), (sqlite3.SQLITE_BUSY, False), (sqlite3.SQLITE_CORRUPT, False)])
+def test_which_failures_are_those_of_the_conversion(tmp_path, monkeypatch, code, failed):
+    path = str(tmp_path / "x.db")
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE battery (ts REAL PRIMARY KEY)")
+    db.close()
+    error = sqlite3.OperationalError("a fault")
+    error.sqlite_errorcode = code
+
+    def fails(_table):
+        raise error
+
+    monkeypatch.setattr(store_module, "_columns_of", fails)
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        Store(path)
+    assert isinstance(caught.value, store_module.ConversionFailed) == failed
+    with pytest.raises(store_module.NeedsConversion):
+        Store(path, convert=False)

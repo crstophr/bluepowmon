@@ -644,6 +644,13 @@ async def test_discharge_off_without_an_answer_stays_expected(rig):
     assert rig.svc.devices["house"].discharge_off_requested
 
 
+async def test_a_device_write_without_the_database_warns_about_its_record(rig):
+    assert (await rig.api.propose(*VOLTS))["warnings"] == []
+    rig.svc.database_unavailable("gone")
+    warnings = (await rig.api.propose(*VOLTS))["warnings"]
+    assert len(warnings) == 1 and "record of this change is only in memory" in warnings[0]
+
+
 # --- options --------------------------------------------------------------------------
 
 async def test_an_option_is_set_and_removed(rig):

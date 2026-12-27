@@ -75,6 +75,9 @@ NEXT_STEP = (
 _NO_DATABASE = "the database cannot be used at the moment; see the service log"
 _ONLY_IN_MEMORY = ("the database cannot be opened at the moment: the change is kept in memory and "
                    "saved when the database is back, but a restart before that loses it")
+_RECORD_IN_MEMORY = (
+    "The database cannot be opened at the moment: the record of this change is only in memory, "
+    "and a power cut or restart before the database is back loses it.")
 _NO_DETAILS = "the device did not answer as expected; see the service log"
 _NO_WRITES = ("{}: changes are not allowed, because allow_writes is false; only the owner can "
               "set it, in the config file")
@@ -749,6 +752,8 @@ class ControlApi:
             warnings = setting.warnings(new, self._recent_reading(m))
             if old is None:
                 warnings.append("The present value is not known.")
+            if self._service.database_error is not None:
+                warnings.append(_RECORD_IN_MEMORY)
             return self._keep(_Proposal(target, setting, new, old, new, False, self._expiry()),
                               warnings)
 

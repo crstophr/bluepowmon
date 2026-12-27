@@ -84,25 +84,42 @@ def _columns(db: sqlite3.Connection, table: str) -> list[str]:
     return [col[1] for col in db.execute(f"PRAGMA table_info({table})")]
 
 
-def _migrate(db: sqlite3.Connection) -> None:
+class NeedsConversion(sqlite3.OperationalError):
+    """The database has the old format, and converting it was not allowed."""
+
+
+class ConversionFailed(sqlite3.OperationalError):
+    """The database has the old format and is unchanged. Trying it again rewrites most of
+    the file again."""
+
+
+def _migrate(db: sqlite3.Connection, convert: bool) -> None:
     """Rebuild the reading tables of a database from before readings carried a
     device name, keeping every row. All tables or, on any failure, none."""
     old = {t: cols for t in _TABLES if (cols := _columns(db, t)) and "device" not in cols}
     if not old:
         return
+    if not convert:
+        raise NeedsConversion("the database has the old format")
     log.info("converting the database to readings per device; this can take a while")
     script = ["BEGIN;"]
-    for table, have in old.items():
-        script.append(f"ALTER TABLE {table} RENAME TO {table}_old;")
-        script.append(f"CREATE TABLE {table} ({_TABLES[table]});")
-        keep = ", ".join(c for c in _columns_of(table) if c in have)
-        script.append(f"INSERT INTO {table} ({keep}) SELECT {keep} FROM {table}_old;")
-        script.append(f"DROP TABLE {table}_old;")
     try:
+        for table, have in old.items():
+            script.append(f"ALTER TABLE {table} RENAME TO {table}_old;")
+            script.append(f"CREATE TABLE {table} ({_TABLES[table]});")
+            keep = ", ".join(c for c in _columns_of(table) if c in have)
+            script.append(f"INSERT INTO {table} ({keep}) SELECT {keep} FROM {table}_old;")
+            script.append(f"DROP TABLE {table}_old;")
         db.executescript("\n".join([*script, "COMMIT;"]))
-    except BaseException:
+    except BaseException as exc:
         if db.in_transaction:
             db.rollback()  # the renames must not survive a failed rebuild
+        # one that is only locked has not been rewritten, so that may be tried again
+        if isinstance(exc, sqlite3.DatabaseError) and not is_corrupt(
+                exc, frozenset({sqlite3.SQLITE_BUSY})):
+            raise ConversionFailed(
+                f"its conversion to the present format failed: {exc}; that is tried again "
+                "only after a restart of the service") from exc
         raise
 
 
@@ -144,7 +161,7 @@ def _avg(col: str) -> str:
 
 
 class Store:
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, convert: bool = True) -> None:
         self.in_memory = path == ":memory:"
         self._db = sqlite3.connect(path)
         try:
@@ -154,7 +171,7 @@ class Store:
                 # NORMAL is safe in WAL mode (a power cut can lose the last
                 # commits, never corrupt) and avoids an fsync per commit
                 self._db.execute("PRAGMA synchronous=NORMAL")
-            _migrate(self._db)
+            _migrate(self._db, convert)
             self._db.executescript(_SCHEMA)
             self._db.commit()
         except BaseException:
@@ -523,15 +540,16 @@ def is_corrupt_code(code: int, extra: frozenset[int] = frozenset()) -> bool:
     return (code & 0xFF) in (_CORRUPT_CODES | extra)
 
 
-def open_store(path: str, now: float) -> tuple[Store, str | None]:
+def open_store(path: str, now: float, convert: bool = True) -> tuple[Store, str | None]:
     """Open the database; if it is corrupt or unreadable, move it aside and
     start a fresh one so the service can still run.
 
     Returns the store and the path the bad file was moved to (None if the
-    database was fine). ``now`` is wall-clock seconds, used in that name.
+    database was fine). ``now`` is wall-clock seconds, used in that name. Without
+    ``convert``, NeedsConversion for one in the old format.
     """
     try:
-        store = Store(path)
+        store = Store(path, convert)
     except sqlite3.DatabaseError as exc:
         if not is_corrupt(exc):
             raise

@@ -369,8 +369,9 @@ class Service:
         """While the database cannot be opened: what that means for the options."""
         if self.database_error is None:
             return None
-        return ("the database cannot be opened. The saved mode and options could not be read, "
-                "so those of the config file apply, except what has been changed since. Such "
+        return (f"the database cannot be opened: {self.database_error}. The saved "
+                "mode and options could not be read, so those of the config file apply, except "
+                "what has been changed since. Such "
                 "changes are kept in memory and saved when the database is back; a restart "
                 "before that loses them")
 
@@ -402,10 +403,9 @@ class Service:
         self.database_error = None
         self._dispatcher.forget_queue()
         if self._saved_options_due:
-            try:
-                self._use_saved_options()
-            except Exception:
-                log.exception("the saved options could not be applied")
+            self._use_saved_options()
+            if self._options_unread:
+                self._post_options_unread()
         for m in self.devices.values():
             m.state_lost()
         for b in self.batteries:
@@ -415,12 +415,29 @@ class Service:
         self._report_cut_off()  # no operation runs, so these are from an earlier run
         self.alerts.set(DATABASE_KEY, Tier.URGENT, "database unavailable", None)
 
+    def retry_saved_options(self) -> None:
+        """If the database is back but the saved options could not be read then."""
+        if self._saved_options_due and self.database_error is None:
+            self._use_saved_options()
+            if not self._saved_options_due:
+                for b in self.batteries[:1]:
+                    b.save_options()
+
     def _use_saved_options(self) -> None:
-        """Put the saved options in force that were not changed since the start."""
+        """Put the saved options in force that were not changed since the start. If they
+        cannot be read they stay due. If they cannot be applied they are kept in the
+        database, and the next start tries it."""
         saved = self._load_options()
         if self._options_unread:
-            self._post_options_unread()
             return
+        self._saved_options_due = False
+        try:
+            self._apply_saved_options(saved)
+        except Exception:
+            log.exception("the saved options could not be applied")
+            self._options_unread = True  # so that _save_options keeps them
+
+    def _apply_saved_options(self, saved: dict[str, Any]) -> None:
         for target in (SERVICE, *self.devices):
             found = saved.pop(target, None)
             if not isinstance(found, dict):
@@ -436,7 +453,6 @@ class Service:
                 self._use(target, options, self._config_with(target, options))
                 log.info("%s: saved options in force again: %s", target, options)
         self._unused_options = saved
-        self._saved_options_due = False
         self._changed.clear()
 
     # --- for the control API -------------------------------------------------------

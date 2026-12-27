@@ -27,9 +27,10 @@ from bluepowmon.drivers.registry import load_driver
 from bluepowmon.drivers.scan import SharedScanner
 from bluepowmon.keeper import Keeper, reset_event
 from bluepowmon.listener import serve, unless_stopped
+from bluepowmon.monitor import mark_cold_unknown
 from bluepowmon.notify import HTTP_TIMEOUT_S
 from bluepowmon.service import Service, build_dispatcher
-from bluepowmon.store import Store, open_store
+from bluepowmon.store import ConversionFailed, Store, open_store
 
 # sysexits EX_CONFIG: the unit has RestartPreventExitStatus=78, so a bad
 # config stops the service instead of restarting it every 10 s for ever
@@ -209,6 +210,8 @@ async def _run_service(cfg: Config, service: Service, store: Store,
                 keeping.cancel()  # it may be waiting for an alert to be sent
                 await asyncio.gather(keeping, return_exceptions=True)
             await _end_network(network)
+            if keeper is not None:
+                await keeper.last_try()  # nothing else uses the store any more
 
 
 def warn_insecure(cfg: Config) -> None:
@@ -220,15 +223,18 @@ def warn_insecure(cfg: Config) -> None:
                         "the address and what is sent to it", key)
 
 
-async def _open_database(path: str) -> tuple[Store, str | None, str | None]:
+async def _open_database(path: str) -> tuple[Store, str | None, Exception | None]:
     """The store, where a damaged file was moved to, and why the store is one in memory:
     the batteries must be looked after also without a database."""
+    error: Exception
     for last in (False, True):
         try:
             return *open_store(path, time.time()), None
         except (sqlite3.Error, OSError) as exc:
-            error = str(exc)
+            error = exc
             log.error("cannot open database %s: %s", path, error)
+        if isinstance(error, ConversionFailed):
+            break  # it would rewrite the whole file once more
         if not last:
             await asyncio.sleep(DATABASE_RETRY_S)
     log.error("going on without the database; it is tried again while the service runs")
@@ -241,8 +247,11 @@ async def _run(cfg: Config) -> int:
               file=sys.stderr)
         return EXIT_CONFIG
     warn_insecure(cfg)
-    store, moved, database_error = await _open_database(cfg.db_path)
+    store, moved, fault = await _open_database(cfg.db_path)
+    database_error = None if fault is None else str(fault)
     try:
+        if moved is not None:
+            mark_cold_unknown(store, cfg.devices)
         reset = [] if moved is None else [reset_event(time.time(), moved)]
         http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         dispatcher = build_dispatcher(cfg, store, http)
@@ -269,7 +278,9 @@ async def _run(cfg: Config) -> int:
         for d in cfg.enabled("charger"):
             log.info("charger %s (%s), charges battery: %s",
                      d.name, d.config.driver, d.battery or "not set")
-        await _run_service(cfg, service, store, keeper=Keeper(service, store, cfg))
+        await _run_service(cfg, service, store, keeper=Keeper(
+            service, store, cfg,
+            unconverted=database_error if isinstance(fault, ConversionFailed) else None))
         return 0
     finally:
         store.close()

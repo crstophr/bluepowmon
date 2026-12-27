@@ -9,7 +9,8 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from bluepowmon import cli, delivery, monitor
+from bluepowmon import cli, delivery, keeper, monitor
+from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import (
     Config,
@@ -970,6 +971,115 @@ def test_the_service_runs_without_its_database(tmp_path, monkeypatch, caplog):
     assert "mode storage (config file, the saved mode could not be read)" in caplog.text
     assert b.writes == []  # also not at the end: a cold latch may have been saved
     assert not missing.parent.exists()
+
+
+def run_once(tmp_path, monkeypatch, battery, during=None):
+    """`bluepowmon run` with one poll in place of the loops."""
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+        "battery": battery, "charger": FakeCharger([chg()])})
+
+    async def once(self, stop):
+        await self.poll_once()
+        if during is not None:
+            during(self)
+
+    monkeypatch.setattr(Service, "run", once)
+    assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+    return battery.writes
+
+
+def fail_marking(monkeypatch):
+    """The first write that says the cold state was lost fails."""
+    set_state, failed = Store.set_state, []
+
+    def fails_once(self, key, value, **kwargs):
+        if key == "cold_seen" and not failed:
+            failed.append(key)
+            raise sqlite3.OperationalError("disk I/O error")
+        set_state(self, key, value, **kwargs)
+
+    monkeypatch.setattr(Store, "set_state", fails_once)
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_with_a_damaged_database_a_cell_counts_as_cold(tmp_path, monkeypatch, marked):
+    (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
+    if not marked:
+        fail_marking(monkeypatch)
+    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=1.0)])) == []
+    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=1.0)])) == []
+    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=2.0)])) == [True]
+
+
+@pytest.mark.parametrize("fault", ["limits", "config", "not marked"])
+def test_a_damaged_database_is_not_forgotten_before_there_is_a_controller(
+        tmp_path, monkeypatch, fault):
+    (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
+    if fault == "not marked":
+        fail_marking(monkeypatch)
+    if fault != "config":
+        away = FakeBattery([bat(45, on=False, temp=20.0)], limit_failures=1000)
+        assert run_once(tmp_path, monkeypatch, away) == []
+    else:
+        monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
+        path = write_config(tmp_path, "[alerts]\nno_such_alert = 3.0\n")
+        assert cli.main(["run", "--config", path]) == 78
+    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=1.0)])) == []
+
+
+def test_the_end_of_the_service_saves_what_was_in_memory(tmp_path, monkeypatch):
+    real, tries = cli.open_store, []
+
+    def open_store(*args, **kwargs):
+        tries.append(args)
+        if len(tries) <= 2:
+            raise sqlite3.OperationalError("unable to open database file")
+        return real(*args, **kwargs)
+
+    for module in (cli, keeper):
+        monkeypatch.setattr(module, "open_store", open_store)
+    monkeypatch.setattr(cli, "DATABASE_RETRY_S", 0)
+    cold = FakeBattery([bat(45, on=False, temp=-1.0)])
+    assert run_once(tmp_path, monkeypatch, cold,
+                    lambda svc: svc.set_option("battery", "mode", "travel")) == []
+    modes = []
+    warmer = FakeBattery([bat(45, on=False, temp=1.0)])
+    assert run_once(tmp_path, monkeypatch, warmer,
+                    lambda svc: modes.append(svc.devices["battery"].mode.value)) == []
+    assert modes == ["travel"]
+
+
+def test_a_failed_conversion_is_not_tried_twice_at_the_start(tmp_path, monkeypatch):
+    db = sqlite3.connect(tmp_path / "x.db")
+    db.execute("CREATE TABLE battery (ts REAL PRIMARY KEY)")
+    db.close()
+    tries = []
+
+    def full(table):
+        tries.append(table)
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(store_module, "_columns_of", full)
+    monkeypatch.setattr(cli, "DATABASE_RETRY_S", 0)
+    monkeypatch.setattr(keeper, "ROUND_S", 0)
+    keepers, init = [], keeper.Keeper.__init__
+
+    def noted(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        keepers.append(self)
+
+    monkeypatch.setattr(keeper.Keeper, "__init__", noted)
+    notes = []
+
+    async def once(self, stop):
+        await keepers[0].round()
+        notes.append(self.database_note)
+
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+        "battery": FakeBattery([bat()]), "charger": FakeCharger([chg()])})
+    monkeypatch.setattr(Service, "run", once)
+    assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+    assert len(tries) == 1 and "conversion" in notes[0]
 
 
 @pytest.mark.parametrize("lost", [{"database_error": "gone"}, {"saved_state_lost": True}])

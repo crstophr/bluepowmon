@@ -17,13 +17,14 @@ from pathlib import Path
 from bluepowmon import backup
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config
-from bluepowmon.monitor import wait_first
+from bluepowmon.monitor import mark_cold_unknown, wait_first
 from bluepowmon.service import Service
-from bluepowmon.store import Store, open_store
+from bluepowmon.store import ConversionFailed, NeedsConversion, Store, open_store
 
 log = logging.getLogger(__name__)
 
 ROUND_S = 600
+LAST_TRY_S = 10  # to wait at the end for what still uses the database
 MEMORY_KEEP_S = 86400  # of the readings and events, while they are only in memory
 FIRST_BACKUP_S = 3600  # after the start, if there is no backup yet
 BACKUP_RETRY_S = 86400  # after a failure
@@ -43,11 +44,15 @@ def reset_event(wall: float, moved: str) -> AlertEvent:
 class Keeper:
     def __init__(self, service: Service, store: Store, cfg: Config, *,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-                 mono: Callable[[], float] = time.monotonic) -> None:
-        """store: the one that the service and everything else uses."""
+                 mono: Callable[[], float] = time.monotonic,
+                 unconverted: str | None = None) -> None:
+        """store: the one that the service and everything else uses. unconverted: the
+        database has the old format, and this is how converting it failed."""
         self._service = service
         self._store = store
         self._path = cfg.db_path
+        self._devices = cfg.devices
+        self._unconverted = unconverted
         self._sleep = sleep
         self._mono = mono
         self._backups = cfg.backup
@@ -73,6 +78,7 @@ class Keeper:
     async def round(self) -> None:
         """One look at the database."""
         if self._service.database_error is None:
+            self._service.retry_saved_options()
             await self._back_up()
             if self._damaged is not None:  # each round: an urgent alert is repeated
                 self._service.alerts.set(
@@ -85,19 +91,42 @@ class Keeper:
         elif not self._store.in_memory:
             self._load_backup_state()
 
-    async def _take_back(self) -> str | None:
+    async def last_try(self) -> None:
+        """After the service has shut down: save what is only in memory, such as a cold
+        latch or a changed mode, if the file can be opened now. Never raises. Takes little
+        longer than LAST_TRY_S: a database in the old format is not converted here."""
+        if self._service.database_error is None:
+            return
+        try:
+            async with asyncio.timeout(LAST_TRY_S):
+                error = await self._take_back(ending=True)
+        except Exception as exc:
+            error = repr(exc)
+        if error is not None:
+            log.error("the database could not be used until the end; what was only in memory "
+                      "is lost: %s", error)
+
+    async def _take_back(self, ending: bool = False) -> str | None:
         """Go on with the file, with what is in memory added to it. If that does not
-        work, why not; then nothing has changed."""
+        work, why not; then nothing has changed. ending: this is last_try."""
         now = self._service.now()
         try:
-            file, moved = open_store(self._path, now)
+            file, moved = open_store(
+                self._path, now, convert=self._unconverted is None and not ending)
+        except NeedsConversion as exc:
+            return self._unconverted or str(exc)
+        except ConversionFailed as exc:
+            log.error("the database cannot be used: %s", exc)
+            self._unconverted = str(exc)
+            return self._unconverted
         except (sqlite3.Error, OSError) as exc:
             return str(exc)
         try:
             if moved is not None:
+                mark_cold_unknown(file, self._devices)
                 self._service.post(reset_event(now, moved))
             async with self._service.quiet():
-                if self._service.stopping:
+                if self._service.stopping and not ending:
                     return None
                 # no await from here on, so nobody uses the store in between
                 try:

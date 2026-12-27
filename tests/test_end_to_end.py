@@ -439,10 +439,10 @@ async def test_the_mode_holds_after_a_restart(tmp_path, monkeypatch, in_file, ch
 async def test_the_database_comes_back_while_the_service_runs(tmp_path, monkeypatch):
     real, away = cli.open_store, [True]
 
-    def open_store(*args):
+    def open_store(*args, **kwargs):
         if away[0]:
             raise sqlite3.OperationalError("unable to open database file")
-        return real(*args)
+        return real(*args, **kwargs)
 
     for module in (cli, keeper):
         monkeypatch.setattr(module, "open_store", open_store)

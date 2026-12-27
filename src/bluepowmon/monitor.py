@@ -14,7 +14,7 @@ import json
 import logging
 import math
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
@@ -82,6 +82,8 @@ SOC_LOOKBACK_GAP_S = 7200
 # Saved in place of a state that has ended. Anything else there that cannot be read
 # counts as the state being present, where that is the safe side.
 ENDED = "none"
+# As the "cold_seen" state: the cold state of earlier runs was lost, so take it as cold.
+COLD_UNKNOWN = "unknown"
 
 T = TypeVar("T")
 
@@ -94,6 +96,27 @@ NO_DECISION = Decision(
 # false, so no "expected cold charge" note is issued; the controller is not
 # stepped at all until real limits are known.
 UNKNOWN_LIMITS = ColdLimits(trip_c=math.nan, recover_c=math.nan)
+
+
+def state_key(name: str, kind: str, what: str) -> str:
+    """Key of a saved state. The devices of the plain [battery] and [charger]
+    sections keep the keys from before devices had names."""
+    if name == kind:
+        return "alerts_charger" if name == "charger" else what
+    return f"{what}:{name}"
+
+
+def mark_cold_unknown(store: Store, devices: Iterable[Device]) -> None:
+    """For a new database in place of a damaged one: a cold latch may have been in that,
+    and this run may end before a controller has saved one of its own. Never raises."""
+    for d in devices:
+        if d.kind == "battery":
+            try:
+                store.set_state(state_key(d.name, d.kind, "cold_seen"), COLD_UNKNOWN,
+                                durable=True)
+            except Exception:
+                log.warning("%s: that its cold state was lost is not saved", d.name,
+                            exc_info=True)
 
 
 class DeviceBusy(Exception):
@@ -406,11 +429,7 @@ class DeviceMonitor(ABC):
     # --- persistence ---------------------------------------------------------
 
     def _state_key(self, what: str) -> str:
-        """Key of a saved state. The devices of the plain [battery] and [charger]
-        sections keep the keys from before devices had names."""
-        if self.name == self.kind:
-            return "alerts_charger" if self.name == "charger" else what
-        return f"{what}:{self.name}"
+        return state_key(self.name, self.kind, what)
 
     def _load_state(self, key: str) -> dict | None:
         text = self._rt.store.get_state(key)
@@ -584,8 +603,11 @@ class BatteryMonitor(DeviceMonitor):
         # it was refused before a restart, and the battery has given no limits since
         self._refused_before = self._refused_saved
         # lowest cell temperature seen while there was no controller, also in earlier
-        # runs, and what of it is in the database. inf = none
+        # runs, and what of it is in the database. inf = none, -inf = not known, take it
+        # as cold
         self._coldest_before = self._cold_saved = self._load_cold_seen()
+        if rt.saved_state_lost and not rt.store.in_memory:
+            self._coldest_before = -math.inf  # also if mark_cold_unknown failed
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
@@ -838,6 +860,8 @@ class BatteryMonitor(DeviceMonitor):
                 if saved.get("mode") != self.mode.value:  # changed since: a new band
                     saved.pop("storage_on", None)
                 self.controller.adopt(saved)
+        elif self._load_controller()[1] is not None:
+            self._coldest_before = -math.inf  # the next run must know that too
         self._save_cold_state()
 
     def _load_cold_seen(self) -> float:
@@ -847,6 +871,8 @@ class BatteryMonitor(DeviceMonitor):
         text = self._rt.store.get_state(key)
         if text is None or text == ENDED or not self.driver.controls_charge:
             return math.inf
+        if text == COLD_UNKNOWN:
+            return -math.inf
         try:
             coldest = float(text)
         except ValueError:
@@ -858,15 +884,19 @@ class BatteryMonitor(DeviceMonitor):
 
     def _save_cold_seen(self) -> None:
         """Without a controller there is no cold latch to save, and the next run must know
-        that a cell was cold. Written only below the highest trip there can be, and
-        rounded down to a whole degree, so at most once for each degree that it gets
-        colder. Synced to the disk: a power cut may be how this run ends."""
+        that a cell was cold, or that this is not known. Written only below the highest
+        trip there can be, and rounded down to a whole degree, so at most once for each
+        degree that it gets colder. Synced to the disk: a power cut may be how this run ends."""
         coldest = self._coldest_before
         if (not self.driver.controls_charge or coldest >= COLD_TRIP_RANGE_C[1]
                 or coldest >= self._cold_saved):
             return
-        coldest = math.floor(coldest)
-        self._save_state(self._state_key("cold_seen"), str(coldest), durable=True)
+        if coldest == -math.inf:
+            text = COLD_UNKNOWN
+        else:
+            coldest = math.floor(coldest)
+            text = str(coldest)
+        self._save_state(self._state_key("cold_seen"), text, durable=True)
         self._cold_saved = coldest
 
     def _end_cold_seen(self) -> None:
