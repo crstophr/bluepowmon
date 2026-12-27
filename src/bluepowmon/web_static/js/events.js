@@ -8,6 +8,7 @@ import { decoded, replaceHash } from "./hash.js";
 const ALL_HOURS = 87840; // the limit of the service
 const LIMITS = [50, 200, 500]; // of each kind; the last is the limit of the service
 const EVERY_MS = 30000;
+const ANNOUNCED = "setting_changed"; // an alert that repeats a row of the change log
 const SERVICE = "service"; // what the change log calls the service; events have no device then
 
 /** The screen. The hash is #/events/<device or service>, without one for all. */
@@ -38,7 +39,7 @@ async function load(target, limit) {
     request(`/api/changes?limit=${limit}`)]);
   const cut = [past, changes].filter((rows) => rows.length === limit).map((rows) => rows.at(-1).time);
   const from = cut.sort().at(-1) ?? "";
-  const rows = [...past, ...changes.filter((c) => !target || c.target === target)];
+  const rows = [...past.filter((e) => e.key !== ANNOUNCED), ...changes.filter((c) => !target || c.target === target)];
   return { more: cut.length > 0,
     rows: rows.filter((r) => r.time >= from).sort((a, b) => (a.time < b.time) - (a.time > b.time)) };
 }

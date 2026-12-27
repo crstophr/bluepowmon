@@ -46,11 +46,17 @@ export function fromShownUnit(value, unit) {
   return inFahrenheit(unit) ? (value - 32) / 1.8 : value;
 }
 
-/** A value of a setting: as it is, neither rounded nor with a sign for its direction. */
+/** A value of a setting as a number in the unit shown. Without rounding for display; but the
+ *  service keeps 0.001 C, so what was typed in F comes back only up to 0.01. */
+export function settingNumber(value, unit) {
+  return Number(inShownUnit(value, unit).toFixed(inFahrenheit(unit) ? 2 : 3));
+}
+
+/** A value of a setting: as it is, without a sign for its direction. */
 export function settingText({ unit = "" }, value) {
   if (value === null || value === undefined) return "not known";
   if (typeof value !== "number") return parts(value)[0];
-  return `${number(inShownUnit(value, unit), 3)} ${shownUnit(unit)}`.trim();
+  return `${number(settingNumber(value, unit), 3)} ${shownUnit(unit)}`.trim();
 }
 
 /** A value that the service has put into words, such as "14.0 V". Only a temperature is

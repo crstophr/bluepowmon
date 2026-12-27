@@ -4,7 +4,8 @@ import { html, useEffect, useState } from "../vendor/htm-preact.module.js";
 import { request } from "./api.js";
 import { Buttons, DEVICE_TIMEOUT_MS } from "./change.js";
 import {
-  difference, fromShownUnit, fullTime, inShownUnit, settingText, shownUnit,
+  difference, fromShownUnit, fullTime, inShownUnit, settingNumber, settingText,
+  shownUnit,
 } from "./format.js";
 import { deviceLink } from "./hash.js";
 import { recall, remember } from "./storage.js";
@@ -164,7 +165,7 @@ function NumberForm({ setting, ask }) {
   const converted = inShownUnit(1, unit) !== 1;
   const [draft, setDraft] = useState(null);
   useEffect(() => setDraft(null), [value]);
-  const shown = (v) => ((v ?? null) === null ? undefined : Number(inShownUnit(v, unit).toFixed(3)));
+  const shown = (v) => ((v ?? null) === null ? undefined : settingNumber(v, unit));
   const submit = (event) => {
     event.preventDefault();
     if (draft === null) return;

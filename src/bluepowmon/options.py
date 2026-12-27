@@ -62,6 +62,16 @@ _SERVICE_SETTINGS = (
 # For alert thresholds as overrides. Beyond these an alert would in effect be off.
 _ALERT_TIME_MAX_S = 7 * 86400
 _ALERT_LIMIT = 1000
+# The temperatures among them, and what is in degrees but no temperature: a client may
+# show 45 C as 113 F, but a difference of 4 C is not 39 F.
+_CLEARED_TEMPS = ("cell_temp_high", "mos_temp_high", "cell_temp_low", "temp_high",
+                  "mos_warm_charge_off", "charger_hot")
+_ALERT_UNITS = {
+    "protection_cold_warm_c": "C",
+    **dict.fromkeys((*_CLEARED_TEMPS, *(f"{name}_clear" for name in _CLEARED_TEMPS)), "C"),
+    **dict.fromkeys(("temp_rising", "temp_rising_clear"), "C/min"),
+    **dict.fromkeys(("balancing_temp_gap", "balancing_temp_gap_clear"), "C difference"),
+}
 _CONTROL = tuple(s.key for s in _CONTROL_SETTINGS if s.key != CHARGING)
 _SILENCE = frozenset({"battery_silent", "battery_silent_urgent", "charger_silent"})
 # (raise value, clear value) -> whether the raise value is the upper one, as in
@@ -82,7 +92,7 @@ def _alert_setting(name: str) -> Setting:
     # Limits for overrides only: a config file with other values still loads.
     is_time = name in _SILENCE or name.endswith("_s")
     return Setting(key=ALERT_PREFIX + name, title=f"Alert threshold: {name.replace('_', ' ')}",
-                   kind="number", unit="s" if is_time else "",
+                   kind="number", unit="s" if is_time else _ALERT_UNITS.get(name, ""),
                    lo=(1 if name in _SILENCE else 0) if is_time else -_ALERT_LIMIT,
                    hi=_ALERT_TIME_MAX_S if is_time else _ALERT_LIMIT)
 

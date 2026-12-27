@@ -243,7 +243,7 @@ def test_verify_interval_never_exceeds_the_poll_interval(interval, verify):
     (BATTERY, {"alert.soc_low_clear": 20},
      "alert.soc_low 25 must not be above alert.soc_low_clear 20; change alert.soc_low first"),
     (BATTERY, {"alert.temp_high": 40},
-     "alert.temp_high 40 must not be below alert.temp_high_clear 43; "
+     "alert.temp_high 40 C must not be below alert.temp_high_clear 43 C; "
      "change alert.temp_high_clear first"),
     (BATTERY, {"alert.soc_low": 35, "alert.soc_low_clear": 30},
      "alert.soc_low 35 must not be above alert.soc_low_clear 30; change the other one first"),
@@ -254,7 +254,7 @@ def test_verify_interval_never_exceeds_the_poll_interval(interval, verify):
      "alert.cell_high_sustained 3.65 must not be below alert.cell_high_clear 3.68; "
      "change alert.cell_high_sustained first"),
     (CHARGER, {"alert.charger_hot": 50},
-     "alert.charger_hot 50 must not be below alert.charger_hot_clear 55; "
+     "alert.charger_hot 50 C must not be below alert.charger_hot_clear 55 C; "
      "change alert.charger_hot_clear first"),
 ])
 def test_override_that_inverts_an_alert_pair_is_refused(device, overrides, message):
@@ -417,6 +417,23 @@ def test_nothing_saved_is_no_warning(caplog):
     assert not caplog.records
 
 
+def test_thresholds_in_degrees_say_so():
+    units = {s.key.removeprefix("alert."): s.unit
+             for device in (BATTERY, CHARGER) for s in device_settings(device, False)}
+    temperatures = {name for name, unit in units.items() if unit == "C"}
+    assert temperatures == {
+        "protection_cold_warm_c", "cell_temp_high", "cell_temp_high_clear", "mos_temp_high",
+        "mos_temp_high_clear", "cell_temp_low", "cell_temp_low_clear", "temp_high",
+        "temp_high_clear", "mos_warm_charge_off", "mos_warm_charge_off_clear", "charger_hot",
+        "charger_hot_clear"}
+    # no temperatures: a client must not convert them as such
+    assert units["temp_rising"] == units["temp_rising_clear"] == "C/min"
+    assert units["balancing_temp_gap"] == units["balancing_temp_gap_clear"] == "C difference"
+    in_degrees = {name for name in units if not name.endswith("_s") and (
+        "temp" in name or "warm" in name or "hot" in name)}
+    assert all(units[name].startswith("C") for name in in_degrees)
+
+
 @pytest.mark.parametrize("setting", [
     s for device in (BATTERY, CHARGER) for s in device_settings(device, False)],
     ids=lambda s: s.key)
@@ -425,7 +442,7 @@ def test_alert_thresholds_are_bounded(setting):
     is_time = name.endswith("_s") or name in (
         "battery_silent", "battery_silent_urgent", "charger_silent")
     assert setting.hi == (7 * 86400 if is_time else 1000)
-    assert setting.unit == ("s" if is_time else "")
+    assert (setting.unit == "s") == is_time
     if not is_time:
         assert setting.lo == -1000
     for value in (1e300, -1e300, setting.hi + 1, setting.lo - 1):
