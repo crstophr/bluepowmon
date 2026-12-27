@@ -116,9 +116,10 @@ Prove the exact frames by hand on the real battery first, and run with `allow_wr
 
 A driver can declare settings that MCP clients may change, after `allow_writes = true`. A battery driver needs `controls_charge = True` for this too, because without it `allow_writes` is always false for the battery.
 
-- `settings`: a tuple of `Setting` ([settings.py](../src/bluepowmon/settings.py)), each with a key, a title, a kind (`number`, `choice` or `switch`), and for numbers the unit, range and step. The service refuses values outside the range. End the range where the device's own protection would become weaker. Add a `warning` if the change can do harm; it is shown with the proposal. With `limit` the service warns when the present measurement is already past the new value.
+- `settings`: a tuple of `Setting` ([settings.py](../src/bluepowmon/settings.py)), each with a key, a title, a kind (`number`, `choice` or `switch`), and for numbers the unit, range and step. The service refuses values outside the range. End the range where the device's own protection would become weaker. Add a `warning` if the change can do harm; it is shown with the proposal. Set `dangerous=True` if that harm is serious, such as cutting the power: the web page then asks for a second confirmation. With `limit` the service warns when the present measurement is already past the new value.
 - `setting_values(raw, reading)`: the present values by key, from what `read_settings` returned. Leave out what is missing or odd, and do not raise. A setting marked `live=True` is taken from the reading instead.
 - `check_setting(key, value, current)`: raise `ValueError` with a reason the user can understand. Optional.
+- `not_applicable(key, current)`: why a setting cannot be changed at present whatever the value, for example because it belongs to another battery type; the web page greys it with this text. `check_setting` must refuse the same. Optional.
 - `write_setting(key, value)`: send once, and return only after the device has acknowledged. Raise `WriteRejected` for a refusal, `DriverError` otherwise. Do not repeat a write. The service reads back and compares by itself.
 
 A battery driver must use these two keys if it declares such a setting, because the service acts on them by name:

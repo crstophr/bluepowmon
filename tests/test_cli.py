@@ -382,8 +382,9 @@ def test_demo_refuses(args, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("args, wanted", [
-    ([], (8765, None, 600)),
-    (["--port", "9000", "--offline", "roof", "--proposal-ttl", "20"], (9000, "roof", 20)),
+    ([], (8765, None, 600, None)),
+    (["--port", "9000", "--offline", "roof", "--proposal-ttl", "20", "--read-only", "house"],
+     (9000, "roof", 20, "house")),
 ])
 def test_demo_flags(args, wanted, monkeypatch):
     got = []
@@ -450,6 +451,7 @@ def test_demo_runs_on_made_up_devices_and_leaves_nothing(tmp_path, monkeypatch, 
     assert cli.main(["demo", "--port", "9000", "--proposal-ttl", "20"]) == 0
     [(server, status, catalogue, history, proposal, folders)] = seen
     assert "made up" in caplog.records[0].getMessage()
+    assert "writes are allowed" in caplog.records[1].getMessage()
     assert (server.host, server.port, server.token) == ("127.0.0.1", 9000, "")
     assert list(status) == list(demo.DEVICES) == ["house", "trailer", "dc-dc", "roof"]
     assert [d["battery"] for d in catalogue] == [None, None, "house", None]
@@ -478,9 +480,58 @@ async def test_demo_devices_change_and_one_can_go_offline(tmp_path):
         for call in (driver.read, driver.read_settings):
             with pytest.raises(DriverError, match="offline"):
                 await call()
+        with pytest.raises(DriverError, match="offline"):
+            await driver.write_setting("max_charging_current", 10)
+        assert driver.setting_writes == []
 
 
-def test_demo_config_is_one_that_a_file_could_have():
-    validate_config(demo.config("x.db", 8765))
+# one valid other value of every setting; user type first, as most of the charger's need it
+_OTHER_VALUES = {
+    "house": {
+        "charge_voltage_limit": 14.2, "charge_current_limit": 100, "discharge_current_limit": 150,
+        "discharge_cutoff_voltage": 10.5, "charge_high_temp": 52, "charge_low_temp": 1,
+        "discharge_high_temp": 58, "discharge_low_temp": -18, "sleep_timeout": 10,
+        "parallel_mode": True, "discharge": False},
+    "roof": {
+        "battery_type": "user", "max_charging_current": 20, "over_voltage_protection": 15.5,
+        "equalization_voltage": 14.6, "boost_voltage": 14.4, "float_voltage": 13.6,
+        "low_voltage_recover": 12.8, "low_voltage_warning": 12.2, "low_voltage_disconnect": 11.0,
+        "equalization_duration": 60, "boost_duration": 60, "equalization_interval": 14,
+        "low_solar_cutoff": 2}}
+
+
+@pytest.mark.parametrize("name", _OTHER_VALUES)
+async def test_demo_settings_are_plausible_and_writes_stick(name, tmp_path):
+    driver = demo.prepare(str(tmp_path / "demo.db"))[name]
+
+    async def present():
+        return driver.setting_values(await driver.read_settings(), await driver.read())
+
+    before = await present()
+    for s in driver.settings:
+        assert s.parse(before[s.key]) == before[s.key]
+    for key, value in _OTHER_VALUES[name].items():
+        setting = next(s for s in driver.settings if s.key == key)
+        driver.check_setting(key, setting.parse(value), await present())
+        await driver.write_setting(key, value)
+        assert (await present())[key] == value != before[key]
+    if name == "house":
+        assert (await driver.read_cold_limits()).trip_c == 1
+        await driver.set_charge_mos(False)
+        assert (await driver.read()).current == 0
+        assert set(_OTHER_VALUES[name]) == {s.key for s in driver.settings}
+    else:
+        await driver.write_setting("battery_type", "lithium")
+        await driver.write_setting("boost_voltage", 14.0)
+        values = await present()
+        assert values["float_voltage"] == 14.0 and values["lithium_activation"] is True
+
+
+@pytest.mark.parametrize("read_only", [None, *demo.BATTERIES])
+def test_demo_config_is_one_that_a_file_could_have(read_only):
+    cfg = demo.config("x.db", 8765, read_only)
+    validate_config(cfg)
+    assert [d.name for d in cfg.devices if d.kind == "battery" and not d.control.allow_writes
+            ] == ([read_only] if read_only else [])
     with pytest.raises(FileExistsError):
         demo.prepare(str(Path(__file__)))

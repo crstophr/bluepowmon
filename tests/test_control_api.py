@@ -77,6 +77,8 @@ def takes_effect(driver, key, value):
     elif key == "boost_voltage":  # the charger moves others with it
         for register in (0xE005, 0xE007, 0xE008, 0xE009):
             put(raw, 0xE001, 2 * (register - 0xE001), round(value * 10))
+    elif key == "battery_type":
+        put(raw, 0xE001, 6, 0 if value == "user" else 4)
     elif key == "discharge":
         driver.discharge = value
 
@@ -186,6 +188,7 @@ async def test_a_proposal_changes_nothing_and_says_what_it_would(rig):
     assert p.pop("warnings")[0].startswith("With a load above this limit")
     assert p == {"target": "house", "key": "discharge_current_limit",
                  "title": "Discharge current limit", "old": "210 A", "new": "150 A",
+                 "dangerous": True,
                  "expires_at": "2027-01-15T08:10:00Z"}
     assert rig.house.calls == ["read_settings"]
     await rig.api.propose("dcdc", "boost_voltage", 14.0)
@@ -1147,6 +1150,25 @@ async def test_a_limit_already_passed_is_in_the_proposal(rig):
     rig.clock.advance(181)
     p = await rig.api.propose("house", "discharge_cutoff_voltage", 11.5)
     assert "not known" in p["warnings"][1]
+
+
+@pytest.mark.parametrize("target, key, value, dangerous", [
+    ("house", "discharge", False, True), ("house", "discharge_cutoff_voltage", 10.5, False),
+    ("dcdc", "battery_type", "user", True), ("house", "charging", "off", False),
+])
+async def test_a_proposal_says_if_it_is_dangerous(rig, target, key, value, dangerous):
+    p = await rig.api.propose(target, key, value)
+    assert p["warnings"] and p["dangerous"] is dangerous
+
+
+async def test_a_setting_says_why_it_cannot_be_changed_now(rig):
+    found = {s["key"]: s for s in (await rig.api.device_settings("dcdc", False))["writable"]}
+    assert "battery type user" in found["float_voltage"]["not_applicable"]
+    assert "not_applicable" not in found["boost_voltage"]
+    await rig.change("dcdc", "battery_type", "user")
+    found = {s["key"]: s for s in (await rig.api.device_settings("dcdc", True))["writable"]}
+    assert "lithium" in found["lithium_activation"]["not_applicable"]
+    assert "not_applicable" not in found["float_voltage"]
 
 
 async def test_the_discharge_warning_is_for_switching_off(rig):

@@ -523,6 +523,10 @@ def test_declared_settings():
     }
     assert "14.6 V" in by_key["parallel_mode"].warning
     assert "phone app" in by_key["discharge"].warning
+    assert {k for k, s in by_key.items() if s.dangerous} == {
+        "discharge", "discharge_current_limit"}
+    assert by_key["discharge"].is_dangerous(False) and not by_key["discharge"].is_dangerous(True)
+    assert by_key["discharge_current_limit"].is_dangerous(150)
     assert [k for k, s in by_key.items() if s.live] == ["discharge"]
 
 

@@ -144,7 +144,7 @@ _SETTINGS = (
             unit="A", lo=10, hi=210, step=1,
             limit=Limit(lambda r: r.current, above=True, stops="charging")),
     Setting(key="discharge_current_limit", title="Discharge current limit", kind="number",
-            unit="A", lo=10, hi=210, step=1, warning=_CURRENT_WARNING,
+            unit="A", lo=10, hi=210, step=1, warning=_CURRENT_WARNING, dangerous=True,
             limit=Limit(lambda r: -r.current, above=True, stops="discharging")),
     Setting(key="discharge_cutoff_voltage", title="Discharge cut-off voltage",
             kind="number", unit="V", lo=10.0, hi=12.0, step=0.1,
@@ -169,7 +169,7 @@ _SETTINGS = (
             warning="Writes several protection voltages; it also resets the charge "
                     "voltage limit to 14.6 V."),
     Setting(key="discharge", title="Discharge", kind="switch", live=True,
-            warning=_DISCHARGE_WARNING, warning_value=False),
+            warning=_DISCHARGE_WARNING, warning_value=False, dangerous=True),
 )
 
 # --- fields ---------------------------------------------------------------------

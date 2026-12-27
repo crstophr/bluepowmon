@@ -670,6 +670,9 @@ def test_declared_settings_match_the_spec():
         assert other in warned["boost_voltage"]
     assert "14.8 V" in warned["battery_type"] and "14.6 V" in warned["battery_type"]
     assert not any(s.live for s in RenogyCharger.settings)
+    [dangerous] = [s for s in RenogyCharger.settings if s.dangerous]
+    assert dangerous.key == "battery_type"
+    assert dangerous.is_dangerous("user") and not dangerous.is_dangerous("lithium")
     assert RenogyCharger.private_settings == {0x001F}
 
 
@@ -764,6 +767,20 @@ def test_unknown_battery_type_is_refused(key):
     current = {k: v for k, v in VALUES.items() if k != "battery_type"}
     with pytest.raises(ValueError, match="unknown"):
         charger_under_test().check_setting(key, VALUES[key], current)
+
+
+@pytest.mark.parametrize("battery_type", ["lithium", "user", "gel", None])
+def test_not_applicable_says_what_check_setting_refuses(battery_type):
+    charger = charger_under_test()
+    current = {**USER, "battery_type": battery_type}
+    for key in (*ALWAYS, *USER_ONLY, "boost_voltage", "lithium_activation"):
+        reason = charger.not_applicable(key, current)
+        if reason:
+            with pytest.raises(ValueError) as refused:
+                charger.check_setting(key, current[key], current)
+            assert str(refused.value) == f"{key}: {reason}"
+        else:
+            charger.check_setting(key, current[key], current)
 
 
 @pytest.mark.parametrize("key", ALWAYS)

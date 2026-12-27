@@ -12,7 +12,7 @@ from typing import Any
 
 Value = bool | int | float | str
 
-NO_ANSWER = ("The answer to apply_change may never arrive, because the Pi itself can lose its "
+NO_ANSWER = ("The answer to this change may never arrive, because the Pi itself can lose its "
              "power.")
 _TOLERANCE = 1e-6  # float error, as in 13.8 + 3 * 0.1
 _SWITCH_WORDS = {"on": True, "true": True, "off": False, "false": False}
@@ -40,6 +40,7 @@ class Setting:
     choices: tuple[str, ...] = ()
     warning: str = ""  # shown with every proposal...
     warning_value: Value | None = None  # ...or only with those of this value
+    dangerous: bool = False  # the warning is about serious harm; a client asks twice
     limit: Limit | None = None
     live: bool = False  # present value is in the reading, not in read_settings
 
@@ -113,11 +114,17 @@ class Setting:
         text = f"{whole}.{decimals}" if decimals else whole
         return f"{text} {self.unit}" if self.unit else text
 
+    def _warns(self, value: Value) -> bool:
+        return bool(self.warning) and (
+            self.warning_value is None or same(value, self.warning_value))
+
+    def is_dangerous(self, value: Value) -> bool:
+        """Whether ``warning`` applies to this value and is one of serious harm."""
+        return self.dangerous and self._warns(value)
+
     def warnings(self, value: Value, reading: Any) -> list[str]:
         """For a proposal of ``value``. ``reading`` is a recent one, or None."""
-        found = []
-        if self.warning and (self.warning_value is None or same(value, self.warning_value)):
-            found.append(self.warning)
+        found = [self.warning] if self._warns(value) else []
         if self.limit is None:
             return found
         now = None if reading is None else self.limit.measure(reading)
@@ -138,6 +145,7 @@ class Setting:
             "key": self.key, "title": self.title, "kind": self.kind, "unit": self.unit,
             "min": self.lo, "max": self.hi, "step": self.step,
             "choices": list(self.choices), "warning": self.warning,
+            "dangerous": self.dangerous or None,
         }
         return {name: value for name, value in fields.items() if value not in (None, "", [])}
 

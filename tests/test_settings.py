@@ -1,5 +1,6 @@
 """One writable device setting: what it accepts and how it is shown."""
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -114,6 +115,17 @@ def test_describe_leaves_out_empty_fields():
         "choices": ["lithium", "User"], "warning": "loads presets"}
     assert SWITCH.describe() == {"key": "discharge", "title": "Discharge", "kind": "switch"}
     assert ANY.describe()["min"] == 0  # zero is a value, not empty
+
+
+def test_dangerous_goes_with_the_warning():
+    off = Setting(key="k", title="K", kind="switch", warning="cuts the power",
+                  warning_value=False, dangerous=True)
+    assert off.is_dangerous(False) and not off.is_dangerous(True)
+    assert replace(off, warning_value=None).is_dangerous(True)
+    assert not replace(off, dangerous=False).is_dangerous(False)
+    assert not replace(off, warning="").is_dangerous(False)
+    assert off.describe()["dangerous"] is True
+    assert "dangerous" not in KIND.describe()
 
 
 def test_same():

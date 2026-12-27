@@ -216,6 +216,7 @@ async def test_a_driver_has_no_settings_unless_it_says_so():
     driver = ExampleCharger(None, None)
     assert driver.settings == () and driver.private_settings == frozenset()
     assert driver.setting_values({1: b"\x00"}) == {}
+    assert driver.not_applicable("x", {}) == ""
     assert driver.check_setting("x", 1, {}) is None
     with pytest.raises(DriverError, match="cannot write settings"):
         await driver.write_setting("x", 1)
@@ -224,7 +225,7 @@ async def test_a_driver_has_no_settings_unless_it_says_so():
 @pytest.mark.parametrize("fake, real", [(FakeBattery, WattcycleBattery),
                                         (FakeCharger, RenogyCharger)])
 async def test_fake_drivers_record_setting_writes(fake, real):
-    for member in ("settings", "setting_values", "check_setting"):
+    for member in ("settings", "setting_values", "check_setting", "not_applicable"):
         assert getattr(fake, member) is getattr(real, member)
     assert fake([bat()]).settings is real.settings  # not shadowed by the raw bytes
     written = []

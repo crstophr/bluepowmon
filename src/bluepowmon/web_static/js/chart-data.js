@@ -101,7 +101,7 @@ function ask(device, keys, from, to, points, now, signal) {
 }
 
 /**
- * {from, to, bucket, times, entries, begins, marks, notes}
+ * {from, to, zoomed, bucket, times, entries, begins, marks, notes}
  *   entries  by series id, as long as times: {avg, min, max}, null in a gap, or undefined
  *            where only other series have a point
  *   begins   [{device, time, some}]: no readings from before that time, or not of all fields
@@ -129,7 +129,7 @@ async function load({ series, range, zoom, points }, signal) {
   return {
     // all time begins where the data does
     from: !zoom && range.id === "all" ? merged.times[0] ?? from : from,
-    to, bucket: (to - from) / count, ...merged, ...past,
+    to, zoomed: zoom !== null, bucket: (to - from) / count, ...merged, ...past,
     begins: answers.filter((a) => a.truncated_before).map((a) => {
       const time = seconds(a.truncated_before);
       return { device: a.device, time,
@@ -224,9 +224,9 @@ async function alerts(devices, from, to, now, signal) {
  *   {series: [{...series, scale, shared, unscaled, line, low, high}],
  *    axes: [{scale, unit, names}], ranges: {scale: [lowest, highest]}}
  * A unit without an axis is drawn on the one of the nearest values (`shared`: its unit).
- * States without an axis are drawn on a scale of their own: they are names, not
- * quantities, and beside voltages or percents their steps could not be seen. That scale
- * keeps them at the bottom, below most of the lines.
+ * States without an axis are drawn on a scale of their own each: they are names, not
+ * quantities, and beside voltages, percents or larger codes their steps could not be
+ * seen. That scale keeps them at the bottom, below most of the lines.
  */
 export function plotted(series, entries) {
   const drawn = series.filter((s) => entries[s.id]).map((s) => {
@@ -238,28 +238,30 @@ export function plotted(series, entries) {
       line: each(middle), low: each((e) => e.min ?? e.avg), high: each((e) => e.max ?? e.avg),
     };
   });
-  const scales = [...new Set(drawn.map((s) => s.scale))].map((scale) => {
-    const own = drawn.filter((s) => s.scale === scale);
+  const scaleOf = (scale, own) => {
     const values = own.flatMap((s) => [...s.low, ...s.high]).filter((v) => typeof v === "number");
     return {
       scale, unit: own[0].unit, state: own[0].stepped, names: namesOf(own),
       low: Math.min(...values), high: Math.max(...values), known: values.length > 0,
     };
-  });
+  };
+  const scales = [...new Set(drawn.map((s) => s.scale))].map(
+    (scale) => scaleOf(scale, drawn.filter((s) => s.scale === scale)));
   const known = scales.filter((s) => s.known);
   const axes = [...known.filter((s) => !s.state), ...known.filter((s) => s.state)].slice(0, 2);
   const chosen = new Map(scales.map((s) => [s.scale, s]));
   for (const s of known) if (!axes.includes(s) && !s.state) chosen.set(s.scale, nearest(s, axes));
+  const placed = drawn.map((s) => {
+    const on = chosen.get(s.scale), unscaled = s.stepped && !axes.includes(on);
+    return { ...s, scale: unscaled ? s.id : on.scale,
+      shared: on.scale === s.scale ? null : on.unit, unscaled };
+  });
+  const states = [...axes.filter((s) => s.state),
+    ...placed.filter((s) => s.unscaled).map((s) => scaleOf(s.id, [s])).filter((s) => s.known)];
   return {
-    series: drawn.map((s) => {
-      const on = chosen.get(s.scale);
-      return {
-        ...s, scale: on.scale, shared: on.scale === s.scale ? null : on.unit,
-        unscaled: s.stepped && !axes.includes(on),
-      };
-    }),
+    series: placed,
     axes: axes.map(({ scale, unit, names }) => ({ scale, unit, names })),
-    ranges: Object.fromEntries(known.filter((s) => s.state).map((s) => {
+    ranges: Object.fromEntries(states.map((s) => {
       const values = [s.low, s.high, ...Object.keys(s.names ?? {}).map(Number)];
       const low = Math.min(...values), high = Math.max(...values), room = (high - low || 1) / 5;
       return [s.scale, [low - room, high + (axes.includes(s) ? room : 20 * room)]];

@@ -59,7 +59,8 @@ nav svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-wi
 .lost { margin-bottom: 12px; }
 [role="status"] { position: sticky; top: 8px; z-index: 1; }
 .alerts { list-style: none; display: grid; gap: 8px; margin-bottom: 14px; }
-.alert { display: flex; gap: 10px; }
+.alert { display: flex; gap: 10px; text-decoration: none; }
+a.alert:hover { text-decoration: underline; }
 .alert strong { text-transform: capitalize; }
 .alert span { overflow-wrap: anywhere; }
 .urgent, .lost { color: var(--urgent); background: var(--urgent-back); }
@@ -86,9 +87,11 @@ h3 { font-size: .95rem; }
 .day path { fill: none; stroke: var(--flow); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; stroke-linecap: round; }
 .day .area { fill: var(--flow); fill-opacity: .14; stroke: none; }
 .mode { position: relative; display: flex; align-items: center; gap: 4px; margin-top: 12px; }
-.mode span { margin-right: auto; font-size: .9rem; color: var(--dim); }
+.mode > span { margin-right: auto; font-size: .9rem; color: var(--dim); }
 button { min-height: 44px; padding: 0 16px; font: inherit; border-radius: 8px; border: 1px solid var(--edge); background: none; color: var(--dim); }
 .mode button { text-transform: capitalize; }
+.choice { display: flex; gap: 4px; }
+.choice button, .forms button, .log + button { cursor: pointer; }
 button[aria-pressed="true"] { background: var(--track); color: var(--text); font-weight: 650; border-color: var(--dim); }
 .linked { position: relative; margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--edge); }
 /* a link that covers the card or section it is in; what lies above it is positioned */
@@ -145,8 +148,9 @@ h4 span { font-weight: 400; color: var(--dim); }
 .live.old .spark path { stroke: var(--dim); }
 
 .token { max-width: 400px; margin: 12vh auto 0; display: grid; gap: 10px; width: calc(100% - 24px); }
-.token input { font: inherit; min-height: 44px; padding: 0 12px; border: 1px solid var(--dim); border-radius: 8px; background: var(--page); color: var(--text); width: 100%; }
-.token button { background: var(--accent); color: var(--on-accent); border: 0; font-weight: 650; }
+input:not([type="checkbox"]), select { font: inherit; min-height: 44px; min-width: 0; padding: 0 12px; border: 1px solid var(--dim); border-radius: 8px; background: var(--page); color: var(--text); }
+.token input { width: 100%; }
+.token button, .go:enabled { background: var(--accent); color: var(--on-accent); border: 0; font-weight: 650; }
 .error { color: var(--urgent); min-height: 1.4em; }
 
 /* charts. The eight colours were checked for colour blindness, each next to the one
@@ -192,8 +196,36 @@ summary::before { content: "›"; flex: none; width: 1em; text-align: center; co
 [open] > summary::before { transform: rotate(90deg); }
 .picker { margin-top: 14px; }
 .picker .more { width: 100%; font-weight: 600; }
-.picker input[type="search"] { font: inherit; width: 100%; min-height: 44px; margin: 10px 0 4px; padding: 0 12px; border: 1px solid var(--dim); border-radius: 8px; background: var(--page); color: var(--text); }
+.picker input[type="search"] { width: 100%; margin: 10px 0 4px; }
 fieldset { margin: 0 0 8px; padding: 0; border: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); }
 legend { padding: 4px 0; font-size: .82rem; color: var(--dim); }
-.picker label { display: flex; align-items: center; gap: 10px; min-height: 44px; }
-.picker [type="checkbox"] { flex: none; width: 20px; height: 20px; accent-color: var(--accent); }
+.picker label, .tick { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+[type="checkbox"] { flex: none; width: 20px; height: 20px; accent-color: var(--accent); }
+
+/* settings, events, and the sheet of a change */
+.forms { display: grid; gap: 14px; max-width: 640px; }
+.settings, .log, .also { list-style: none; }
+.settings li, .log li { padding: 10px 0; border-top: 1px solid var(--edge); overflow-wrap: anywhere; }
+.forms h2 { margin-bottom: 6px; }
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.top > span { flex: 1 1 150px; }
+.off { color: var(--dim); }
+.number { display: flex; align-items: center; gap: 8px; margin: 6px 0 2px; }
+.number input { flex: 0 1 130px; }
+.number button { margin-left: auto; }
+.forms button, .actions button:enabled { color: var(--text); }
+.filter { justify-content: start; margin-bottom: 12px; }
+.log small { display: block; }
+.forms .read { margin: 8px 0 10px; }
+.tier { margin-right: 6px; padding: 1px 6px; border-radius: 5px; font-size: .8rem; }
+.tier:not(.urgent, .warning, .info) { background: var(--track); }
+dialog { width: min(480px, 100% - 24px); max-height: calc(100dvh - 24px); overflow-y: auto; overscroll-behavior: contain; padding: 16px; border: 1px solid var(--edge); border-radius: 14px; background: var(--card); color: var(--text); overflow-wrap: anywhere; }
+dialog::backdrop { background: #000a; }
+dialog h2:focus { outline: none; }
+dialog p { margin: 8px 0; }
+.diff { font-size: 1.3rem; }
+.also { padding-left: 12px; }
+.actions { display: flex; flex-wrap: wrap; justify-content: end; gap: 8px; margin-top: 14px; }
+.actions button:disabled { opacity: .55; }
+.actions .go:enabled { color: var(--on-accent); }
+.actions button:enabled { cursor: pointer; }

@@ -258,11 +258,13 @@ async def _demo(cfg: Config, offline: str | None, proposal_s: float) -> None:
         store.close()
 
 
-def _run_demo(port: int, offline: str | None, proposal_s: float) -> int:
+def _run_demo(port: int, offline: str | None, proposal_s: float,
+              read_only: str | None) -> int:
     log.info("demonstration: all devices and readings are made up")
+    log.info("writes are allowed: changes reach the made-up devices only")
     # removed last, when no thread uses the database any more
     with tempfile.TemporaryDirectory(prefix="bluepowmon-demo-") as folder:
-        cfg = demo.config(str(Path(folder) / "demo.db"), port)
+        cfg = demo.config(str(Path(folder) / "demo.db"), port, read_only)
         try:
             asyncio.run(_demo(cfg, offline, proposal_s))
         except KeyboardInterrupt:
@@ -298,6 +300,8 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
                        help=f"this device stops answering after {demo.OFFLINE_AFTER_S} s")
     shown.add_argument("--proposal-ttl", type=_whole(1, 86400), default=PROPOSAL_S,
                        metavar="SECONDS", help="how long a proposed change can be applied")
+    shown.add_argument("--read-only", choices=demo.BATTERIES,
+                       help="changes to this battery's own settings are not allowed")
     args = parser.parse_args(argv)
     if args.command == "demo" and args.config is not None:
         parser.error("demo has no --config")
@@ -311,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
     if args.command == "demo":
-        return _run_demo(args.port, args.offline, args.proposal_ttl)
+        return _run_demo(args.port, args.offline, args.proposal_ttl, args.read_only)
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:

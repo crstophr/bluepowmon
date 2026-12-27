@@ -76,9 +76,10 @@ export function history(device, fields, hours, points, { endHoursAgo = 0, signal
   return request(`/api/devices/${encodeURIComponent(device)}/history?${query}`, { signal });
 }
 
-/** The events of a device, newest first. */
+/** The events of a device, newest first; with "" those of the service, without one all. */
 export function events(device, hours, limit, signal) {
-  return request(`/api/events?${new URLSearchParams({ device, hours, limit })}`, { signal });
+  const query = new URLSearchParams({ hours, limit, ...(device !== undefined && { device }) });
+  return request(`/api/events?${query}`, { signal });
 }
 
 /** This moment, for since(). */
@@ -172,20 +173,26 @@ export function connect(changed) {
     }
   }
 
+  /** Asks for the status now, beside the poll. */
+  async function update() {
+    const turn = ++asked, askedAt = moment();
+    try {
+      apply(turn, askedAt, await request("/api/status", { timeout: POLL_TIMEOUT_MS }));
+    } catch { /* the poll brings it, or says what is wrong */ }
+  }
+
   unauthorized = (token) => set({ token, status: null, lost: null });
   document.addEventListener("visibilitychange", poll);
   poll();
 
   return {
+    update,
     /** Has the service read a device now, or throws a RequestError. */
     async refresh(device) {
       await request(`/api/devices/${encodeURIComponent(device)}/refresh`,
         { method: "POST", timeout: REFRESH_TIMEOUT_MS });
       // That answer has the status too, but its age is unknown if the page slept
-      const turn = ++asked, askedAt = moment();
-      try {
-        apply(turn, askedAt, await request("/api/status", { timeout: POLL_TIMEOUT_MS }));
-      } catch { /* the device was read; the poll brings it, or says what is wrong */ }
+      await update();
     },
     useToken(text) {
       // a header cannot hold anything else, and no token of the service does

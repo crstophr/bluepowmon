@@ -41,6 +41,25 @@ export function inShownUnit(value, unit) {
   return inFahrenheit(unit) ? value * 1.8 + 32 : value;
 }
 
+/** The other way: what was typed in the unit shown, in `unit`. */
+export function fromShownUnit(value, unit) {
+  return inFahrenheit(unit) ? (value - 32) / 1.8 : value;
+}
+
+/** A value of a setting: as it is, neither rounded nor with a sign for its direction. */
+export function settingText({ unit = "" }, value) {
+  if (value === null || value === undefined) return "not known";
+  if (typeof value !== "number") return parts(value)[0];
+  return `${number(inShownUnit(value, unit), 3)} ${shownUnit(unit)}`.trim();
+}
+
+/** A value that the service has put into words, such as "14.0 V". Only a temperature is
+ *  not yet in the unit shown. */
+export function said(text) {
+  const celsius = /^(-?[\d.]+) C$/.exec(text ?? "");
+  return celsius ? settingText({ unit: "C" }, Number(celsius[1])) : text || "not known";
+}
+
 /** A number at an axis whose numbers are `step` apart. */
 export function tick(value, step) {
   return number(value, String(Number(step.toPrecision(6))).split(".")[1]?.length ?? 0, true);

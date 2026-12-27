@@ -1,6 +1,7 @@
 // The first screen: active alerts, and a card for every battery with its chargers.
 import { html, useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
 import { freshness, history, moment, since } from "./api.js";
+import { Buttons } from "./change.js";
 import { age, estimate, fieldParts, parts, show, sign } from "./format.js";
 import { deviceLink } from "./hash.js";
 import { paths, pointsOf } from "./spark.js";
@@ -33,7 +34,8 @@ export function Overview(state) {
     <${Alerts} devices=${devices} />
     <div class="cards">
       ${batteries.map((b) => html`
-        <${Battery} key=${b.name} device=${b} chargers=${b.chargers} time=${state.askedAt} />`)}
+        <${Battery} key=${b.name} device=${b} chargers=${b.chargers} time=${state.askedAt}
+          change=${state.change} />`)}
       ${others.map((c) => html`
         <article key=${c.name} class=${c.old ? "card old" : "card"}>
           <${Heading} device=${c} link />
@@ -49,13 +51,14 @@ export function Alerts({ devices }) {
   return alerts.length > 0 && html`
     <ul class="alerts" aria-label="Active alerts">
       ${alerts.map((a) => html`
-        <li key=${`${a.device} ${a.key}`} class=${`alert ${TIERS[rank(a)]}`}>
-          <strong>${a.tier}</strong><span><b>${a.device}:</b> ${a.message}</span>
+        <li key=${`${a.device} ${a.key}`}>
+          <a class=${`alert ${TIERS[rank(a)]}`} href=${`#/events/${encodeURIComponent(a.device)}`}>
+            <strong>${a.tier}</strong><span><b>${a.device}:</b> ${a.message}</span></a>
         </li>`)}
     </ul>`;
 }
 
-function Battery({ device, chargers, time }) {
+function Battery({ device, chargers, time, change }) {
   const shown = device.fields.filter((f) => f.overview);
   const main = shown.find((f) => f.unit === "%");
   const level = main && device.now.values[main.key];
@@ -75,7 +78,7 @@ function Battery({ device, chargers, time }) {
       ${line && html`<p class="state">${line}</p>`}
       <${Facts} device=${device} fields=${shown.filter((f) => f !== main)} />
       ${main && html`<${DayLine} device=${device.name} field=${main} time=${time} />`}
-      <${Mode} device=${device} />
+      <${Mode} device=${device} change=${change} />
       ${chargers.map((c) => html`
         <section key=${c.name} class=${c.old ? "linked old" : "linked"}>
           <${Heading} device=${c} level="h3" link />
@@ -105,16 +108,15 @@ function Facts({ device, fields }) {
     </dl>`;
 }
 
-/** Only shown as yet. */
-function Mode({ device }) {
+/** Shows the old mode until the change has been confirmed and made. */
+function Mode({ device, change }) {
   const option = device.options.find((o) => o.key === "mode");
   return device.controllable && option && html`
-    <div class="mode" role="group" aria-label=${`${option.title} of ${device.name}`}>
-      <span>${option.title}</span>
-      ${option.choices.map((choice) => html`
-        <button key=${choice} type="button" disabled aria-pressed=${choice === device.now.mode}>
-          ${choice}
-        </button>`)}
+    <div class="mode">
+      <span role="status">${change.waiting(device.name, option.key) ? "Checking…" : option.title}</span>
+      <${Buttons} label=${`${option.title} of ${device.name}`} value=${device.now.mode}
+        choices=${option.choices.map((c) => [c, c])}
+        choose=${(mode) => change.ask(device.name, option.key, mode)} />
     </div>`;
 }
 

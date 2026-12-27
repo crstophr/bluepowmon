@@ -115,6 +115,7 @@ _WRITABLE = {item.setting.key: item for item in (
         key="battery_type", title="Battery type", kind="choice", choices=("lithium", "user"),
         warning="Choosing user loads the charger's presets, including 14.8 V equalization, "
                 "which is above this battery's 14.6 V limit.",
+        warning_value="user", dangerous=True,
     ), 0xE004),
     _volts("over_voltage_protection", "Over voltage protection", 0xE005, 14.0, 16.0,
            limit=_CHARGE_VOLTAGE),
@@ -513,16 +514,20 @@ class RenogyCharger(ChargerDriver):
                 values[key] = word / item.scale if item.scale > 1 else word
         return values
 
-    def check_setting(self, key: str, value: Value, current: Mapping[str, Value]) -> None:
+    def not_applicable(self, key: str, current: Mapping[str, Value]) -> str:
         item = _WRITABLE.get(key)
-        if item is None or not item.types:
-            return
         battery_type = current.get("battery_type")
-        if battery_type not in item.types:
-            raise ValueError(
-                f"{key}: can only be set with battery type {' or '.join(item.types)}; "
+        if item is None or not item.types or battery_type in item.types:
+            return ""
+        return (f"can only be set with battery type {' or '.join(item.types)}; "
                 f"it is {battery_type or 'unknown'}")
-        if battery_type != "user":
+
+    def check_setting(self, key: str, value: Value, current: Mapping[str, Value]) -> None:
+        reason = self.not_applicable(key, current)
+        if reason:
+            raise ValueError(f"{key}: {reason}")
+        item = _WRITABLE.get(key)
+        if item is None or not item.types or current.get("battery_type") != "user":
             return
         for higher, lower, may_equal in _ORDER:
             if key not in (higher, lower):

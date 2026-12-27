@@ -3,22 +3,26 @@ import {
   html, render, useEffect, useErrorBoundary, useRef, useState,
 } from "../vendor/htm-preact.module.js";
 import { connect } from "./api.js";
+import { declared, Sheet, useChange } from "./change.js";
 import { Devices } from "./device.js";
+import { Events } from "./events.js";
 import { localTime } from "./format.js";
 import { History } from "./history.js";
 import { Overview } from "./overview.js";
-
-const Later = () => html`<p class="notice">This screen is coming in a later step.</p>`;
+import { Settings } from "./settings.js";
+import { remember } from "./storage.js";
 
 // Every screen registers here: its hash is #/<id>, and what follows the id in the hash
 // is its `path`. A screen gets that and the state of connect() in api.js, in which
-// catalogue and status are there, and refresh(device) from there. `wide`: in the menu of a wide window only.
+// catalogue and status are there, refresh(device) from there, forget() for the token, and
+// `change`: what useChange() gives, with `version`, which grows when `own` settings of a
+// device or an `option` may have changed. `wide`: in the menu of a wide window only.
 const SCREENS = [
   { id: "overview", title: "Overview", view: Overview, icon: "M4 13h6V4H4zM14 9h6V4h-6zM4 20h6v-3H4zM14 20h6v-7h-6z" },
   { id: "devices", title: "Devices", view: Devices, icon: "M3 7h16v10H3zM22 10v4M7 10v4M11 10v4" },
   { id: "history", title: "History", view: History, icon: "M3 3v18h18M7 15l4-5 4 3 5-7" },
-  { id: "events", title: "Events", view: Later, wide: true, icon: "M6 17V11a6 6 0 0 1 12 0v6l2 1H4zM10 21h4" },
-  { id: "settings", title: "Settings", view: Later, icon: "M4 7h9M19 7h1M4 17h1M11 17h9M13 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M5 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0" },
+  { id: "events", title: "Events", view: Events, wide: true, icon: "M6 17V11a6 6 0 0 1 12 0v6l2 1H4zM10 21h4" },
+  { id: "settings", title: "Settings", view: Settings, icon: "M4 7h9M19 7h1M4 17h1M11 17h9M13 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M5 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0" },
 ];
 
 function route() {
@@ -30,6 +34,26 @@ function App() {
   const [state, setState] = useState(null);
   const [{ screen, path }, setRoute] = useState(route);
   const connection = useRef(null);
+  const [version, setVersion] = useState({ own: 0, option: 0 });
+  const change = useChange(async (target, key, sent) => {
+    const { own } = declared(state.catalogue, target, key);
+    const kind = own ? "own" : "option";
+    const changed = () => setVersion((v) => ({ ...v, [kind]: v[kind] + 1 }));
+    changed();
+    if (!sent) return;
+    if (!own) {
+      await connection.current.update();
+      return;
+    }
+    try {
+      await connection.current.refresh(target);
+    } catch { /* its age shows that there is no new reading */ }
+    changed(); // some settings are in the reading
+  });
+  const forget = () => {
+    remember("token");
+    connection.current.update(); // refused, if the Pi wants one
+  };
   useEffect(() => {
     connection.current = connect(setState);
     addEventListener("hashchange", () => {
@@ -50,9 +74,12 @@ function App() {
       <h1>${screen.title}</h1>
       ${state?.status
         ? html`<${Screen} key=${screen.id} view=${screen.view} path=${path} ...${state}
+            change=${{ ...change, version }} forget=${forget}
             refresh=${(name) => connection.current.refresh(name)} />`
         : html`<p class="notice">Loading…</p>`}
-    </main>`;
+    </main>
+    <div>${change.state?.shown && state?.catalogue && html`
+      <${Sheet} change=${change} catalogue=${state.catalogue} />`}</div>`;
 }
 
 function Menu({ current, version }) {

@@ -288,6 +288,11 @@ class Driver(ABC):
         passed Setting.parse. ``current`` is from setting_values and may lack keys."""
         return None
 
+    def not_applicable(self, key: str, current: Mapping[str, Value]) -> str:
+        """Why this setting cannot be changed at present, whatever the value, or "".
+        For display; check_setting must refuse the same. ``current`` as there."""
+        return ""
+
     async def write_setting(self, key: str, value: Value) -> None:
         """Write once and return after the device acknowledged. Raises
         DriverError, WriteRejected if the device answers with a refusal."""

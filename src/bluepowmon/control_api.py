@@ -615,11 +615,16 @@ class ControlApi:
             return self._clean({
                 "device": device, "source": "read now" if live else "daily copy",
                 "as_of": _iso(as_of), "allow_writes": m.allow_writes,
-                "writable": [{**s.describe(), "value": values.get(s.key)}
-                             for s in m.driver.settings],
+                "writable": [self._writable(m, s, values) for s in m.driver.settings],
                 "decoded": [{"name": name, "value": value}
                             for name, value in m.driver.describe_settings(public)
                             if not _undecoded(value, public.values())]})
+
+    @staticmethod
+    def _writable(m: DeviceMonitor, s: Setting, values: dict[str, Value]) -> dict[str, Any]:
+        reason = m.driver.not_applicable(s.key, values)
+        return {**s.describe(), "value": values.get(s.key),
+                **({"not_applicable": reason} if reason else {})}
 
     async def _read_all(self, m: DeviceMonitor) -> tuple[float, float, dict[int, bytes], Any]:
         async with m.operation():
@@ -742,6 +747,7 @@ class ControlApi:
             "change_id": change_id, "target": p.target, "key": p.setting.key,
             "title": p.setting.title, "old": _shown(p.setting, p.old),
             "new": p.setting.show(p.new), "warnings": warnings,
+            "dangerous": p.setting.is_dangerous(p.new),
             "expires_at": _iso(self._wall() + self._proposal_s), "next_step": NEXT_STEP})
 
     # --- applying -------------------------------------------------------------------------

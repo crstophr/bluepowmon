@@ -1,19 +1,19 @@
 // The Devices tab: the list of devices, and the frame around the parts of one device.
 import { html } from "../vendor/htm-preact.module.js";
+import { DeviceEvents } from "./events.js";
 import { decoded, deviceLink } from "./hash.js";
 import { DeviceCharts } from "./history.js";
 import { Live } from "./live.js";
 import { devicesNow, Heading } from "./overview.js";
-
-const Later = () => html`<p class="notice">This part is coming in a later step.</p>`;
+import { DeviceSettings } from "./settings.js";
 
 // The parts of a device: the hash is #/devices/<name>/<id>, and what follows is the
 // part's `path`. In Charts that is the keys of the fields to show, and the time.
 const PARTS = [
   { id: "live", title: "Live", view: Live },
   { id: "charts", title: "Charts", view: DeviceCharts },
-  { id: "settings", title: "Settings", view: Later },
-  { id: "events", title: "Events", view: Later },
+  { id: "settings", title: "Settings", view: DeviceSettings },
+  { id: "events", title: "Events", view: DeviceEvents },
 ];
 
 export function Devices({ path: [name, part, ...path], ...state }) {
@@ -24,7 +24,7 @@ export function Devices({ path: [name, part, ...path], ...state }) {
     <a class="back" href="#/devices">‹ All devices</a>
     ${device
       ? html`<${Device} key=${device.name} device=${device} part=${shown} path=${path}
-          refresh=${state.refresh} />`
+          state=${state} />`
       : html`<p class="notice">There is no such device.</p>`}`;
 }
 
@@ -54,7 +54,7 @@ function Entry({ device, level }) {
       ${alerts > 0 && ` · ${alerts} active ${alerts === 1 ? "alert" : "alerts"}`}</p>`;
 }
 
-function Device({ device, part, path, refresh }) {
+function Device({ device, part, path, state }) {
   return html`
     <div class=${device.old ? "card old" : "card"}>
       <${Heading} device=${device} />
@@ -65,5 +65,5 @@ function Device({ device, part, path, refresh }) {
         <a key=${p.id} href=${deviceLink(device.name, p.id)}
           aria-current=${p === part ? "page" : undefined}>${p.title}</a>`)}
     </div>
-    <${part.view} device=${device} path=${path} refresh=${refresh} />`;
+    <${part.view} ...${state} device=${device} path=${path} />`;
 }

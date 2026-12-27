@@ -55,7 +55,7 @@ function readTime(text = "") {
   const zoom = { from: Number(from), to: Number(to) };
   return {
     range: RANGES.find((r) => r.id === id) ?? DEFAULT_RANGE,
-    zoom: zoom.from > 0 && zoom.to > zoom.from ? zoom : null,
+    zoom: zoom.from > 0 && zoom.to > zoom.from && zoom.from < serviceNow() ? zoom : null,
   };
 }
 
@@ -127,9 +127,10 @@ function useSlots(ids) {
 /** What time is shown, whether something is loading, and what went wrong. */
 function State({ history: { found, loading, error, retry }, zoom, reset }) {
   const from = zoom?.from ?? found?.from;
+  const to = zoom?.to ?? (found?.zoomed ? found.to : undefined); // undefined is now
   return html`
     <div class="shown">
-      <span>${from && timeRange(from, zoom?.to)}</span>
+      <span>${from && timeRange(from, to)}</span>
       ${loading && html`<span class="loading">Loading…</span>`}
       ${zoom && html`<button type="button" onClick=${reset}>Reset zoom</button>`}
     </div>
@@ -145,7 +146,8 @@ function Plot({ series, found, zoom, zoomed, failed, remove }) {
   // the cursor may be from before the last change of the data
   const at = cursor?.indexes.length === drawn.series.length ? cursor : null;
   const label = `Chart of ${drawn.series.map((s) => `${s.device} ${s.field.title}`).join(", ")}`;
-  const empty = found && !found.times.length;
+  const empty = found && (!found.times.length || (drawn.series.length > 0
+    && !drawn.series.some((s) => found.entries[s.id].some(Boolean))));
   // Each part has an element of its own: this Preact can put a component that begins or
   // ends with something conditional in the wrong place among its neighbours
   return html`

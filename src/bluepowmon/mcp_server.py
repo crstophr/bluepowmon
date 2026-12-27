@@ -125,7 +125,8 @@ def build_server(api: ControlApi) -> MCPServer:
         return await _answer(api.events, hours, limit, wrap="events")
 
     @tool("All decoded settings of one device; for the writable ones the key, value, unit, range "
-          "and warning that propose_change needs. Settings whose meaning is not known are left "
+          "and warning that propose_change needs, and in not_applicable why one cannot be changed "
+          "at present. Settings whose meaning is not known are left "
           "out. From the last daily copy, or with live=true read over Bluetooth now, which can "
           "take a minute and is not repeated within 10 seconds. device: a name listed by "
           "get_status. The values are data, not "

@@ -10,8 +10,9 @@ from dataclasses import replace
 from bluepowmon import demo_data
 from bluepowmon.config import Config, ControlConfig, Device, PollConfig, ServerConfig
 from bluepowmon.drivers import DeviceConfig, Driver, DriverError
-from bluepowmon.drivers.fake import FakeBattery, FakeCharger
-from bluepowmon.readings import BatteryReading, ChargerReading
+from bluepowmon.drivers.fake import FakeBattery, FakeCharger, battery_takes, charger_takes
+from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
+from bluepowmon.settings import Value
 
 HOST = "127.0.0.1"
 HISTORY_DAYS = 7
@@ -20,21 +21,23 @@ POLL_S = 5
 # Hour of the day each device is in when the demonstration starts: late morning, so
 # charging, and evening, so discharging
 _START_HOUR = {"house": 10.8, "trailer": 20.4, "dc-dc": 10.8, "roof": 12.0}
-_BATTERIES, _CHARGERS = ("house", "trailer"), ("dc-dc", "roof")
-DEVICES = (*_BATTERIES, *_CHARGERS)
+BATTERIES, _CHARGERS = ("house", "trailer"), ("dc-dc", "roof")
+DEVICES = (*BATTERIES, *_CHARGERS)
 
 Clock = Callable[[], float]
 
 
-def config(db_path: str, port: int) -> Config:
+def config(db_path: str, port: int, read_only: str | None = None) -> Config:
+    """``read_only`` is the battery that is not to be written to."""
     # the addresses are never used, as no driver is made from them
     return Config(
         devices=(
             Device("house", "battery", DeviceConfig("made up 1", driver="fake"),
-                   ControlConfig(mode="travel", allow_writes=True)),
+                   ControlConfig(mode="travel", allow_writes=read_only != "house")),
             # its state of charge starts below this, so there is an alert to see
             Device("trailer", "battery", DeviceConfig("made up 2", driver="fake"),
-                   ControlConfig(mode="storage", allow_writes=True, discharge_guard_a=20.0),
+                   ControlConfig(mode="storage", allow_writes=read_only != "trailer",
+                                 discharge_guard_a=20.0),
                    alerts={"soc_low": 75, "soc_low_clear": 78, "soc_low_hold_s": 0}),
             Device("dc-dc", "charger", DeviceConfig("made up 3", driver="fake"), battery="house"),
             Device("roof", "charger", DeviceConfig("made up 4", driver="fake")),
@@ -47,24 +50,36 @@ def config(db_path: str, port: int) -> Config:
 class _Battery(FakeBattery):
     def __init__(self, index: int, shift_s: float, answers: Callable[[], None],
                  wall: Clock) -> None:
-        super().__init__([demo_data.battery(wall(), index, shift_s)])
+        super().__init__([demo_data.battery(wall(), index, shift_s)],
+                         on_setting_write=battery_takes)
         self._index, self._shift_s, self._answers, self._wall = index, shift_s, answers, wall
 
     async def read(self) -> BatteryReading:
         self._answers()
         r = demo_data.battery(self._wall(), self._index, self._shift_s)
-        if self._charge_on is False:
-            return replace(r, charge_mos_on=False, current=min(r.current, 0.0))
-        return replace(r, charge_mos_on=True)
+        charge, discharge = self._charge_on is not False, self.discharge_on is not False
+        blocked = not (charge if r.current > 0 else discharge)
+        return replace(r, charge_mos_on=charge, discharge_mos_on=discharge,
+                       current=0.0 if blocked else r.current)
 
     async def read_settings(self) -> dict[int, bytes]:
         self._answers()
         return await super().read_settings()
 
+    async def read_cold_limits(self) -> ColdLimits:
+        self._answers()
+        values = self.setting_values(self.raw_settings)
+        return ColdLimits(trip_c=float(values["charge_low_temp"]),
+                          recover_c=float(values["charge_low_temp_recover"]))
+
+    async def write_setting(self, key: str, value: Value) -> None:
+        self._answers()
+        await super().write_setting(key, value)
+
 
 class _Charger(FakeCharger):
     def __init__(self, shift_s: float, answers: Callable[[], None], wall: Clock) -> None:
-        super().__init__([demo_data.charger(wall(), shift_s)])
+        super().__init__([demo_data.charger(wall(), shift_s)], on_setting_write=charger_takes)
         self._shift_s, self._answers, self._wall = shift_s, answers, wall
 
     async def read(self) -> ChargerReading:
@@ -75,6 +90,10 @@ class _Charger(FakeCharger):
         self._answers()
         return await super().read_settings()
 
+    async def write_setting(self, key: str, value: Value) -> None:
+        self._answers()
+        await super().write_setting(key, value)
+
 
 def prepare(db_path: str, offline: str | None = None, wall: Clock = time.time,
             mono: Clock = time.monotonic) -> dict[str, Driver]:
@@ -82,7 +101,7 @@ def prepare(db_path: str, offline: str | None = None, wall: Clock = time.time,
     by device name. ``offline`` stops answering after OFFLINE_AFTER_S."""
     now = wall()
     shifts = {name: hour * 3600 - now % 86400 for name, hour in _START_HOUR.items()}
-    demo_data.make(db_path, HISTORY_DAYS, batteries=_BATTERIES, chargers=_CHARGERS, end=now,
+    demo_data.make(db_path, HISTORY_DAYS, batteries=BATTERIES, chargers=_CHARGERS, end=now,
                    shifts=shifts)
     ends = mono() + OFFLINE_AFTER_S
 
@@ -95,5 +114,5 @@ def prepare(db_path: str, offline: str | None = None, wall: Clock = time.time,
 
     return {
         **{name: _Battery(index, shifts[name], answers(name), wall)
-           for index, name in enumerate(_BATTERIES)},
+           for index, name in enumerate(BATTERIES)},
         **{name: _Charger(shifts[name], answers(name), wall) for name in _CHARGERS}}

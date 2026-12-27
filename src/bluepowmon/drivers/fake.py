@@ -12,8 +12,8 @@ from dataclasses import replace
 from typing import Self
 
 from bluepowmon.drivers import BatteryDriver, ChargerDriver, DeviceConfig, DriverError, Find
-from bluepowmon.drivers.renogy import CHARGER_SETTINGS_BLOCKS, RenogyCharger
-from bluepowmon.drivers.wattcycle import BATTERY_SETTINGS_DPS, WattcycleBattery
+from bluepowmon.drivers.renogy import _WRITABLE, CHARGER_SETTINGS_BLOCKS, RenogyCharger
+from bluepowmon.drivers.wattcycle import WattcycleBattery, _writes
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
 from bluepowmon.settings import Value
 
@@ -36,12 +36,89 @@ class _Script:
         return item
 
 
+def _put(raw: dict[int, bytes], block: int, offset: int, word: int) -> None:
+    raw[block] = raw[block][:offset] + word.to_bytes(2, "big") + raw[block][offset + 2:]
+
+
+# data point written -> where a settings read has it: (data point, offset)
+_READ_AT = {
+    2: (1, 0), 4: (1, 12), 6: (1, 24), 8: (1, 36), 56: (50, 31), 71: (70, 0), 72: (70, 6),
+    77: (70, 30), 78: (70, 36), 80: (70, 45), 84: (70, 66), 86: (70, 75)}
+
+
+def _put_battery(raw: dict[int, bytes], key: str, value: Value) -> None:
+    for dp, payload in _writes(key, value):
+        word = int.from_bytes(payload, "big")
+        if dp in (84, 86):  # written in A, read back in 0.1 A, under the same flags
+            word = (word & 0xC000) | 10 * (word & 0x3FFF)
+        _put(raw, *_READ_AT[dp], word)
+
+
 def _default_battery_settings() -> dict[int, bytes]:
-    return {dp: bytes([dp, 0x00, 0x01]) for dp in BATTERY_SETTINGS_DPS}
+    raw = {1: bytes(60), 30: b"\x00\x01", 50: bytes(43), 70: bytes(90),
+           146: b"FAKE-1\x00\x00MADE-UP-00001\x00"}
+    for key, value in (
+            ("parallel_mode", False), ("charge_voltage_limit", 14.6),
+            ("charge_current_limit", 210), ("discharge_current_limit", 210),
+            ("discharge_cutoff_voltage", 10.0), ("charge_high_temp", 55),
+            ("charge_low_temp", 0), ("discharge_high_temp", 60), ("discharge_low_temp", -20),
+            ("sleep_timeout", 30)):
+        _put_battery(raw, key, value)
+    for offset, recover in ((6, 50), (18, 2), (30, 55), (42, -15)):
+        _put(raw, 1, offset, recover * 10 + 2730)
+    _put(raw, 70, 51, 1200)  # of the cut-off voltage
+    return raw
+
+
+def battery_takes(driver: FakeBattery, key: str, value: Value) -> None:
+    """For ``on_setting_write``: the write takes effect, as with a real battery."""
+    if key == "discharge":
+        driver.discharge_on = bool(value)
+    else:
+        _put_battery(driver.raw_settings, key, value)
+
+
+# What choosing a battery type loads, from register 0xE005 on and at 0xE011 and 0xE01B
+_PRESETS = {
+    "lithium": ((158, 155, 142, 142, 142, 133, 126, 120, 111), (120, 120, 30), 1),
+    "user": ((160, 155, 148, 146, 138, 132, 126, 120, 111), (120, 120, 30), 0)}
+
+
+def _put_register(raw: dict[int, bytes], register: int, word: int) -> None:
+    start = max(s for s, _ in CHARGER_SETTINGS_BLOCKS if s <= register)
+    _put(raw, start, 2 * (register - start), word)
+
+
+def _put_charger(raw: dict[int, bytes], key: str, value: Value) -> None:
+    if key == "battery_type":
+        voltages, durations, activation = _PRESETS[str(value)]
+        for start, words in ((0xE005, voltages), (0xE011, durations), (0xE01B, (activation,))):
+            for i, word in enumerate(words):
+                _put_register(raw, start + i, word)
+        _put_register(raw, _WRITABLE[key].register, 0 if value == "user" else 4)
+        return
+    _put_register(raw, _WRITABLE[key].register, round(float(value) * _WRITABLE[key].scale))
 
 
 def _default_charger_settings() -> dict[int, bytes]:
-    return {start: bytes(range(2 * count)) for start, count in CHARGER_SETTINGS_BLOCKS}
+    raw = {start: bytes(2 * count) for start, count in CHARGER_SETTINGS_BLOCKS}
+    raw[0x000C] = b"FAKE-CHARGER".ljust(16)
+    raw[0x001F] = b"MADE-UP-00002".ljust(18, b"\x00")
+    for key, value in (("battery_type", "lithium"), ("max_charging_current", 30),
+                       ("low_solar_cutoff", 0)):
+        _put_charger(raw, key, value)
+    return raw
+
+
+def charger_takes(driver: FakeCharger, key: str, value: Value) -> None:
+    """For ``on_setting_write``: the write takes effect, and in lithium type the boost
+    voltage moves others with it, as with the real charger."""
+    raw = driver.raw_settings
+    if key == "boost_voltage" and driver.setting_values(raw)["battery_type"] == "lithium":
+        word = round(float(value) * 10)
+        for register, offset in ((0xE005, 16), (0xE007, 0), (0xE009, 0), (0xE00A, -9)):
+            _put_register(raw, register, word + offset)
+    _put_charger(raw, key, value)
 
 
 class _SettingWrites:
@@ -108,6 +185,7 @@ class FakeBattery(_SettingWrites, BatteryDriver):
         self._ignore_writes = ignore_writes  # writes are acked but change nothing
         self._clock = clock  # if given, restamps each reading's ts
         self._charge_on: bool | None = None  # set by set_charge_mos
+        self.discharge_on: bool | None = None  # if set, every reading says so
         self.writes: list[bool] = []
         self.limit_reads = 0
 
@@ -121,6 +199,8 @@ class FakeBattery(_SettingWrites, BatteryDriver):
             raise TypeError(f"FakeBattery script item is not a BatteryReading: {r!r}")
         if self._charge_on is not None:
             r = replace(r, charge_mos_on=self._charge_on)
+        if self.discharge_on is not None:
+            r = replace(r, discharge_mos_on=self.discharge_on)
         if self._clock is not None:
             r = replace(r, ts=self._clock())
         return r
@@ -160,6 +240,7 @@ class FakeCharger(_SettingWrites, ChargerDriver):
     private_settings = RenogyCharger.private_settings
     setting_values = RenogyCharger.setting_values
     check_setting = RenogyCharger.check_setting
+    not_applicable = RenogyCharger.not_applicable
 
     @classmethod
     def from_config(cls, cfg: DeviceConfig, find: Find) -> FakeCharger:
