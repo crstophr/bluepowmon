@@ -12,6 +12,7 @@ hold; False resets it). One loop in AlertEngine.evaluate runs them all.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -63,6 +64,9 @@ class Context:
     # False: the device gave no reading since the service started, and its age counts
     # from that start, so the silence may be longer
     age_known: bool = True
+    # how long the battery's cold limits have not been readable, counted only while it gave
+    # readings. None: they have been read, or are not needed
+    limits_unread_s: float | None = None
 
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
@@ -85,9 +89,11 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "battery_silent_urgent": 7200, "battery_silent_urgent_hold_s": 0,
     "write_failed_hold_s": 0,
     "write_undelivered_hold_s": 0,
+    "limits_unread_urgent": 21600, "limits_unread_urgent_hold_s": 0,
     # warning
     "battery_warning_flag_hold_s": 60,
     "battery_silent": 1800, "battery_silent_hold_s": 0,
+    "limits_unread": 1800, "limits_unread_hold_s": 0,
     "soc_low": 25, "soc_low_clear": 28, "soc_low_hold_s": 60,
     "cell_spread": 0.050, "cell_spread_clear": 0.040, "cell_spread_hold_s": 600,
     "cell_spread_rest_a": 1.0,
@@ -156,7 +162,7 @@ class Rule:
     # the flags behind the alert, None when the data is missing: one that joins an
     # active alert raises it again
     members: Callable[[_View], frozenset[str] | None] | None = None
-    of_silence: bool = False  # the message needs no reading: it is about having none
+    of_silence: bool = False  # the message needs no reading: it is about something missing
 
 
 # --- getters: return None when their input data is missing ------------------
@@ -264,6 +270,22 @@ def _battery_back(v: _View) -> bool:
 
 def _charger_back(v: _View) -> bool:
     return not v.ctx.charger_enabled or v.ctx.charger is not None
+
+
+def _limits_unread(name: str) -> Cond:
+    return lambda v: (v.ctx.limits_unread_s or 0.0) >= v.th[name]
+
+
+# Not by a low time: it begins at 0 again after a restart.
+def _limits_read(v: _View) -> bool:
+    return v.ctx.limits_unread_s is None
+
+
+def _limits_unread_text(v: _View) -> str:
+    # without any limits there is no charge control
+    return "The battery's charge low-temperature limit cannot be read, so " + (
+        "charging is not controlled" if math.isnan(v.ctx.limits.trip_c)
+        else f"charging is switched on only at {COLD_TRIP_RANGE_C[1]:g} C or warmer")
 
 
 def _charger_fault(v: _View) -> bool | None:
@@ -442,6 +464,9 @@ RULES: list[Rule] = [
     _rule("write_undelivered", "Charge MOS command not getting through", U,
           _flag("write_undelivered"), _not(_flag("write_undelivered")),
           lambda v: "Charge MOS command is not reaching the battery"),
+    _rule("limits_unread_urgent", "Charge low-temperature limit not readable", U,
+          _limits_unread("limits_unread_urgent"), _limits_read, _limits_unread_text,
+          of_silence=True),
     # warning
     _rule("battery_warning_flag", "Battery warning", W,
           _when_battery(lambda r, v: bool(_unexpected_warnings(r, v))),
@@ -453,6 +478,9 @@ RULES: list[Rule] = [
           _silent(lambda c: c.battery_age_s, "battery_silent"),
           _battery_back,
           lambda v: _silence_text("battery", v.ctx.battery_age_s, v), of_silence=True),
+    _rule("limits_unread", "Charge low-temperature limit not readable", W,
+          _limits_unread("limits_unread"), _limits_read, _limits_unread_text,
+          of_silence=True),
     _band("soc_low", "Low state of charge", W, SOC, True,
           lambda v: f"State of charge {SOC(v)}% (limit {v.th['soc_low']:g}%)"),
     _rule("cell_spread", "Cell imbalance", W, _when_battery(_cell_spread),
@@ -554,9 +582,9 @@ _EVENT_MESSAGES: dict[str, str] = {
         "tried again in 3 days, or in calibration_days if that is less"
     ),
     "cold_limit_unread": (
-        "Charging waits: the changed charge low-temperature limit could not be read back "
-        "from the battery yet. It is switched on once that works, or once the cells are "
-        f"at {COLD_TRIP_RANGE_C[1]:g} C"
+        "Charging waits: the battery's charge low-temperature limit could not be read, and "
+        "the last known one may be out of date. Charging is switched on once it can be read, "
+        f"or once the cells are at {COLD_TRIP_RANGE_C[1]:g} C"
     ),
     "low_cell_on": (
         "A cell is low, so the battery is to be charged until it is full, whatever the "

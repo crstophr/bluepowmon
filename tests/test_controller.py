@@ -1849,3 +1849,24 @@ def test_a_change_of_mode_ends_the_low_cell_charge_and_it_can_start_again():
     assert not c.low_cell and "low_cell_off" in d.events and d.wanted_on
     assert feed(c, 120, 1, cells=(3.3,) * 4).wanted_on is False
     assert feed(c, 180, 3).wanted_on is True and c.low_cell
+
+
+# --- judging "on" again before it is sent -------------------------------------
+
+@pytest.mark.parametrize("certain", [False, True])
+@pytest.mark.parametrize(("temp", "age"), [
+    (-0.1, 5.0), (None, 5.0), (-273.0, 5.0), (150.0, 5.0), (20.0, 301.0), (20.0, None)])
+def test_on_may_never_go_out_cold_or_unknown(temp, age, certain):
+    assert not ctl().may_send_on(reading(charge_on=False, temp=temp), age, certain)
+
+
+def test_on_may_go_out_by_certain_limits_or_at_the_highest_trip():
+    c = ctl()
+    assert not c.may_send_on(None, None, certain=True)
+    assert c.may_send_on(reading(temp=0.0), 300.0, certain=True)
+    assert not c.may_send_on(reading(temp=9.9), 5.0, certain=False)
+    assert c.may_send_on(reading(temp=10.0), 5.0, certain=False)
+    c.doubt_limits()  # certain does not overrule what the controller knows
+    assert not c.may_send_on(reading(temp=9.9), 5.0, certain=True)
+    c = ctl(saved={"cold_latched": "1"})
+    assert not c.may_send_on(reading(temp=1.9), 5.0, certain=True)

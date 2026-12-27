@@ -14,8 +14,8 @@ Rules, in priority order (spec section 6):
    to be believed: on is wanted until the battery is full or the mode changes.
    That has no time limit. See _update_low_cell for when it may start again.
 3. Cold rule: never send "on" while the cell is cold, recovering, or unknown. While
-   changed limits have not been read back (doubt_limits), the highest trip a battery
-   can have counts as well.
+   the limits in use may be out of date (doubt_limits), the highest trip a battery can
+   have counts as well. The caller judges "on" once more before it sends it: may_send_on.
 4. Battery reports charge off with a charge-blocking protection flag: it is
    protecting itself.
 5. Reported state already matches: nothing to send.
@@ -110,8 +110,9 @@ class ChargeController:
             self._reset_attempts()
 
     def doubt_limits(self) -> None:
-        """The battery's limits were changed and the new ones are not known. Until
-        set_limits, "on" also needs a cell at or above the highest trip there can be."""
+        """The battery may have other limits than these: they were changed, or could not
+        be read. Until set_limits, "on" also needs a cell at or above the highest trip
+        there can be."""
         self._doubted = True
         self._doubt_reported = False
         self._coldest_in_doubt = math.inf
@@ -673,6 +674,16 @@ class ChargeController:
                 self._undelivered_since = mono  # keep the earliest
             if not self._write_failed and self._attempts > 0:
                 self._attempts -= 1
+
+    def may_send_on(
+        self, reading: BatteryReading | None, reading_age_s: float | None, certain: bool
+    ) -> bool:
+        """The cold rule once more, right before "on" is sent: the reading has aged and
+        the limits may be new since step(). certain: the limits were read from the
+        battery a short time ago. If not, the highest trip there can be counts as well."""
+        if not self._fresh(reading, reading_age_s) or self._cold_blocks(reading):
+            return False
+        return certain or _cell_temp(reading) >= COLD_TRIP_RANGE_C[1]
 
     def shutdown_command(
         self, reading: BatteryReading | None, reading_age_s: float | None

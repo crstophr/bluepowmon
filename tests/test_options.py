@@ -184,6 +184,8 @@ BATTERY_BAD = [
     ({"alert.soc_low": None}, "alert.soc_low"),
     ({"alert.battery_silent": 0}, "alert.battery_silent"),
     ({"alert.battery_silent_urgent": -5}, "alert.battery_silent_urgent"),
+    ({"alert.limits_unread": 0}, "alert.limits_unread"),
+    ({"alert.limits_unread_urgent": 0}, "alert.limits_unread_urgent"),
     ({"alert.soc_low_hold_s": -1}, "alert.soc_low_hold_s"),
     ({"alert.bogus": 1}, "alert.bogus"),
     ({"allow_writes": True}, "allow_writes"),
@@ -440,7 +442,8 @@ def test_thresholds_in_degrees_say_so():
 def test_alert_thresholds_are_bounded(setting):
     name = setting.key.removeprefix("alert.")
     is_time = name.endswith("_s") or name in (
-        "battery_silent", "battery_silent_urgent", "charger_silent")
+        "battery_silent", "battery_silent_urgent", "charger_silent",
+        "limits_unread", "limits_unread_urgent")
     assert setting.hi == (7 * 86400 if is_time else 1000)
     assert (setting.unit == "s") == is_time
     if not is_time:

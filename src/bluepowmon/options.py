@@ -74,7 +74,9 @@ _ALERT_UNITS = {
     **dict.fromkeys(("balancing_temp_gap", "balancing_temp_gap_clear"), "C difference"),
 }
 _CONTROL = tuple(s.key for s in _CONTROL_SETTINGS if s.key != CHARGING)
-_SILENCE = frozenset({"battery_silent", "battery_silent_urgent", "charger_silent"})
+# Times without a name in _s. At 0 the alert would always be on.
+_SILENCE = frozenset({"battery_silent", "battery_silent_urgent", "charger_silent",
+                      "limits_unread", "limits_unread_urgent"})
 # (raise value, clear value) -> whether the raise value is the upper one, as in
 # alerts.RULES. Equal is fine. Stated, because the defaults of some are equal.
 _RAISE_BELOW = ("soc_urgent", "cell_low", "cell_temp_low", "soc_low", "no_charge_current",

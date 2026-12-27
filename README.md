@@ -8,7 +8,7 @@ This software switches a battery's charging path on and off. It comes with no wa
 
 - On its own, the service writes only two commands: Charge MOS on and off, to a battery. It writes nothing to a charger on its own.
 - Other battery and charger settings are written only when you ask for it on the [web page](docs/web-ui.md) or a client asks through [MCP](docs/mcp.md). Some of them can cut the battery's output. Factory reset, calibration, passwords and firmware are never written.
-- Cold rule: the service never sends "Charge MOS on" while the cell temperature is below the battery's own charge low-temperature trip value (until it has risen to the recover value), or while the temperature is unknown or older than 5 minutes.
+- Cold rule: the service never sends "Charge MOS on" while the cell temperature is below the battery's own charge low-temperature trip value (until it has risen to the recover value), or while the temperature is unknown or older than 5 minutes. It reads that value from the battery at the start, once a day, and again before switching charging on if it is more than an hour old. While it cannot be read, the last known value stays in use, also after a restart, but charging is then switched on only at 10 C or warmer. An alert reports this after 30 minutes. This has been tested with simulated batteries only.
 - Writes to devices are off until you set `allow_writes = true` in the config. Until then the service only logs what it would send, and refuses changes to device settings. The switch covers charge control and changes through the web page and MCP.
 
 ## Supported hardware

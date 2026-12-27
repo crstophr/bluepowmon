@@ -2051,3 +2051,303 @@ async def test_shutdown_survives_a_failing_charger_close(clock, store):
     await rig.svc.poll_once()
     await rig.svc.shutdown()
     assert rig.http.is_closed
+
+
+# --- cold limits that cannot be read ------------------------------------------
+
+NEVER = 10_000  # as limit_failures: no read of the limits works
+
+
+async def limits_saved(clock, store, limits=None):
+    """A run of the service that read the battery's limits, before a restart."""
+    rig = Rig(clock, store, config(), FakeBattery([bat(55, on=False)], limits=limits))
+    await rig.svc.poll_once()
+    assert rig.battery.writes == []
+    clock.advance(60)
+
+
+def unread(rig, key="limits_unread"):
+    return [e for e in rig.rec.events if e.key == key]
+
+
+@pytest.mark.parametrize(("temp", "sent"), [
+    (12.0, True), (10.0, True), (9.9, False), (8.0, False), (0.0, False), (-5.0, False),
+    (None, False), (-273.0, False), (150.0, False)])
+async def test_saved_limits_are_used_after_a_restart(clock, store, temp, sent):
+    await limits_saved(clock, store)  # trip 0 C
+    b = FakeBattery([bat(45, on=False, temp=temp)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    assert b.writes == [True] * sent
+    assert rig.bat.limits == ColdLimits(0.0, 2.0)
+    if not sent:
+        await rig.polls(60)
+        assert b.writes == [] and rig.raised("write_undelivered") == []
+
+
+async def test_saved_limits_and_a_stale_temperature_send_nothing(clock, store):
+    await limits_saved(clock, store)
+    b = FakeBattery([bat(55, on=False), DriverError("away")], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    rig.svc.set_option("battery", "mode", "travel")  # "on" is wanted from now on
+    clock.advance(301)
+    await rig.polls(20)
+    assert b.writes == []
+
+
+@pytest.mark.parametrize("failures", [0, NEVER])
+async def test_a_reading_that_gets_too_old_while_the_limits_are_read_sends_nothing(
+        clock, store, failures):
+    b = FakeBattery([bat(55, on=False), bat(45, on=False)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    b._limit_failures, read = failures, b.read_cold_limits
+
+    async def slow():
+        clock.advance(301)
+        return await read()
+
+    b.read_cold_limits = slow
+    clock.advance(7200)
+    await rig.svc.poll_once()
+    assert b.limit_reads == 2 and b.writes == []
+
+
+async def test_a_saved_cold_latch_holds_with_saved_limits(clock, store):
+    # trip 9 C, recover 13 C: it was cold before the restart, and 11 C is recovering
+    first = FakeBattery([bat(45, on=False, temp=8.0)], limits=ColdLimits(9.0, 13.0))
+    await Rig(clock, store, config(), first).polls(1)
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (11.0, 13.0)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    assert b.writes == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+async def test_fresh_limits_end_the_doubt(clock, store):
+    await limits_saved(clock, store)
+    b = FakeBattery([bat(45, on=False, temp=8.0)], limit_failures=2)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(2)
+    assert b.writes == [] and b.limit_reads == 2  # tried at every poll
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True] and b.limit_reads == 3
+
+
+async def test_fresh_limits_replace_lower_saved_ones(clock, store):
+    # Review Focus 3: 0 C is saved, but the battery has 8 C now
+    await limits_saved(clock, store)
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (5.0, 5.0, 5.0, 9.0, 10.0)],
+                    limits=ColdLimits(8.0, 10.0), limit_failures=1)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(4)
+    assert b.writes == []  # at 9 C it is recovering
+    assert rig.bat.limits == rig.bat.controller._limits == ColdLimits(8.0, 10.0)
+    assert json.loads(store.get_state("limits")) == {"trip_c": 8.0, "recover_c": 10.0}
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+@pytest.mark.parametrize("text", [
+    "", "nonsense", "[]", "{}", '{"trip_c": 0.0}', '{"trip_c": null, "recover_c": 2.0}',
+    '{"trip_c": "x", "recover_c": 2.0}', '{"trip_c": [], "recover_c": 2.0}',
+    '{"trip_c": NaN, "recover_c": NaN}', '{"trip_c": -100.0, "recover_c": -99.0}',
+    '{"trip_c": 11.0, "recover_c": 12.0}', '{"trip_c": 5.0, "recover_c": 2.0}'])
+async def test_saved_nonsense_is_ignored(clock, store, text):
+    store.set_state("limits", text)
+    b = FakeBattery([bat(45, on=False)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert rig.bat.controller is None and rig.bat.limits is None and b.writes == []
+    assert b.reads == 3 and store.latest_battery("battery") is not None
+
+
+async def test_limits_are_saved_on_a_change_only(clock, store):
+    b = FakeBattery([bat(55)])
+    rig = Rig(clock, store, config(), b)
+    written, set_state = [], store.set_state
+
+    def recording(key, *a, **kw):
+        if key == "limits":
+            written.append(key)
+        set_state(key, *a, **kw)
+
+    store.set_state = recording
+    await rig.polls(5)
+    assert len(written) == 1
+    clock.advance(monitor.LIMITS_REFRESH_S)
+    await rig.svc.poll_once()
+    assert b.limit_reads == 2 and len(written) == 1
+    b._limits = ColdLimits(4.0, 6.0)
+    clock.advance(monitor.LIMITS_REFRESH_S)
+    await rig.svc.poll_once()
+    assert len(written) == 2
+
+
+async def test_limits_that_cannot_be_saved_do_not_stop_control(clock, store):
+    b = FakeBattery([bat(61)])
+    rig = Rig(clock, store, config(), b)
+    set_state = store.set_state
+
+    def broken(key, *a, **kw):
+        if key == "limits":
+            raise sqlite3.OperationalError("disk I/O error")
+        set_state(key, *a, **kw)
+
+    store.set_state = broken
+    await rig.polls(1)
+    assert b.writes == [False]
+    store.set_state = set_state
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert store.get_state("limits") is not None  # tried again
+
+
+@pytest.mark.parametrize("saved", [False, True])
+async def test_unread_limits_warn_after_30_minutes_and_are_urgent_after_6_hours(
+        clock, store, saved):
+    if saved:
+        await limits_saved(clock, store)
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)], limit_failures=NEVER))
+    await rig.polls(30)  # 0 .. 29 min
+    assert unread(rig) == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    [ev] = unread(rig)
+    assert (ev.kind, ev.tier) == ("raised", Tier.WARNING)
+    assert ev.message == "The battery's charge low-temperature limit cannot be read, so " + (
+        "charging is switched on only at 10 C or warmer" if saved
+        else "charging is not controlled")
+    clock.advance(60)
+    await rig.polls(329)  # .. 359 min
+    assert unread(rig, "limits_unread_urgent") == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    [ev] = unread(rig, "limits_unread_urgent")
+    assert (ev.kind, ev.tier) == ("raised", Tier.URGENT)
+
+
+async def test_a_silent_battery_does_not_count(clock, store):
+    away = DriverError("away")
+    b = FakeBattery([bat(55)] * 11 + [away] * 500 + [bat(55)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(511 + 19)
+    assert unread(rig) == [] and len(rig.raised("battery_silent")) == 1
+    await rig.polls(1)  # no time has passed
+    assert unread(rig) == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert len(unread(rig)) == 1
+
+
+async def test_the_alerts_clear_with_a_fresh_read(clock, store):
+    b = FakeBattery([bat(55)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(361)
+    assert len(unread(rig)) == len(rig.raised("limits_unread_urgent")) == 1
+    # a restart does not end them, with or without saved limits
+    store.set_state("limits", '{"trip_c": 0.0, "recover_c": 2.0}')
+    clock.advance(60)
+    b = FakeBattery([bat(55)], limit_failures=3)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert unread(rig) == [] and unread(rig, "limits_unread_urgent") == []
+    active = {a["key"]: a["message"] for a in rig.bat.engine.active()}
+    assert "only at 10 C" in active["limits_unread"]
+    assert "only at 10 C" in active["limits_unread_urgent"]
+    clock.advance(60)
+    await rig.svc.poll_once()
+    for key in ("limits_unread", "limits_unread_urgent"):
+        assert [e.kind for e in unread(rig, key)] == ["cleared"]
+
+
+async def test_a_driver_that_does_not_control_charging_has_no_unread_limits(clock, store):
+    class MonitorOnly(FakeBattery):
+        controls_charge = False
+
+    b = MonitorOnly([bat(55)])
+    rig = Rig(clock, store, config(allow_writes=False), b)
+    await rig.polls(40)
+    assert unread(rig) == [] and b.limit_reads == 0
+
+
+async def waiting_to_charge(clock, store, temp, allow_writes=True):
+    """Limits were read 2 h ago, and the next poll wants to switch charging on."""
+    b = FakeBattery([bat(55, on=False, temp=temp), bat(45, on=False, temp=temp)])
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+    await rig.polls(1)
+    clock.advance(7200)
+    return rig, b
+
+
+async def test_old_limits_are_read_again_before_on(clock, store):
+    rig, b = await waiting_to_charge(clock, store, 5.0)
+    b._limits = ColdLimits(8.0, 10.0)  # were 0 and 2 C
+    await rig.svc.poll_once()
+    assert b.limit_reads == 2 and b.writes == []
+    assert rig.bat.status()["decision"].cold_blocked
+    assert [e for e in rig.rec.events if e.key == "charge_on_sent"] == []
+    await rig.polls(30)
+    assert b.writes == [] and rig.raised("write_undelivered") == []
+
+
+async def test_old_limits_that_have_not_changed_let_on_go_out(clock, store):
+    rig, b = await waiting_to_charge(clock, store, 5.0)
+    await rig.svc.poll_once()
+    assert b.limit_reads == 2 and b.writes == [True]
+
+
+async def test_limits_read_within_the_hour_are_not_read_again_before_on(clock, store):
+    rig, b = await waiting_to_charge(clock, store, 5.0)
+    clock.advance(-3600)
+    await rig.svc.poll_once()
+    assert b.limit_reads == 1 and b.writes == [True]
+
+
+@pytest.mark.parametrize(("temp", "writes"), [(9.9, []), (10.0, [True])])
+async def test_on_with_a_failed_read_needs_ten_degrees(clock, store, temp, writes):
+    rig, b = await waiting_to_charge(clock, store, temp)
+    b._limit_failures = NEVER
+    await rig.svc.poll_once()
+    assert b.limit_reads == 2 and b.writes == writes
+    if writes:
+        return
+    clock.advance(60)
+    await rig.polls(40)
+    assert b.writes == []
+    # reported as what it is, not as a command that does not get through
+    assert len(unread(rig)) == 1 and "only at 10 C" in unread(rig)[0].message
+    assert rig.raised("write_undelivered") == rig.raised("write_failed") == []
+    assert [e for e in rig.rec.events if e.key == "charge_on_sent"] == []
+    # no attempt was used up: it goes out in the first poll that can read them
+    b._limit_failures = 0
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+async def test_a_dry_run_reads_no_extra_limits(clock, store):
+    rig, b = await waiting_to_charge(clock, store, 5.0, allow_writes=False)
+    await rig.svc.poll_once()
+    assert b.limit_reads == 1 and b.writes == []
+
+
+@pytest.mark.parametrize(("failures", "limits", "writes"), [
+    (NEVER, ColdLimits(0.0, 2.0), []),  # 5 C is below the 10 C that doubt needs
+    (3, ColdLimits(0.0, 2.0), [True]),
+    (3, ColdLimits(6.0, 8.0), [])])
+async def test_shutdown_after_a_restart_reads_the_limits_again(
+        clock, store, failures, limits, writes):
+    await limits_saved(clock, store)
+    b = FakeBattery([bat(55, on=False, temp=5.0)], limits=limits, limit_failures=failures)
+    rig = Rig(clock, store, config(), b)
+    await rig.svc.poll_once()
+    await rig.svc.shutdown()
+    assert b.limit_reads == 4 and b.writes == writes
+    if failures == 3:
+        assert json.loads(store.get_state("limits"))["trip_c"] == limits.trip_c

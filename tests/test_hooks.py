@@ -1058,4 +1058,4 @@ async def test_stall_limit_holds_with_an_operation_ahead_of_every_poll(
     svc = await running(fleet, body, shutdown=False)
     assert len(operations) > 20 and "not running" not in caplog.text
     turns = {1: 5, 2: 3}[max_parallel]
-    assert svc.stall_after_s() == 60 + turns * (4 * 45 + 3 * 45 + 3 + 10) + 60
+    assert svc.stall_after_s() == 60 + turns * (5 * 45 + 3 * 45 + 3 + 10) + 60

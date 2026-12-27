@@ -1,4 +1,5 @@
 import json
+import math
 from dataclasses import replace
 
 import pytest
@@ -98,6 +99,8 @@ ROWS = [
      {"battery": None, "battery_age_s": 7200.0}, {}),
     ("write_failed", Tier.URGENT, {"decision": dec(write_failed=True)}, {}),
     ("write_undelivered", Tier.URGENT, {"decision": dec(write_undelivered=True)}, {}),
+    ("limits_unread_urgent", Tier.URGENT, {"limits_unread_s": 21600.0}, {}),
+    ("limits_unread", Tier.WARNING, {"limits_unread_s": 1800.0}, {}),
     ("battery_warning_flag", Tier.WARNING,
      {"battery": bat(warnings=("cell_overdischarge",))}, {}),
     ("battery_silent", Tier.WARNING, {"battery": None, "battery_age_s": 1800.0}, {}),
@@ -185,6 +188,24 @@ def test_write_undelivered_raises_urgent_and_clears():
     cleared = [e for e in run(eng, [1], decision=dec(write_undelivered=False))
                if e.key == "write_undelivered"]
     assert [e.kind for e in cleared] == ["cleared"]
+
+
+def test_unread_limits_say_whether_charging_is_controlled():
+    eng = engine()
+    unknown = ColdLimits(math.nan, math.nan)  # what the service gives without a controller
+
+    def text():
+        return {a["key"]: a["message"] for a in eng.active()}
+
+    start = "The battery's charge low-temperature limit cannot be read, so charging is "
+    assert run(eng, [0], limits_unread_s=1799.0) == []
+    run(eng, [1], limits_unread_s=1800.0, limits=unknown)
+    assert text() == {"limits_unread": start + "not controlled"}
+    # also while the battery is silent, and only a fresh read ends it (after a restart
+    # the count begins at 0)
+    run(eng, [2], limits_unread_s=0.0, battery=None)
+    assert text() == {"limits_unread": start + "switched on only at 10 C or warmer"}
+    assert kinds(run(eng, [3], limits_unread_s=None), "limits_unread") == ["cleared"]
 
 
 def test_hold_time_prevents_flap():
