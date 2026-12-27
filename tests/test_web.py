@@ -21,7 +21,8 @@ from bluepowmon.listener import serve
 
 ROOT = Path(__file__).parent.parent
 STATIC = ROOT / "src" / "bluepowmon" / "web_static"
-CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "frame-ancestors 'none'")
 INTERNAL = {"error": "internal error; see the service log"}
 JSON = {"Content-Type": "application/json"}
 CHANGE = dict(zip(("target", "key", "value"), VOLTS, strict=True))
@@ -52,6 +53,7 @@ def etag(content):
 def check_headers(response, cache):
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["content-security-policy"] == CSP
+    assert response.headers["x-frame-options"] == "DENY"
     assert response.headers["cache-control"] == cache
 
 

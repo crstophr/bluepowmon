@@ -29,7 +29,10 @@ from bluepowmon.control_api import MAX_ROWS, ApiError, ControlApi
 log = logging.getLogger(__name__)
 
 MIN_POINTS = 10  # for a chart; fewer is a mistake
-_CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+# frame-ancestors, and X-Frame-Options for old browsers: another site could show the page
+# invisibly and guide clicks onto its buttons
+_CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "frame-ancestors 'none'")
 # Not from mimetypes, which on Windows believes the registry
 _TYPES = {
     ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -64,6 +67,7 @@ class _Answers:
                 headers["Cache-Control"] = cache
                 headers["X-Content-Type-Options"] = "nosniff"
                 headers["Content-Security-Policy"] = _CSP
+                headers["X-Frame-Options"] = "DENY"
             await send(message)
 
         try:
