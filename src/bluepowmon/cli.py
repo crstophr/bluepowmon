@@ -204,11 +204,21 @@ async def _run_service(cfg: Config, service: Service, store: Store,
             await _end_network(network)
 
 
+def warn_insecure(cfg: Config) -> None:
+    """Warn about notification URLs that are sent in the clear, without showing them."""
+    for key in ("ntfy_url", "deadman_url"):
+        url = getattr(cfg.notify, key)
+        if url and not url.startswith("https://"):
+            log.warning("notify.%s does not start with https://: others on the way can read "
+                        "the address and what is sent to it", key)
+
+
 async def _run(cfg: Config) -> int:
     if not cfg.enabled("battery"):
         print("error: every battery.enabled is false; the service needs a battery",
               file=sys.stderr)
         return EXIT_CONFIG
+    warn_insecure(cfg)
     try:
         store, moved = open_store(cfg.db_path, time.time())
     except (sqlite3.Error, OSError) as exc:
@@ -310,10 +320,18 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _arguments(argv)
+def setup_logging() -> None:
+    """Our own lines from INFO on, those of the noisy libraries from WARNING on: httpx logs
+    every URL, and the ones used here are secrets; wattcycle_ble logs every session."""
     logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
+    for name in ("httpx", "httpcore", "wattcycle_ble"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _arguments(argv)
+    setup_logging()
     if args.command == "demo":
         return _run_demo(args.port, args.offline, args.proposal_ttl, args.read_only)
     try:

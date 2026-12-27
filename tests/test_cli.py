@@ -9,12 +9,15 @@ import threading
 import types
 from pathlib import Path
 
+import httpx
 import pytest
 
 from bluepowmon import cli, demo
-from bluepowmon.config import ConfigError, validate_config
+from bluepowmon.alerts import AlertEvent, Tier
+from bluepowmon.config import Config, ConfigError, NotifyConfig, validate_config
 from bluepowmon.drivers import DriverError
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
+from bluepowmon.notify import NtfyNotifier, deadman_ping
 from bluepowmon.readings import BatteryReading, ChargerReading
 from bluepowmon.service import Service
 from bluepowmon.store import Store
@@ -101,6 +104,77 @@ def test_snapshot_closes_the_drivers(tmp_path, monkeypatch, item):
     b, c = FakeBattery([bat()]), FakeCharger([item])
     run(tmp_path, monkeypatch, b, c, "--full")
     assert b.closes == 1 and c.closes == 1
+
+
+# --- what the log shows --------------------------------------------------------------
+
+
+@pytest.fixture
+def library_loggers():
+    """The loggers that setup_logging() quiets, at their default level, restored afterwards."""
+    loggers = [logging.getLogger(name) for name in ("httpx", "httpcore", "wattcycle_ble")]
+    before = [logger.level for logger in loggers]
+    for logger in loggers:
+        logger.setLevel(logging.NOTSET)
+    yield loggers
+    for logger, level in zip(loggers, before, strict=True):
+        logger.setLevel(level)
+
+
+async def test_a_send_does_not_log_the_url(library_loggers, caplog):
+    caplog.set_level(logging.INFO)
+    cli.setup_logging()
+    event = AlertEvent(wall=1.0, key="k", tier=Tier.URGENT, kind="raised", message="m")
+    url = "https://ntfy.example/made-up-topic"
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200))
+    async with httpx.AsyncClient(transport=transport) as client:
+        assert await NtfyNotifier(url, client=client).send(event) is True
+        assert await deadman_ping(url, client) is True
+    assert "made-up-topic" not in caplog.text
+
+
+def test_libraries_log_only_warnings(library_loggers, caplog):
+    caplog.set_level(logging.INFO)
+    cli.setup_logging()
+    assert [logger.level for logger in library_loggers] == [logging.WARNING] * 3
+    assert logging.getLogger("wattcycle_ble.client").getEffectiveLevel() == logging.WARNING
+    assert logging.getLogger("bluepowmon").isEnabledFor(logging.INFO)
+
+
+@pytest.mark.parametrize("key", ["ntfy_url", "deadman_url"])
+def test_plain_http_is_warned_about_without_the_url(key, caplog):
+    def warned(url):
+        caplog.clear()
+        cli.warn_insecure(Config(devices=(), notify=NotifyConfig(**{key: url})))
+        return [(r.levelname, r.getMessage()) for r in caplog.records]
+
+    [(level, message)] = warned("http://push.example/made-up-topic")
+    assert level == "WARNING" and f"notify.{key}" in message
+    assert "push.example" not in message and "made-up-topic" not in message
+    assert warned("https://push.example/made-up-topic") == []
+    assert warned("") == []
+
+
+def test_run_does_not_log_the_url_but_warns_about_plain_http(
+        service_run, library_loggers, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    pinged = []
+
+    def answer(request):
+        pinged.append(str(request.url))
+        return httpx.Response(200)
+
+    fake = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(cli, "httpx", types.SimpleNamespace(AsyncClient=lambda **_kw: fake))
+
+    async def serve(*_args):
+        pass
+
+    extra = '[notify]\ndeadman_url = "http://ping.example/made-up"\n'
+    assert service_run[0](serve, extra=extra) == 0
+    assert pinged == ["http://ping.example/made-up"]
+    assert caplog.text.count("notify.deadman_url") == 1
+    assert "ping.example" not in caplog.text
 
 
 # --- the network interface beside the service ----------------------------------------

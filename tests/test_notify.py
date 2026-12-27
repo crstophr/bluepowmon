@@ -74,6 +74,38 @@ async def test_ntfy_failures_return_false():
     assert await NtfyNotifier(URL, client=make_client(error=err)).send(ev()) is False
 
 
+@pytest.mark.parametrize("code", [301, 302, 307])
+async def test_a_redirect_is_not_a_delivery(store, code, caplog):
+    """A captive portal answers like this. Not followed: the token would go along."""
+    asked = []
+
+    def handler(request):
+        asked.append(str(request.url))
+        return httpx.Response(code, headers={"Location": "https://portal.example/login"})
+
+    n = NtfyNotifier(URL, token="tok",
+                     client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    assert await n.send(ev()) is False
+    assert asked == [URL]
+    assert f"HTTP {code}" in caplog.text
+    d = Dispatcher(store, [n], wall=lambda: NOW)
+    d.enqueue([ev()])
+    assert await d.flush() == 0
+    assert store.outbox_count() == 1
+
+
+@pytest.mark.parametrize("error", [
+    httpx.ConnectError(f"cannot reach {URL}"), httpx.InvalidURL(f"bad {URL}"),
+    ValueError(f"odd {URL}"),
+])
+async def test_a_failure_is_logged_without_the_url(error, caplog):
+    assert await NtfyNotifier(URL, client=make_client(error=error)).send(ev()) is False
+    assert await deadman_ping(URL, make_client(error=error)) is False
+    ours = [r.getMessage() for r in caplog.records if r.name == "bluepowmon.notify"]
+    assert len(ours) == 2
+    assert all(type(error).__name__ in m and "ntfy.example" not in m for m in ours)
+
+
 async def test_dispatcher_failure_leaves_row(store):
     d = Dispatcher(store, [NtfyNotifier(URL, client=make_client(status=500))], wall=lambda: NOW)
     d.enqueue([ev()])
@@ -149,6 +181,13 @@ async def test_log_notifier_true(caplog):
     with caplog.at_level("INFO"):
         assert await LogNotifier().send(ev()) is True
     assert "soc_urgent" in caplog.text
+
+
+@pytest.mark.parametrize("code, taken", [(204, True), (302, False), (404, False)])
+async def test_deadman_ping_needs_a_2xx(code, taken, caplog):
+    assert await deadman_ping(URL, make_client(status=code)) is taken
+    ours = [r.getMessage() for r in caplog.records if r.name == "bluepowmon.notify"]
+    assert ours == ([] if taken else [f"dead-man ping failed: HTTP {code}"])
 
 
 async def test_deadman_ping():

@@ -66,7 +66,7 @@ More devices go in sections with names of their own, `[batteries.<name>]` and `[
 - `hold_open` keeps a charger's connection open all the time, and those connections come on top of `max_parallel`. It is refused for chargers that share one Bluetooth module.
 - With several devices of a kind, alerts start with the device's name.
 
-The ntfy topic name is effectively a password: anyone who knows it can read your alerts. Keep it and the server token in the config file only, and make that file readable only by root and the service user. A bad config stops the service with exit status 78 and the unit does not restart it.
+The ntfy topic name is effectively a password: anyone who knows it can read your alerts. Keep it and the server token in the config file only, and make that file readable only by root and the service user. Give `ntfy_url` and `deadman_url` as `https://` addresses: the service warns when one is not. It does not write them to its log. A bad config stops the service with exit status 78 and the unit does not restart it.
 
 ## Web page
 

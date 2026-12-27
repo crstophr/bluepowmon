@@ -79,11 +79,12 @@ verify_interval_s = 15
 max_parallel = 4
 
 [notify]
-# ntfy topic URL, for example https://ntfy.sh/your-topic (empty disables).
+# ntfy topic URL, for example https://ntfy.sh/your-topic (empty disables). Give the final
+# address: a redirect is not followed and counts as not delivered.
 ntfy_url = ""
 # ntfy access token (empty for none).
 ntfy_token = ""
-# Dead-man ping URL (empty disables).
+# Dead-man ping URL (empty disables). A redirect is not followed here either.
 deadman_url = ""
 # Seconds between dead-man pings.
 deadman_interval_s = 300

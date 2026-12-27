@@ -79,7 +79,7 @@ class NtfyNotifier:
                 self._url, content=event.message.encode("utf-8"), headers=headers
             )
         except Exception as exc:
-            log.warning("ntfy send failed: %r", exc)
+            log.warning("ntfy send failed: %s", type(exc).__name__)  # its text can hold the URL
             return False
         if resp.status_code in PERMANENT_STATUS:
             log.error(
@@ -87,7 +87,7 @@ class NtfyNotifier:
                 resp.status_code, event.key, event.kind,
             )
             raise PermanentRejection(f"HTTP {resp.status_code}")
-        if resp.status_code >= 400:
+        if not resp.is_success:  # a redirect too: following it would take the token along
             log.warning("ntfy send failed: HTTP %d", resp.status_code)
             return False
         return True
@@ -230,6 +230,9 @@ async def deadman_ping(url: str, client: httpx.AsyncClient) -> bool:
         async with asyncio.timeout(SEND_LIMIT_S):
             resp = await client.get(url, timeout=HTTP_TIMEOUT_S)
     except Exception as exc:
-        log.warning("dead-man ping failed: %r", exc)
+        log.warning("dead-man ping failed: %s", type(exc).__name__)  # its text can hold the URL
         return False
-    return resp.status_code < 400
+    if not resp.is_success:
+        log.warning("dead-man ping failed: HTTP %d", resp.status_code)
+        return False
+    return True
