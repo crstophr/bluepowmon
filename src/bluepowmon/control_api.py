@@ -379,7 +379,8 @@ class ControlApi:
         return self._clean(str(exc) or repr(exc))[:MAX_ERROR_TEXT]
 
     def _clean(self, value: Any) -> Any:
-        """``value`` without private data in any of its strings."""
+        """``value`` without private data in any of its strings, and with None for NaN
+        and infinity: JSON does not have them, and one value must not cost the rest."""
         self._learn_stored()
         known = self._config_secrets.union(
             *(found for keys in self._identities.values() for found in keys.values()))
@@ -394,7 +395,7 @@ class ControlApi:
                 return {clean(key): clean(v) for key, v in item.items()}
             if isinstance(item, (list, tuple)):
                 return [clean(v) for v in item]
-            return item
+            return None if isinstance(item, float) and not math.isfinite(item) else item
 
         return clean(value)
 

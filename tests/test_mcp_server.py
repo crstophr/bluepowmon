@@ -277,12 +277,20 @@ async def test_history_text_gives_the_unit_of_every_field():
 
 
 async def test_results_never_hold_nan():
+    """ControlApi gives none; JSON has no such number, so one would be a fault."""
     api = StubApi()
-    api.options = lambda: {"a": math.nan, "b": [1.5, math.inf, {"c": -math.inf}], "d": (True, 2)}
+    api.options = lambda: {"a": math.nan}
     async with Client(mcp_server.build_server(api)) as client:
         result = await client.call_tool("get_options", {})
-    assert "NaN" not in result.content[0].text and "Infinity" not in result.content[0].text
-    assert answer(result) == {"a": None, "b": [1.5, None, {"c": None}], "d": [True, 2]}
+    assert result.is_error and "internal error" in result.content[0].text
+
+
+async def test_history_text_says_what_the_numbers_mean():
+    text = (await descriptions())["get_history"]
+    for phrase in ("positive = charging, negative = discharging", "avg is the last value",
+                   "charging_state (0 = Not charging, 2 = MPPT", "0 = off and 1 = on"):
+        assert phrase in text, phrase
+    assert "0 = off, 1 = on" not in text  # once for all of them
 
 
 @pytest.mark.parametrize("arguments", [

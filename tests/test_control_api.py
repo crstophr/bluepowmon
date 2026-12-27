@@ -727,6 +727,19 @@ async def test_status(rig):
     assert not {"details", "registers"} & (house["reading"].keys() | dcdc["reading"].keys())
 
 
+async def test_a_driver_that_reports_no_number_costs_only_that_value(rig):
+    rig.house._script._items = [replace(bat(), voltage=float("inf"), mos_temp_c=float("nan"))]
+    rig.dcdc._script._items = [replace(chg(), pv_voltage=float("-inf"))]
+    await rig.poll()
+    devices = rig.api.status()["devices"]
+    json.dumps(devices, allow_nan=False)  # as the web page has it
+    house, dcdc = devices["house"], devices["dcdc"]
+    assert house["reading"]["voltage"] is None and "voltage" not in house["values"]
+    assert house["reading"]["mos_temp_c"] is None and house["reading"]["soc"] == 55
+    assert dcdc["reading"]["pv_voltage"] is None and dcdc["values"]["battery_voltage"] == 13.2
+    json.dumps(await rig.api.history("house", None, 1, 0, 10), allow_nan=False)
+
+
 async def test_each_start_of_the_service_has_an_id(rig):
     """By which a client sees that what the catalogue said may have changed."""
     run = rig.api.status()["run_id"]
