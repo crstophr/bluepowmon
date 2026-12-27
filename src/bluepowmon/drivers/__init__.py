@@ -6,6 +6,7 @@ alert rule written for one make (alerts.OPTIONAL_RULES). docs/adding-a-device.md
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from abc import ABC, abstractmethod
@@ -88,6 +89,8 @@ class Field:
 _NAME = re.compile(r"[a-z0-9_]+")
 # no ' inside a quoted name: it would end the SQL string that holds the path
 _JSON_PATH = re.compile(r"""\$(\.[A-Za-z0-9_]+|\."[^"']+"|\[\d+\])+""", re.ASCII)
+# one step of such a path: .name, ."name" or [index]
+_PATH_STEP = re.compile(r"""\.([A-Za-z0-9_]+)|\."([^"']+)"|\[(\d+)\]""", re.ASCII)
 # source form -> number of arguments
 _SOURCE_FORMS = {"column": 1, "json": 2, "json_min": 1, "json_max": 1, "json_spread": 1,
                  "product": 2}
@@ -136,6 +139,66 @@ def check_fields(fields: Sequence[Field]) -> None:
             if forms.get(key, "product") == "product":
                 raise ValueError(
                     f"field {f.key}: factor {key!r} is missing or is itself a product")
+
+
+def field_values(fields: Sequence[Field], reading: Any) -> dict[str, int | float | str]:
+    """The present value of each field in ``reading``, by key: the number history
+    gives for the same reading once stored, so this follows history._value. A
+    field without a value is left out. A text counts only for a stepped field.
+    """
+    declared = {f.key: f for f in fields}
+    stored: dict[str, Any] = {}  # by column, as the database would hold it
+
+    def column(name: str) -> Any:
+        if name not in stored:
+            value = getattr(reading, name, None)
+            try:  # JSON columns are text in the database: tuples become lists, and so on
+                stored[name] = json.loads(json.dumps(value))
+            except (TypeError, ValueError):
+                stored[name] = None
+        return stored[name]
+
+    def number(value: Any) -> bool:
+        return isinstance(value, int | float) and math.isfinite(value)
+
+    def value_of(f: Field) -> Any:
+        form, *args = f.source
+        if form == "product":
+            factors = [value_of(declared[key]) for key in args]
+            return math.prod(factors) if all(map(number, factors)) else None
+        value = column(args[0])
+        if form == "json":
+            value = _at(value, args[1])
+        elif form != "column":
+            items = [v for v in value if number(v)] if isinstance(value, list) else []
+            if not items:
+                return None
+            low, high = min(items), max(items)
+            value = {"json_min": low, "json_max": high, "json_spread": high - low}[form]
+        if f.stepped and isinstance(value, str):
+            return value
+        if not number(value):
+            return None
+        if isinstance(value, bool):
+            value = int(value)
+        return value if f.scale == 1 else value * f.scale
+
+    found = {f.key: value_of(f) for f in fields}
+    return {key: value for key, value in found.items() if value is not None}
+
+
+def _at(value: Any, path: str) -> Any:
+    """What a JSON path that check_fields accepts points at; None if nothing."""
+    for name, quoted, index in _PATH_STEP.findall(path):
+        if index:
+            if not isinstance(value, list) or int(index) >= len(value):
+                return None
+            value = value[int(index)]
+        elif isinstance(value, dict):
+            value = value.get(name or quoted)
+        else:
+            return None
+    return value
 
 
 class Driver(ABC):

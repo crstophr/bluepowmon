@@ -314,12 +314,18 @@ class Store:
         ).fetchall()
         return [dict(zip(_CHANGE_NAMES, row, strict=True)) for row in rows]
 
-    def events(self, since: float, limit: int = 100) -> list[dict[str, object]]:
-        """Those of all devices, newest first, from ``since`` on."""
+    def events(
+        self, since: float, limit: int = 100, device: str | None = None
+    ) -> list[dict[str, object]]:
+        """Newest first, from ``since`` on: those of all devices, of one, or with
+        ``device`` "" those about the service itself."""
+        where, args = "ts >= ?", [since]
+        if device is not None:
+            where, args = where + " AND device = ?", [since, device]
         rows = self._db.execute(
-            f"SELECT {', '.join(_EVENT_NAMES)} FROM events WHERE ts >= ? "
+            f"SELECT {', '.join(_EVENT_NAMES)} FROM events WHERE {where} "
             "ORDER BY ts DESC, rowid DESC LIMIT ?",
-            (since, limit),
+            (*args, limit),
         ).fetchall()
         return [dict(zip(_EVENT_NAMES, row, strict=True)) for row in rows]
 

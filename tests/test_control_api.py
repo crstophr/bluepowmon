@@ -1,6 +1,7 @@
 """The control API with fake devices and a real Service: what a client may read, and
 that a change is made once, checked, recorded and announced."""
 import asyncio
+import importlib.metadata
 import inspect
 import json
 import sqlite3
@@ -1154,7 +1155,8 @@ async def test_long_texts_are_refused_before_any_work(rig, text):
             lambda: api.propose(text, "low_soc", 1), lambda: api.propose("house", text, 1),
             lambda: api.propose("house", "low_soc", text),
             lambda: api.propose("house", "charge_voltage_limit", text),
-            lambda: api.propose("service", text, text), lambda: api.apply(text)]
+            lambda: api.propose("service", text, text), lambda: api.apply(text),
+            lambda: api.events(1, 1, text)]
     for ask in asks:
         began = time.perf_counter()
         with pytest.raises(ApiError, match="too long") as caught:
@@ -1178,7 +1180,7 @@ async def test_every_text_argument_is_in_the_test_above():
              if "str" in str(p.annotation) or "Value" in str(p.annotation)}
     assert found == {("refresh", "device"), ("history", "device"), ("history", "fields"),
                      ("device_settings", "device"), ("propose", "target"), ("propose", "key"),
-                     ("propose", "value"), ("apply", "change_id")}
+                     ("propose", "value"), ("apply", "change_id"), ("events", "device")}
 
 
 async def test_other_oversized_arguments(rig):
@@ -1424,3 +1426,119 @@ async def test_one_row_that_cannot_be_marked_does_not_hide_the_others(rig, monke
     monkeypatch.setattr(rig.store, "finish_change", finish)
     await start(rig)
     assert [e["device"] for e in rig.announced()] == ["dcdc"]
+
+
+# --- values, estimates and the catalogue ------------------------------------------------
+
+def use(battery, reading):
+    battery._script._items = [reading]
+
+
+async def test_status_has_every_value_and_an_estimate(rig):
+    use(rig.house, bat(current=-2.1))
+    for _ in range(3):
+        rig.clock.advance(30)
+        await rig.poll()
+    status = rig.api.status()["devices"]
+    house = status["house"]
+    assert house["values"]["soc"] == 55 and house["values"]["charge_mos_on"] == 1
+    assert house["values"]["power"] == pytest.approx(13.2 * -2.1)
+    assert house["values"]["cell_spread"] == 0
+    assert "cell_temp_1" not in house["values"]  # this reading has no details
+    assert house["stale"] is False
+    # 55 Ah; the last three readings at -2.1 A and the first one at 0 A: 1.575 A
+    assert house["estimate"] == {"kind": "to_empty", "hours": 34.9}
+    dcdc = status["dcdc"]
+    assert dcdc["values"]["output_power"] == 0 and dcdc["estimate"] is None
+    assert dcdc["stale"] is False
+    for secret in SECRETS:
+        assert secret not in json.dumps(status)
+
+
+async def test_an_old_reading_is_stale_and_has_no_estimate(rig):
+    use(rig.house, bat(current=-2.1))
+    use(rig.second, bat(current=9.5))
+    for _ in range(3):
+        rig.clock.advance(30)
+        await rig.poll()
+    for _ in range(10):
+        rig.clock.advance(30)
+        await rig.svc.devices["second"].poll()
+    status = rig.api.status()["devices"]
+    house, second = status["house"], status["second"]
+    assert house["age_s"] == 300 and house["stale"] is True and house["estimate"] is None
+    assert house["values"]["soc"] == 55  # the last there is, marked as old
+    assert second["stale"] is False
+    assert second["estimate"] == {"kind": "to_full", "hours": 5.1}
+
+
+async def test_before_a_reading_there_are_no_values(tmp_path):
+    r = Rig(tmp_path)
+    house = r.api.status()["devices"]["house"]
+    assert (house["values"], house["estimate"], house["stale"]) == ({}, None, True)
+    r.store.close()
+
+
+async def test_the_record_of_currents_covers_ten_minutes(rig):
+    for _ in range(40):
+        rig.clock.advance(30)
+        await rig.svc.devices["house"].poll()
+    record = rig.svc.devices["house"].recent_currents()
+    assert len(record) == 21 and record[-1][0] - record[0][0] == 600
+
+
+async def test_status_does_not_read_a_device(rig):
+    rig.house.calls = []
+    rig.api.status()
+    rig.api.catalogue()
+    assert rig.house.calls == []
+
+
+async def test_catalogue(rig):
+    found = rig.api.catalogue()
+    assert found["version"] == importlib.metadata.version("bluepowmon")
+    assert [d["name"] for d in found["devices"]] == ["house", "second", "dcdc"]
+    house, second, dcdc = found["devices"]
+    assert (house["kind"], house["battery"], house["controllable"], house["allow_writes"]) == (
+        "battery", None, True, True)
+    assert second["battery"] is None
+    assert (dcdc["kind"], dcdc["battery"], dcdc["controllable"]) == ("charger", "house", False)
+    assert house["fields"][0] == {"key": "soc", "title": "State of charge", "unit": "%",
+                                  "group": "Charge", "stepped": False, "overview": True}
+    assert [f["key"] for f in dcdc["fields"]] == [f.key for f in rig.dcdc.fields]
+    live = await rig.api.device_settings("house", False)
+    assert house["settings"] == [{k: v for k, v in s.items() if k != "value"}
+                                 for s in live["writable"]]
+    present = rig.api.options()
+    declared = ("key", "title", "kind", "unit", "min", "max", "step", "choices", "warning")
+    for target, options in (("house", house["options"]), ("dcdc", dcdc["options"]),
+                            ("service", found["service_options"])):
+        assert options == [{k: v for k, v in o.items() if k in declared}
+                           for o in present[target]]
+    text = json.dumps(found)
+    for secret in SECRETS:
+        assert secret not in text
+
+
+async def test_a_driver_without_fields_or_settings(rig):
+    rig.dcdc.fields = rig.dcdc.settings = ()
+    dcdc = rig.api.catalogue()["devices"][2]
+    assert dcdc["fields"] == [] and dcdc["settings"] == []
+    assert rig.api.status()["devices"]["dcdc"]["values"] == {}
+
+
+async def test_events_of_one_device(rig):
+    now = rig.clock.wall()
+    for n, device in enumerate(("house", "dcdc", "", "house")):
+        rig.store.add_event(now - 10 + n, device, f"k{n}", "info", "note", "m")
+
+    def keys(*args, **kw):
+        return [e["key"] for e in rig.api.events(1, *args, **kw)]
+
+    assert keys(10, device="house") == ["k3", "k0"]
+    assert keys(1, device="house") == ["k3"]
+    assert keys(10, device="dcdc") == ["k1"]
+    assert keys(10, device="") == ["k2"]
+    assert {"k0", "k1", "k2", "k3"} <= set(keys(10))
+    with pytest.raises(ApiError, match="the devices are house, second, dcdc"):
+        rig.api.events(1, 10, device="spare")

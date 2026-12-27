@@ -38,6 +38,7 @@ from bluepowmon.drivers import (
     WriteRejected,
     check_cold_limits,
 )
+from bluepowmon.estimate import WINDOW_S
 from bluepowmon.options import CHARGING
 from bluepowmon.radio import Radio
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
@@ -557,6 +558,7 @@ class BatteryMonitor(DeviceMonitor):
         # cell temperatures with their times: the last one, and as far back as one
         # that is TEMP_RISE_WINDOW_S[0] older
         self._temps: list[tuple[float | None, float]] = []
+        self._currents: list[tuple[float, float]] = []  # see recent_currents
         self._limits_forgotten = 0  # how often
         self._pre_command = False  # last reading predates a successful send
         self.decision: Decision | None = None  # last real controller decision
@@ -646,6 +648,9 @@ class BatteryMonitor(DeviceMonitor):
         if r is None:
             return None
         assert self.reading_at is not None
+        wall = self._rt.wall()
+        self._currents = [(at, amps) for at, amps in self._currents if 0 <= wall - at <= WINDOW_S]
+        self._currents.append((wall, r.current))
         self._temps.append((r.cell_temp_c, self.reading_at))
         while len(self._temps) > 2 and (
                 self.reading_at - self._temps[1][1] >= TEMP_RISE_WINDOW_S[0]):
@@ -658,6 +663,11 @@ class BatteryMonitor(DeviceMonitor):
         if r.discharge_mos_on:
             self.discharge_off_requested = False
         return r
+
+    def recent_currents(self) -> tuple[tuple[float, float], ...]:
+        """(wall time, current) of the readings of the last WINDOW_S, newest last.
+        Empty after a restart."""
+        return tuple(self._currents)
 
     def _end_charging_off(self, soc: int) -> None:
         """A forgotten charging option "off" must not drain the battery. It ends in

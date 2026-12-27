@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.metadata
 import logging
 import math
 import re
@@ -25,7 +26,14 @@ from urllib.parse import urlsplit
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ControlConfig
 from bluepowmon.controller import Decision
-from bluepowmon.drivers import BatteryDriver, DriverError, Field, WriteRejected
+from bluepowmon.drivers import (
+    BatteryDriver,
+    DriverError,
+    Field,
+    WriteRejected,
+    field_values,
+)
+from bluepowmon.estimate import estimate
 from bluepowmon.history import query_history
 from bluepowmon.monitor import (
     OP_SETTLE_S,
@@ -426,8 +434,33 @@ class ControlApi:
 
     # --- reading --------------------------------------------------------------------
 
+    def catalogue(self) -> dict:
+        """What there is: every device with what it captures and what can be set, and
+        the options of the service. No present values; no device is asked."""
+        with self._errors():
+            return self._clean({
+                "version": importlib.metadata.version("bluepowmon"),
+                "devices": [self._declared(m) for m in self._service.devices.values()],
+                "service_options": [s.describe() for s in service_settings()]})
+
+    def _declared(self, m: DeviceMonitor) -> dict[str, Any]:
+        controllable = isinstance(m.driver, BatteryDriver) and m.driver.controls_charge
+        return {
+            "name": m.name, "kind": m.kind, "driver": m.device.config.driver,
+            "battery": (m.device.battery or None) if isinstance(m, ChargerMonitor) else None,
+            "controllable": controllable, "allow_writes": m.allow_writes,
+            "fields": [{"key": f.key, "title": f.title, "unit": f.unit, "group": f.group,
+                        "stepped": f.stepped, "overview": f.overview}
+                       for f in m.driver.fields],
+            "settings": [s.describe() for s in m.driver.settings],
+            "options": [s.describe() for s in device_settings(m.device, controllable)]}
+
     def status(self) -> dict:
-        """The latest state of every device; reads nothing from them."""
+        """The latest state of every device; reads nothing from them.
+
+        ``values`` has the declared fields of the last reading by key; a field
+        without a value is left out. ``stale`` says that reading is too old to count
+        as the present, and then there is no ``estimate``."""
         with self._errors():
             return self._clean({
                 "time": _iso(self._wall()),
@@ -436,13 +469,23 @@ class ControlApi:
 
     def _device_status(self, m: DeviceMonitor, state: dict[str, Any]) -> dict[str, Any]:
         reading = state["reading"]
+        values: dict[str, Any] = {}
         if reading is not None:
+            # rounded as history is
+            values = {key: round(v, 3) if isinstance(v, float) else v
+                      for key, v in field_values(m.driver.fields, reading).items()}
             # the details and registers are raw or repeat what the other fields say
             reading = _with_time({k: v for k, v in asdict(reading).items()
                                   if k not in ("details", "registers")})
         age = state["age_s"]
+        stale = age is None or age > READING_MAX_AGE_S
+        found = None
+        if isinstance(m, BatteryMonitor) and not stale:
+            found = estimate(m.recent_currents(), m.reading.remaining_ah, m.reading.full_ah,
+                             self._wall())
         out = {
             "kind": state["kind"], "reading": reading,
+            "values": values, "estimate": found, "stale": stale,
             "age_s": None if age is None else round(age, 1),
             "last_poll_ok": state["last_poll_ok"], "allow_writes": state["allow_writes"],
             "alerts": state["alerts"]}
@@ -524,14 +567,17 @@ class ControlApi:
             finally:
                 gone.set()
 
-    def events(self, hours: float, limit: int) -> list[dict]:
-        """Past alerts and notes, newest first."""
+    def events(self, hours: float, limit: int, device: str | None = None) -> list[dict]:
+        """Past alerts and notes, newest first; with ``device`` those of one device,
+        with "" those about the service itself."""
         with self._errors():
             _check_number("hours", hours, 0, MAX_HOURS)
             if hours == 0:
                 raise ApiError("hours: must be above 0")
             _check_number("limit", limit, 1, MAX_ROWS)
-            rows = self._store.events(self._wall() - hours * 3600, int(limit))
+            if device:
+                self._monitor(device)  # an unknown name is an error, not an empty list
+            rows = self._store.events(self._wall() - hours * 3600, int(limit), device)
             self._learn_stored()
             if not all(map(self._identity_known, self._service.devices.values())):
                 # these quote an error, which can be a driver's: see _driver_text

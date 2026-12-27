@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from bluepowmon import demo_data
-from bluepowmon.drivers import Field
+from bluepowmon.drivers import Field, field_values
 from bluepowmon.drivers.renogy import RenogyCharger
 from bluepowmon.drivers.wattcycle import WattcycleBattery
 from bluepowmon.history import query_history
@@ -377,3 +377,41 @@ def test_demo_data_fills_every_declared_field(tmp_path):
         [p] = got["points"]
         assert p["n"] == 48
         assert {f.key for f in declared} <= set(p)
+
+
+SPARSE_BATTERY = dataclasses.replace(bat(T0), cell_voltages=(), cell_temp_c=None,
+                                     charge_mos_on=False)
+ODD_DETAILS = dataclasses.replace(bat(T0), details={
+    "analog": {"cell_temperatures": [None, True]}, "warning": None})
+
+
+@pytest.mark.parametrize(("kind", "reading"), [
+    ("battery", demo_data._battery(T0 + 40_000, 1)),
+    ("battery", SPARSE_BATTERY),
+    ("battery", ODD_DETAILS),
+    ("charger", demo_data._charger(T0 + 40_000)),
+    ("charger", chg(T0)),  # no registers
+    ("charger", dataclasses.replace(chg(T0), controller_temp_c=None,
+                                    registers=tuple(range(100, 137)))),
+])
+def test_present_values_are_those_of_history(db, kind, reading):
+    path, s = db
+    reading = dataclasses.replace(reading, ts=T0)
+    (s.add_battery if kind == "battery" else s.add_charger)("d", reading)
+    fields = DECLARED[kind]
+    [point] = query_history(path, "d", kind, fields, fields, T0, T0 + 1, 1)["points"]
+    stored = {key: v["avg"] for key, v in point.items()
+              if isinstance(v, dict) and v["avg"] is not None}
+    assert field_values(fields, reading) == pytest.approx(stored)
+
+
+def test_present_values_follow_scale_and_quoted_paths():
+    fields = (field("low", "json", "registers", "$[1]", scale=0.1),
+              field("named", "json", "details", '$."a b".c'),
+              field("both", "product", "low", "named"),
+              field("state", "json", "details", "$.word", stepped=True),
+              field("word", "json", "details", "$.word"))
+    reading = dataclasses.replace(chg(T0), registers=(0, 120),
+                                  details={"a b": {"c": 2}, "word": "idle"})
+    assert field_values(fields, reading) == {
+        "low": pytest.approx(12.0), "named": 2, "both": pytest.approx(24.0), "state": "idle"}
