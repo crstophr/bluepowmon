@@ -97,7 +97,7 @@ The source says where a stored reading holds the value. Readings are stored in t
 | `("json_min", column)`, `("json_max", column)`, `("json_spread", column)` | the lowest item of a JSON array, the highest, and the difference |
 | `("product", key_a, key_b)` | two other fields multiplied, neither of them a product |
 
-There is no scaling: a column or item is shown as stored, so put decoded values in `details`. Do not declare anything that holds a serial number or other identity. A driver with a bad field is refused when it is loaded.
+The value shown is the stored one times `scale` (1 unless given), for a number stored in another unit: `Field(..., "V", ..., ("json", "registers", "$[10]"), scale=0.1)`. It must be finite and not 0, and a product or stepped field has none. Whatever reads a source applies it, to the factors of a product too. Do not declare anything that holds a serial number or other identity. A driver with a bad field is refused when it is loaded.
 
 ## A battery whose charging can be switched
 

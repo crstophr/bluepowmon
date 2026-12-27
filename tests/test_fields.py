@@ -1,5 +1,6 @@
 """The fields drivers declare: valid, refused when not, and present in real replies."""
 import contextlib
+import math
 import sqlite3
 from importlib.metadata import EntryPoint
 
@@ -65,6 +66,12 @@ def test_charger_fields():
         "product", "alternator_voltage", "alternator_current")
     assert fields["output_power"].source == ("product", "battery_voltage", "charge_current")
     assert fields["charging_state"].stepped
+    assert {k: (f.unit, f.scale) for k, f in fields.items() if f.scale != 1.0} == {
+        "min_battery_voltage_today": ("V", 0.1),
+        "max_battery_voltage_today": ("V", 0.1),
+        "max_charge_current_today": ("A", 0.01),
+    }
+    assert fields["total_energy_high"].unit == ""
     assert {k for k, f in fields.items() if f.overview} == {
         "charging_state", "charge_current", "pv_power", "alternator_power"}
 
@@ -86,6 +93,13 @@ BAD_FIELDS = {
         field(), field(key="p", source=("product", "a", "a")),
         field(key="q", source=("product", "p", "a"))),
     "not a field": ("soc",),
+    "zero scale": (field(scale=0.0),),
+    "nan scale": (field(scale=math.nan),),
+    "infinite scale": (field(scale=math.inf),),
+    "text scale": (field(scale="0.1"),),
+    "boolean scale": (field(scale=True),),
+    "scaled step": (field(scale=0.1, stepped=True),),
+    "scaled product": (field(), field(key="p", source=("product", "a", "a"), scale=0.1)),
 }
 
 
@@ -98,7 +112,7 @@ def test_bad_fields_are_refused(fields):
 def test_good_paths_and_a_product_before_its_factors():
     check_fields((
         field(key="p", source=("product", "a", "b")),
-        field(), field(key="b", source=("json", "details", '$.a_1."two words"[10]')),
+        field(scale=-0.1), field(key="b", source=("json", "details", '$.a_1."two words"[10]')),
     ))
 
 
@@ -173,13 +187,41 @@ async def test_every_declared_field_is_in_a_recorded_reading(tmp_path, cls, tabl
     assert missing == []
 
 
+# details that only repeat a column of the reading
+REPEATS = {f"$.analog.{key}" for key in (
+    "soc", "module_voltage", "current", "remaining_capacity", "total_capacity",
+    "mos_temperature", "pcb_temperature", "cell_voltages")}
+
+
+def leaves(values, path):
+    """The JSON paths of every number and boolean."""
+    if isinstance(values, dict):
+        return {p for k, v in values.items() for p in leaves(v, f"{path}.{k}")}
+    if isinstance(values, list):
+        return {p for i, v in enumerate(values) for p in leaves(v, f"{path}[{i}]")}
+    return {path} if isinstance(values, int | float) else set()
+
+
 async def test_every_number_in_the_battery_details_is_declared():
     details = (await battery_reading()).details
-    present = {f"$.{part}.{key}" for part, values in details.items() if part != "raw"
-               for key, v in values.items() if isinstance(v, int | float)}
+    present = leaves({k: v for k, v in details.items() if k != "raw"}, "$")
+    present = {p for p in present if p.split("[")[0] not in REPEATS}
     declared = {f.source[2] for f in WattcycleBattery.fields
                 if f.source[:2] == ("json", "details")}
     assert declared == present
+
+
+def test_cell_sensors_and_states():
+    fields = by_key(WattcycleBattery)
+    for n in range(2):
+        sensor = fields[f"cell_temp_{n + 1}"]
+        assert sensor.source == ("json", "details", f"$.analog.cell_temperatures[{n}]")
+        assert (sensor.group, sensor.unit, sensor.stepped) == ("Temperatures", "C", False)
+    for n in range(4):
+        balance = fields[f"cell_{n + 1}_balancing"]
+        assert balance.source == ("json", "details", f"$.warning.balance_states[{n}]")
+        assert balance.group == "Cells" and balance.stepped
+        assert fields[f"cell_{n + 1}_state"].stepped
 
 
 async def test_every_live_register_is_declared():

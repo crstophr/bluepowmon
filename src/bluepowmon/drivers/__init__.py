@@ -6,6 +6,7 @@ alert rule written for one make (alerts.OPTIONAL_RULES). docs/adding-a-device.md
 """
 from __future__ import annotations
 
+import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -68,6 +69,9 @@ class Field:
     ("json_max", column)        the highest item
     ("json_spread", column)     highest minus lowest
     ("product", key_a, key_b)   two other fields of the driver multiplied
+
+    The value shown is the stored one times ``scale``. Whoever queries a source
+    applies it, to the factors of a product too.
     """
 
     key: str  # unique per driver; [a-z0-9_]+
@@ -77,6 +81,7 @@ class Field:
     source: tuple[str, ...]
     stepped: bool = False  # on/off and state values: never averaged across a change
     overview: bool = False  # belongs on the Overview card
+    scale: float = 1.0  # not for a product or a stepped field
 
 
 # keys, column names and paths are put into SQL
@@ -91,7 +96,8 @@ _SOURCE_FORMS = {"column": 1, "json": 2, "json_min": 1, "json_max": 1, "json_spr
 def check_fields(fields: Sequence[Field]) -> None:
     """Raise ValueError unless every field is safe to build a query from: unique
     well-formed keys, known source forms, well-formed column names and JSON
-    paths, and products of two fields that are not products themselves."""
+    paths, products of two fields that are not products themselves, and finite
+    non-zero scales, only 1 on a product or a stepped field."""
     forms: dict[str, str] = {}
     for f in fields:
         if not isinstance(f, Field):
@@ -110,6 +116,11 @@ def check_fields(fields: Sequence[Field]) -> None:
             raise ValueError(f"field {f.key}: bad column name {source[1]!r}")
         if source[0] == "json" and not _JSON_PATH.fullmatch(source[2]):
             raise ValueError(f"field {f.key}: bad JSON path {source[2]!r}")
+        if not (isinstance(f.scale, int | float) and not isinstance(f.scale, bool)
+                and math.isfinite(f.scale) and f.scale):
+            raise ValueError(f"field {f.key}: scale {f.scale!r} is not a finite non-zero number")
+        if f.scale != 1 and (f.stepped or source[0] == "product"):
+            raise ValueError(f"field {f.key}: a product or stepped field cannot be scaled")
     for f in fields:
         if f.source[0] != "product":
             continue

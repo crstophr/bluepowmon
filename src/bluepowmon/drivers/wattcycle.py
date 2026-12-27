@@ -179,16 +179,24 @@ def _column(key: str, title: str, unit: str, group: str, **kw: bool) -> Field:
     return Field(key, title, unit, group, ("column", key), **kw)
 
 
+def _detail(key: str, title: str, unit: str, group: str, path: str,
+            *, stepped: bool = False) -> Field:
+    return Field(key, title, unit, group, ("json", "details", path), stepped=stepped)
+
+
 def _reported(part: str, name: str, title: str, unit: str = "", *, code: bool = False) -> Field:
-    """A number of details["analog"] or details["warning"]. Some repeat a column,
-    so the key says which reply it is from."""
-    return Field(f"{part}_{name}", title, unit,
-                 "Status codes" if part == "warning" else "Battery report",
-                 ("json", "details", f"$.{part}.{name}"), stepped=code)
+    """A number of details["analog"] or details["warning"] that has no column
+    field. The key says which reply it is from."""
+    return _detail(f"{part}_{name}", title, unit,
+                   "Status codes" if part == "warning" else "Battery report",
+                   f"$.{part}.{name}", stepped=code)
 
 
-# Lists in details (per cell and sensor) are not declared. Nor are soh, cumulative
-# capacity, remaining time and balance current: this protocol does not send them.
+# The unit tested has four cells; the recorded reading has two cell sensors.
+_CELLS, _CELL_SENSORS = range(4), range(2)
+
+# soh, cumulative capacity, remaining time and balance current are not declared:
+# this protocol does not send them.
 _FIELDS = (
     _column("soc", "State of charge", "%", "Charge", overview=True),
     _column("voltage", "Voltage", "V", "Charge", overview=True),
@@ -197,24 +205,25 @@ _FIELDS = (
     _column("remaining_ah", "Remaining capacity", "Ah", "Charge"),
     _column("full_ah", "Full capacity", "Ah", "Charge"),
     *(Field(f"cell_{n + 1}", f"Cell {n + 1} voltage", "V", "Cells",
-            ("json", "cell_voltages", f"$[{n}]")) for n in range(4)),
+            ("json", "cell_voltages", f"$[{n}]")) for n in _CELLS),
     Field("cell_min", "Lowest cell voltage", "V", "Cells", ("json_min", "cell_voltages")),
     Field("cell_max", "Highest cell voltage", "V", "Cells", ("json_max", "cell_voltages")),
     Field("cell_spread", "Cell voltage spread", "V", "Cells", ("json_spread", "cell_voltages")),
+    *(_detail(f"cell_{n + 1}_balancing", f"Cell {n + 1} balancing", "", "Cells",
+              f"$.warning.balance_states[{n}]", stepped=True) for n in _CELLS),
+    *(_detail(f"cell_{n + 1}_state", f"Cell {n + 1} state", "", "Cells",
+              f"$.warning.cell_states[{n}]", stepped=True) for n in _CELLS),
     _column("cell_temp_c", "Coldest cell temperature", "C", "Temperatures", overview=True),
+    *(_detail(f"cell_temp_{n + 1}", f"Cell sensor {n + 1} temperature", "C", "Temperatures",
+              f"$.analog.cell_temperatures[{n}]") for n in _CELL_SENSORS),
+    *(_detail(f"cell_temp_{n + 1}_state", f"Cell sensor {n + 1} state", "", "Temperatures",
+              f"$.warning.cell_temperature_states[{n}]", stepped=True) for n in _CELL_SENSORS),
     _column("mos_temp_c", "MOS temperature", "C", "Temperatures"),
     _column("pcb_temp_c", "Board temperature", "C", "Temperatures"),
     _column("charge_mos_on", "Charging switch", "", "Switches", stepped=True),
     _column("discharge_mos_on", "Discharging switch", "", "Switches", stepped=True),
-    _reported("analog", "soc", "State of charge as reported", "%"),
-    _reported("analog", "module_voltage", "Voltage as reported", "V"),
-    _reported("analog", "current", "Current as reported", "A"),
-    _reported("analog", "remaining_capacity", "Remaining capacity as reported", "Ah"),
-    _reported("analog", "total_capacity", "Full capacity as reported", "Ah"),
     _reported("analog", "design_capacity", "Design capacity", "Ah"),
     _reported("analog", "cycle_number", "Charge cycles"),
-    _reported("analog", "mos_temperature", "MOS temperature as reported", "C"),
-    _reported("analog", "pcb_temperature", "Board temperature as reported", "C"),
     _reported("analog", "cell_count", "Cell count"),
     _reported("analog", "temperature_count", "Temperature sensor count"),
     _reported("warning", "battery_mode", "Battery mode", code=True),

@@ -158,25 +158,26 @@ def _product(key: str, title: str, group: str, a: str, b: str, **kw: bool) -> Fi
 
 
 # Live registers without a column of their own, as docs/protocols.md names them:
-# index -> (key, title, unit, group, is a state). Stored unscaled, so a unit such
-# as "x0.1 V" says what one step is.
+# index -> (key, title, unit, group, is a state). _REGISTER_SCALES has those whose
+# stored number is not in the unit.
 _REGISTERS: dict[int, tuple[str, str, str, str, bool]] = {
     8: ("solar_power_reported", "Solar power as reported", "W", "Solar", False),
-    10: ("min_battery_voltage_today", "Minimum battery voltage today", "x0.1 V", "Today",
+    10: ("min_battery_voltage_today", "Minimum battery voltage today", "V", "Today",
          False),
-    11: ("max_battery_voltage_today", "Maximum battery voltage today", "x0.1 V", "Today",
+    11: ("max_battery_voltage_today", "Maximum battery voltage today", "V", "Today",
          False),
-    12: ("max_charge_current_today", "Highest charge current today", "x0.01 A", "Today",
+    12: ("max_charge_current_today", "Highest charge current today", "A", "Today",
          False),
     14: ("max_power_today", "Highest power today", "W", "Today", False),
     18: ("energy_today", "Energy today", "Wh", "Today", False),
     20: ("working_days", "Working days", "days", "Totals", False),
-    27: ("total_energy_high", "Total energy, high word", "x65536 Wh", "Totals", False),
+    27: ("total_energy_high", "Total energy, high word", "", "Totals", False),
     28: ("total_energy_low", "Total energy, low word", "Wh", "Totals", False),
     33: ("fault_bits_2", "Fault bits, second word", "", "Status", True),
     35: ("charge_power_reported", "Charge power as reported", "W", "Charge", False),
     36: ("register_36", "Live register 36 (meaning not known)", "", "Registers", True),
 }
+_REGISTER_SCALES = {10: 0.1, 11: 0.1, 12: 0.01}
 # decoded into columns (32 is fault_bits)
 _COLUMN_REGISTERS = frozenset({0, 1, 2, 3, 4, 6, 7, 31, 32})
 
@@ -184,7 +185,8 @@ _COLUMN_REGISTERS = frozenset({0, 1, 2, 3, 4, 6, 7, 31, 32})
 def _register(index: int) -> Field:
     key, title, unit, group, state = _REGISTERS.get(
         index, (f"register_{index}", f"Live register {index}", "", "Registers", False))
-    return Field(key, title, unit, group, ("json", "registers", f"$[{index}]"), stepped=state)
+    return Field(key, title, unit, group, ("json", "registers", f"$[{index}]"), stepped=state,
+                 scale=_REGISTER_SCALES.get(index, 1.0))
 
 
 _FIELDS = (
