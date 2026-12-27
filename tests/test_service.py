@@ -1055,9 +1055,10 @@ async def test_a_low_cell_ends_charging_off(clock, store, mode):
     [note] = [e for e in rig.rec.events if e.key == "charging_resumed"]
     assert note.tier is Tier.WARNING
     assert note.message == (
-        'Charging option returned from "off" to "auto" because a cell is low')
+        'Charging option returned from "off" to "auto" because a cell was low and the '
+        "battery is to be charged until it is full")
     [low] = [e for e in rig.rec.events if e.key == "low_cell_on"]
-    assert low.tier is Tier.WARNING and "a cell is low" in low.message
+    assert low.tier is Tier.WARNING and low.message.startswith("A cell is low")
 
 
 async def test_a_low_cell_sends_nothing_without_allow_writes(clock, store):

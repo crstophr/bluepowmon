@@ -40,9 +40,11 @@ low_soc = 50
 # Storage mode: switch charging off at or above this state of charge (%).
 high_soc = 60
 # The state of charge is a count that drifts over months. If the lowest cell is below this
-# voltage (V) in 3 readings in a row, or the battery reports over-discharge protection, a
-# battery in storage mode is charged until it is full, whatever its state of charge says
-# (never while it is too cold). 2.5 to 3.3; 0 turns the voltage part off.
+# voltage (V) in 3 readings in a row, or the battery reports over-discharge protection, the
+# battery is charged until it is full (never while it is too cold), whatever its state of
+# charge says in storage mode, and in either mode if the option charging is "off". This
+# charge has no time limit of its own. If the cell stays low at full, the next one is a day
+# later. 2.5 to 3.3; 0 turns the voltage part off.
 low_cell_v = 3.10
 # Days between calibration charges; 0 disables.
 calibration_days = 30

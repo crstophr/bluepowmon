@@ -628,7 +628,8 @@ class BatteryMonitor(DeviceMonitor):
         with self.stages.stage("controller"):
             decision = await self._control(mono, wall)
         if self.controller is not None and self.controller.low_cell:
-            self._end_charging_off("because a cell is low")
+            self._end_charging_off("because a cell was low and the battery is to be "
+                                   "charged until it is full")
         with self.stages.stage("persist controller"):
             if self.controller is not None:
                 self._save_state(self._state_key("controller"),

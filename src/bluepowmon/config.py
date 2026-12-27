@@ -28,7 +28,7 @@ class ControlConfig:
     mode: str = "travel"  # "storage" | "travel"
     low_soc: int = 50
     high_soc: int = 60
-    low_cell_v: float = 3.10  # charge in storage mode if a cell stays below this; 0 disables
+    low_cell_v: float = 3.10  # charge until full if a cell stays below this; 0 disables
     calibration_days: int = 30  # 0 disables
     calibration_max_hours: int = 48  # calibration charge gives up after this; 0 = no limit
     shore_power_in_storage: bool = True

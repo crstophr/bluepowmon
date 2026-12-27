@@ -828,8 +828,14 @@ def test_text_of_a_mos_switched_off_stays_while_there_is_no_decision():
 
 @pytest.mark.parametrize("name,tier,text", [
     ("low_cell_on", Tier.WARNING,
-     "Charging allowed although the state of charge says it is not needed: a cell is low. "
-     "The state of charge shown is probably wrong; it is corrected by a full charge"),
+     "A cell is low, so the battery is to be charged until it is full, whatever the state of "
+     "charge or the option charging says. If the state of charge shown is not low, it is "
+     "probably wrong; a full charge corrects it. Nothing is sent while the cells are too cold "
+     "or allow_writes is false"),
+    ("low_cell_stays", Tier.WARNING,
+     "Charging for a low cell ended because the battery is full, but the cell is still low or "
+     "was low again soon after the last full charge. The battery probably has a bad or badly "
+     "unbalanced cell. If it stays low, the next such charge is in a day"),
     ("low_cell_off", Tier.INFO,
      "Charging for a low cell ended: the battery is full or the mode was changed"),
 ])

@@ -15,6 +15,7 @@ from test_service import WALL0, Clock, Recorder, bat, chg
 from bluepowmon import control_api
 from bluepowmon.config import Config, ControlConfig, Device, NotifyConfig, ServerConfig
 from bluepowmon.control_api import ApiError, ControlApi
+from bluepowmon.controller import ChargeController
 from bluepowmon.drivers import DeviceConfig, DriverError, WriteRejected
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.notify import Dispatcher
@@ -778,7 +779,7 @@ async def test_the_reason_of_a_decision(rig, change, text):
 async def test_the_reason_for_charging_a_low_cell(rig):
     m = rig.svc.devices["house"]
     m.decision = replace(m.decision, wanted_on=True)
-    m.controller._low_cell = True
+    m.controller = ChargeController(m.control, m.limits, {"low_cell": "1"})
     reason = rig.api.status()["devices"]["house"]["decision"]["reason"]
     assert "a cell was low" in reason and "60%" not in reason
 

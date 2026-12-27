@@ -1225,13 +1225,118 @@ def test_a_full_cell_beside_a_low_one_does_not_start_the_charge():
     assert not c.low_cell
 
 
-def test_after_a_full_charge_three_new_low_readings_are_needed():
-    # one cell far below the others: must not go on and off with every reading
-    c = ctl()
+FULL_BUT_LOW = (3.0, 3.50, 3.4, 3.4)
+
+
+def low_cell_day(c, start=0, hours=24, resting=FULL_BUT_LOW[:1] + (3.4,) * 3,
+                 charging=FULL_BUT_LOW, mode=S, **kw):
+    """Polls once a minute of a battery that obeys; (commands, low-cell events)."""
+    commands, notes, on = [], [], False
+    for t in range(start, start + hours * 3600, 60):
+        d = step(c, t, mode, reading(ts=t, charge_on=on, cells=charging if on else resting, **kw))
+        notes += [e for e in d.events if e.startswith("low_cell")]
+        if d.command is not Command.NONE:
+            commands.append(d.command)
+            on = d.command is Command.CHARGE_ON
+            c.confirm_sent(t, d.command, True)
+    return commands, notes
+
+
+def held_ctl(**kw):
+    """A controller whose low-cell charge ended at full, at 180 s, with the cell still low."""
+    c = ctl(**kw)
     feed(c, 0, 3)
-    assert "low_cell_off" in feed(c, 180, 1, cells=(3.0, 3.5, 3.4, 3.4)).events
-    assert feed(c, 240, 2).wanted_on is False
-    assert feed(c, 360, 1).wanted_on is True
+    d = feed(c, 180, 1, charge_on=True, cells=FULL_BUT_LOW)
+    assert not c.low_cell and d.command is Command.CHARGE_OFF
+    assert d.events == ("low_cell_stays", "charge_off_sent")
+    return c
+
+
+@pytest.mark.parametrize("protections", [(), EMPTY_FLAG])
+def test_a_bad_cell_does_not_switch_charging_on_and_off_all_day(protections):
+    c = ctl()
+    commands, notes = low_cell_day(c, protections=protections)
+    assert commands == [Command.CHARGE_ON, Command.CHARGE_OFF]
+    assert notes == ["low_cell_on", "low_cell_stays"]
+    # and once more each day after that
+    commands, notes = low_cell_day(c, start=DAY, hours=72, protections=protections)
+    assert len(commands) == 6 and notes == ["low_cell_on", "low_cell_stays"] * 3
+
+
+def test_a_cell_that_is_low_only_at_rest_does_not_either():
+    # charging lifts its voltage, so it is not low in the reading that says full
+    c = ctl()
+    commands, notes = low_cell_day(c, charging=(3.2, 3.50, 3.4, 3.4))
+    assert len(commands) == 4
+    assert notes == ["low_cell_on", "low_cell_off", "low_cell_on", "low_cell_stays"]
+    commands, _ = low_cell_day(c, start=DAY, hours=48, charging=(3.2, 3.50, 3.4, 3.4))
+    assert len(commands) <= 8
+
+
+def test_low_cell_charge_starts_again_once_the_cell_has_recovered():
+    c = held_ctl()
+    feed(c, 240, 5)
+    feed(c, 540, 5, cells=())  # says nothing about the cells
+    assert not c.low_cell
+    feed(c, 840, 1, cells=(3.3,) * 4, protections=EMPTY_FLAG)  # the flag is still there
+    feed(c, 900, 5)
+    assert not c.low_cell
+    feed(c, 1200, 1, cells=(3.10,) * 4)
+    feed(c, 1260, 2)
+    assert not c.low_cell
+    d = feed(c, 1380, 1)
+    assert c.low_cell and d.command is Command.CHARGE_ON
+
+
+def test_low_cell_charge_starts_again_after_a_change_of_mode():
+    c = held_ctl()
+    assert feed(c, 240, 5).wanted_on is False
+    feed(c, 540, 1, mode=T)
+    assert feed(c, 600, 1).wanted_on is True and c.low_cell
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_low_cell_charge_starts_again_after_a_day(restart):
+    c = held_ctl()
+    if restart:
+        c = ctl(saved=c.snapshot())
+    assert feed(c, 240, 5).wanted_on is False
+    if restart:
+        c = ctl(saved=c.snapshot())
+    assert feed(c, 180 + DAY - 60, 1).wanted_on is False
+    d = feed(c, 180 + DAY, 2)  # after a restart the low readings are counted anew
+    assert c.low_cell and d.command is Command.CHARGE_ON
+
+
+def test_the_wait_of_a_day_survives_a_clock_that_is_wrong():
+    c = ctl()
+    r = {"charge_on": False, "cells": LOW, "protections": EMPTY_FLAG}
+    step(c, 0, S, reading(ts=0, **r), wall=1000.0)  # not set yet
+    step(c, 60, S, reading(ts=60, **{**r, "charge_on": True, "cells": FULL_BUT_LOW}), wall=1060.0)
+    for t, wall in ((120, 1120.0), (180, WALL), (240, WALL - DAY), (300, WALL - 60)):
+        step(c, t, S, reading(ts=t, **r), wall=wall)
+        assert not c.low_cell
+        c = ctl(saved=c.snapshot())
+    step(c, 360, S, reading(ts=360, **r), wall=WALL)
+    assert c.low_cell  # a day after the time that the clock went back to
+
+
+@pytest.mark.parametrize("bad", ["x", "nan", "-1", ""])
+def test_a_damaged_low_cell_state_is_ignored(bad):
+    snap = held_ctl().snapshot()
+    keys = [k for k in snap if k.startswith("low_cell_")]
+    assert keys
+    c = ctl(saved={**snap, **dict.fromkeys(keys, bad)})
+    feed(c, 240, 3)
+    assert c.low_cell
+
+
+@pytest.mark.parametrize("temp", [-1.0, None, 1.0])
+def test_the_cold_rule_holds_while_a_low_cell_charge_starts_again(temp):
+    c = held_ctl()
+    step(c, 240, S, reading(ts=240, temp=-1.0, charge_on=False, cells=LOW))  # cold latch
+    commands, notes = low_cell_day(c, start=300, hours=50, temp=temp, protections=EMPTY_FLAG)
+    assert commands == [] and notes == ["low_cell_on"]
 
 
 @pytest.mark.parametrize("why", [

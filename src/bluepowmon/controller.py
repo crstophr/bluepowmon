@@ -11,6 +11,7 @@ Rules, in priority order (spec section 6):
    If all that says off while a cell is low (below low_cell_v in LOW_CELL_READINGS
    readings in a row, or a low-voltage protection flag), the state of charge is not
    to be believed: on is wanted until the battery is full or the mode changes.
+   That has no time limit. See _update_low_cell for when it may start again.
 3. Cold rule: never send "on" while the cell is cold, recovering, or unknown. While
    changed limits have not been read back (doubt_limits), the highest trip a battery
    can have counts as well.
@@ -47,6 +48,7 @@ MIN_PLAUSIBLE_WALL = 1_700_000_000.0  # earlier than this, the clock is not set
 TEMP_RANGE_C = (-40.0, 100.0)  # outside this a cell temperature is nonsense
 LOW_CELL_READINGS = 3  # in a row, to ride out a short load
 FULL_CELL_V = 3.50  # a LiFePO4 cell at this voltage is full
+LOW_CELL_WAIT_S = 86400  # a full charge this recent does not have to be repeated
 GUARD_DOUBLINGS = 3  # of the guard's release time: at most 8 times
 
 
@@ -137,6 +139,9 @@ class ChargeController:
         self._calibrating = False
         self._calibration_started: float | None = None  # wall clock
         self._low_cell = False
+        self._low_cell_held = False  # full, but a cell stays low: do not start again
+        self._low_cell_fulls = 0  # low-cell charges that ended at full, at most 2 count
+        self._low_cell_full_at: float | None = None  # wall clock, the last of them
         self._mode: object = _UNSET
         # never persisted
         self._low_readings = 0  # in a row with a cell below low_cell_v
@@ -171,7 +176,11 @@ class ChargeController:
             "cold_latched": "1" if self._cold_latched else "0",
             "calibrating": "1" if self._calibrating else "0",
             "low_cell": "1" if self._low_cell else "0",
+            "low_cell_held": "1" if self._low_cell_held else "0",
+            "low_cell_fulls": str(self._low_cell_fulls),
         }
+        if self._low_cell_full_at is not None:
+            snap["low_cell_full_at"] = repr(self._low_cell_full_at)
         if self._calibration_started is not None:
             snap["calibration_started"] = repr(self._calibration_started)
         if self._storage_on is not None:
@@ -201,6 +210,11 @@ class ChargeController:
             self._calibrating = flags[saved["calibrating"]]
         if saved.get("low_cell") in flags:
             self._low_cell = flags[saved["low_cell"]]
+        if saved.get("low_cell_held") in flags:
+            self._low_cell_held = flags[saved["low_cell_held"]]
+        if saved.get("low_cell_fulls") in ("1", "2"):
+            self._low_cell_fulls = int(saved["low_cell_fulls"])
+        self._low_cell_full_at = self._finite(saved, "low_cell_full_at")
         self._last_calibration = self._finite(saved, "last_calibration")
         self._calibration_started = self._finite(saved, "calibration_started")
         mode = saved.get("mode")
@@ -342,10 +356,24 @@ class ChargeController:
             self._calibration_started = wall
             events.append("calibration_start")
 
-    def _update_low_cell(self, wanted: bool, r: BatteryReading, events: list[str]) -> None:
-        """Start or end the charge for a low cell. wanted: what the other rules want."""
+    def _update_low_cell(
+        self, wall: float, wanted: bool, r: BatteryReading, events: list[str]
+    ) -> None:
+        """Start or end the charge for a low cell. wanted: what the other rules want.
+
+        A bad cell is low again soon after every full charge, and must not switch
+        charging on and off all day. So the charge does not start again
+
+        - if a cell was still low when the battery was full: until no cell is low, or
+          LOW_CELL_WAIT_S has passed;
+        - after a second full charge within LOW_CELL_WAIT_S of the one before: until that
+          time has passed. (Charging lifts the voltage of a bad cell, so it need not be
+          low in the reading that says full.)
+
+        A change of mode ends the wait as well."""
         flagged = any(is_low_voltage(p) for p in r.protections)
         below = bool(r.cell_voltages) and min(r.cell_voltages) < self._cfg.low_cell_v
+        low = flagged or below
         # step() may get a reading again when a poll has failed: count it once
         if r.cell_voltages and r.ts != self._low_counted_ts:
             self._low_counted_ts = r.ts
@@ -353,24 +381,50 @@ class ChargeController:
         full = any(classify_flag(p) == "over_voltage" for p in r.protections) or (
             bool(r.cell_voltages) and max(r.cell_voltages) >= FULL_CELL_V
         )
-        if full:
-            self._low_readings = 0  # more charge does not help the low cell
+        self._update_low_cell_wait(wall)
+        if self._low_cell_held and self._low_cell_fulls < 2 and r.cell_voltages and not low:
+            self._low_cell_held = False
         if self._low_cell:
             # a count of 100 % proves nothing while a cell is still low
-            if full or (r.soc >= 100 and not (flagged or below)):
+            if full or (r.soc >= 100 and not low):
                 self._low_cell = False
-                events.append("low_cell_off")
-        elif not wanted and not full and (flagged or self._low_readings >= LOW_CELL_READINGS):
+                self._low_cell_fulls = min(self._low_cell_fulls + 1, 2)
+                self._low_cell_full_at = wall if wall >= MIN_PLAUSIBLE_WALL else None
+                self._low_cell_held = low or self._low_cell_fulls == 2
+                events.append("low_cell_stays" if self._low_cell_held else "low_cell_off")
+        elif (
+            not wanted
+            and not full
+            and not self._low_cell_held
+            and (flagged or self._low_readings >= LOW_CELL_READINGS)
+        ):
             self._low_cell = True
             events.append("low_cell_on")
 
-    def _wanted(self, mode: Mode | None, r: BatteryReading, events: list[str]) -> bool:
+    def _update_low_cell_wait(self, wall: float) -> None:
+        """Forget the full charges LOW_CELL_WAIT_S after the last one. The wall clock is
+        treated as for the calibration limit."""
+        if not (self._low_cell_held or self._low_cell_fulls) or wall < MIN_PLAUSIBLE_WALL:
+            return
+        if self._low_cell_full_at is None or wall < self._low_cell_full_at:
+            self._low_cell_full_at = wall
+        if wall - self._low_cell_full_at >= LOW_CELL_WAIT_S:
+            self._end_low_cell_wait()
+
+    def _end_low_cell_wait(self) -> None:
+        self._low_cell_held = False
+        self._low_cell_fulls = 0
+        self._low_cell_full_at = None
+
+    def _wanted(
+        self, wall: float, mode: Mode | None, r: BatteryReading, events: list[str]
+    ) -> bool:
         wanted = self._wanted_auto(mode, r)  # always run: it keeps the band memory going
         if self._charging == "off":
             wanted = self._guard_active
         elif self._charging == "on":
             wanted = True
-        self._update_low_cell(wanted, r, events)
+        self._update_low_cell(wall, wanted, r, events)
         return wanted or self._low_cell
 
     def _wanted_auto(self, mode: Mode | None, r: BatteryReading) -> bool:
@@ -414,6 +468,7 @@ class ChargeController:
             self._mode = mode
             self._storage_on = None  # new mode: band starts from what the battery reports
             events.append("mode_changed")
+            self._end_low_cell_wait()
             if self._low_cell:
                 self._low_cell = False
                 events.append("low_cell_off")
@@ -423,7 +478,7 @@ class ChargeController:
         self._update_calibration(wall, mode, r, events)
 
         # Rule 2: wanted state.
-        wanted = self._wanted(mode, r, events)
+        wanted = self._wanted(wall, mode, r, events)
         if (mode, wanted) != self._attempt_key:
             self._attempt_key = (mode, wanted)
             self._reset_attempts()

@@ -261,8 +261,7 @@ def _reason(d: Decision, m: BatteryMonitor) -> str:
     elif m.mode.value == "travel":
         why = "travel mode: charging is always allowed"
     elif m.controller is not None and m.controller.low_cell:
-        why = ("a cell was low although the state of charge did not show it, so charging is "
-               "allowed until the battery is full")
+        why = "a cell was low, so charging is allowed until the battery is full"
     else:
         why = f"storage mode: charging is allowed up to {m.control.high_soc}%"
     if d.cold_blocked:
