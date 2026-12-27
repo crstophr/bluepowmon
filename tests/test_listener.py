@@ -18,7 +18,7 @@ from starlette.routing import Route
 from test_mcp_server import TOKEN, StubApi, accepting, answer, free_port, running
 from uvicorn.server import ServerState
 
-from bluepowmon import listener, mcp_server
+from bluepowmon import cli, listener, mcp_server
 from bluepowmon.config import ServerConfig
 from bluepowmon.listener import Guard, host_allowed, serve
 
@@ -281,11 +281,11 @@ async def get(client, path):
 
 
 @asynccontextmanager
-async def serving(apps, **options):
+async def serving(apps, retry_s=60.0, **options):
     """serve() on a loopback port; yields a client for it."""
     port, stop = free_port(), asyncio.Event()
     cfg = ServerConfig(host="127.0.0.1", port=port, **options)
-    task = asyncio.create_task(serve(cfg, apps, stop))
+    task = asyncio.create_task(serve(cfg, apps, stop, retry_s=retry_s))
     try:
         await accepting(port)
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
@@ -407,6 +407,126 @@ async def test_an_app_that_fails_while_stopping_does_not_escape(caplog):
     async with serving({"/": app}):
         pass
     assert "stuck file" in caplog.text
+
+
+async def waits_for_a_request(scope, receive, send):
+    """An app that takes a lifespan for a request, and never answers it."""
+    while (await receive())["type"] != "http.request":
+        pass
+    await PlainTextResponse("late")(scope, receive, send)
+
+
+def test_the_time_limits_fit_into_the_stop_of_the_service():
+    # a stop just after the start waits for the start-up limit, a later one for the requests
+    slowest = max(listener.START_S + listener.CANCEL_S, listener.SHUTDOWN_S)
+    assert slowest + listener.STOP_S + listener.CANCEL_S + 0.5 <= cli.NETWORK_END_S
+
+
+async def test_an_app_that_hangs_at_the_start_does_not_hold_up_the_others(monkeypatch, caplog):
+    monkeypatch.setattr(listener, "START_S", 0.2)
+    async with serving({"/": waits_for_a_request, **mcp()}) as client:
+        assert await get(client, "/mcp") == 405
+        assert await get(client, "/") == 503
+    assert "/ is off, it could not start: no answer within 0.2 s" in caplog.text
+
+
+async def test_an_app_that_hangs_while_stopping_does_not_hold_up_the_stop(monkeypatch, caplog):
+    monkeypatch.setattr(listener, "STOP_S", 0.2)
+    log = []
+
+    async def hangs(scope, receive, send):
+        await receive()
+        await send({"type": "lifespan.startup.complete"})
+        await asyncio.Event().wait()
+
+    async with serving({"/": hangs, "/b": named("b", log)}):
+        stopping = time.monotonic()
+    assert time.monotonic() - stopping < 3
+    assert log == ["b startup", "b shutdown"]
+    assert "/ did not stop well: no answer within 0.2 s" in caplog.text
+
+
+async def test_an_app_that_ignores_its_cancellation_does_not_hold_up_the_stop(monkeypatch):
+    monkeypatch.setattr(listener, "START_S", 0.1)
+    monkeypatch.setattr(listener, "CANCEL_S", 0.1)
+    release = asyncio.Event()
+
+    async def stubborn(scope, receive, send):
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+
+    try:
+        async with serving({"/": stubborn, "/b": named("b")}) as client:
+            assert await get(client, "/b") == "b /b"
+            stopping = time.monotonic()
+        assert time.monotonic() - stopping < 3
+    finally:
+        release.set()
+
+
+async def test_an_app_that_could_not_start_is_tried_again_beside_the_others(caplog):
+    log, starts = [], []
+
+    async def recovers(scope, receive, send):
+        if scope["type"] == "lifespan":
+            starts.append(1)
+            if len(starts) < 3:
+                await send({"type": "lifespan.startup.failed", "message": "not yet"})
+                return
+        await named("ok", log)(scope, receive, send)
+
+    async with serving({"/": recovers, "/b": named("b")}, retry_s=0.1) as client:
+        async with asyncio.timeout(10):
+            while await get(client, "/") == 503:
+                assert await get(client, "/b") == "b /b"
+                await asyncio.sleep(0.02)
+        assert await get(client, "/") == "ok /"
+    assert len(starts) == 3 and log == ["ok startup", "ok shutdown"]
+    assert caplog.text.count("not yet") == 2
+
+
+@pytest.mark.parametrize("broken", ["build_server", "streamable_http_app"])
+@pytest.mark.parametrize("alone", [False, True])
+async def test_mcp_that_cannot_be_set_up_is_tried_again(monkeypatch, caplog, broken, alone):
+    build_server, tries = mcp_server.build_server, []
+
+    def failing(api):
+        tries.append(1)
+        if len(tries) > 2:
+            return build_server(api)
+        if broken == "build_server":
+            raise RuntimeError("no set-up")
+        return Unusable()
+
+    class Unusable:
+        def streamable_http_app(self, **_options):
+            raise RuntimeError("no set-up")
+
+    monkeypatch.setattr(mcp_server, "build_server", failing)
+    apps = mcp() if alone else {**mcp(), "/": named("web")}
+    port, stop = free_port(), asyncio.Event()
+    task = asyncio.create_task(
+        serve(ServerConfig(host="127.0.0.1", port=port), apps, stop, retry_s=0.5))
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+        if not alone:
+            await accepting(port)
+            assert await get(client, "/mcp") == 503
+            assert await get(client, "/") == "web /"
+        async with asyncio.timeout(10):
+            while len(tries) < 3:
+                await asyncio.sleep(0.02)
+        await accepting(port)
+        async with asyncio.timeout(5):
+            while await get(client, "/mcp") == 503:
+                await asyncio.sleep(0.02)
+        assert await get(client, "/mcp") == 405
+    stop.set()
+    await asyncio.wait_for(task, 10)
+    assert "/mcp is off, it could not start" in caplog.text and "no set-up" in caplog.text
+    assert "without its lifespan" not in caplog.text
 
 
 # --- the server inside the service --------------------------------------------

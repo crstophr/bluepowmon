@@ -29,6 +29,9 @@ MAX_CONNECTIONS = 20
 MAX_BODY = 64 * 1024  # bytes in a request; the apps need a few hundred
 REQUEST_S = 10  # for a client to send a complete request
 SHUTDOWN_S = 5  # for requests still running at the stop; then they are cancelled
+START_S = 5  # for an app to start; a later answer does not count
+STOP_S = 2  # for an app to stop
+CANCEL_S = 0.5  # for an app to end when cancelled; then it is left behind
 
 # --- who may connect ----------------------------------------------------------
 
@@ -184,22 +187,26 @@ class _Lifespan:
     """
 
     def __init__(self, app: Any, scope: Any) -> None:
-        self.failure = ""  # what the app reported
+        self.failure = ""  # what the app reported, or that it did not answer
         self._inbox: asyncio.Queue[Any] = asyncio.Queue()
         self._answered = asyncio.Event()
         self._task = asyncio.create_task(self._run(app, scope))
 
-    async def tell(self, event: str) -> None:
+    async def tell(self, event: str, limit: float) -> None:
         """Announce "startup" or "shutdown" and wait until the app has dealt with it."""
         if self._task.done():
             return
         self._answered.clear()
         self._inbox.put_nowait({"type": f"lifespan.{event}"})
-        await self._answered.wait()
+        try:
+            async with asyncio.timeout(limit):
+                await self._answered.wait()
+        except TimeoutError:
+            self.failure = f"no answer within {limit} s"
 
     async def end(self) -> None:
         self._task.cancel()
-        await asyncio.gather(self._task, return_exceptions=True)
+        await asyncio.wait({self._task}, timeout=CANCEL_S)
 
     async def _run(self, app: Any, scope: Any) -> None:
         try:
@@ -230,10 +237,12 @@ class Apps:
     off (the MCP app expects it) and does not run the lifespans of what it holds.
     """
 
-    def __init__(self, apps: Mapping[str, Any]) -> None:
+    def __init__(self, apps: Mapping[str, Any], retry_s: float = 60.0) -> None:
         self._apps = sorted(((prefix.rstrip("/"), app) for prefix, app in apps.items()),
                             key=lambda item: len(item[0]), reverse=True)
-        self._failed: set[str] = set()  # prefixes of apps that could not start
+        self._retry_s = retry_s
+        self._spans: dict[str, _Lifespan] = {}  # by prefix, the latest of each app
+        self._off = {prefix for prefix, _ in self._apps}  # apps that are not started
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
@@ -242,7 +251,7 @@ class Apps:
         path = scope["path"]
         for prefix, app in self._apps:
             if (path == prefix and prefix) or path.startswith(prefix + "/"):
-                if prefix in self._failed:
+                if prefix in self._off:
                     await _refuse(send, 503, "Not available; see the service log\n")
                 else:
                     await app(scope, receive, send)
@@ -250,29 +259,60 @@ class Apps:
         await _refuse(send, 404, "Not found\n")
 
     async def _lifespan(self, scope: Any, receive: Any, send: Any) -> None:
-        """Start and stop every app. One that cannot start does not take the others along."""
+        """Start and stop every app. One that cannot start does not take the others
+        along, and is tried again while they run."""
         await receive()
-        spans = {prefix: _Lifespan(app, dict(scope)) for prefix, app in self._apps}
+        self._spans = {prefix: _Lifespan(app, dict(scope)) for prefix, app in self._apps}
+        retries: list[asyncio.Task[None]] = []
         try:
-            await asyncio.gather(*(span.tell("startup") for span in spans.values()))
-            self._failed = {prefix for prefix, span in spans.items() if span.failure}
-            for prefix in self._failed:
-                log.error("Network interface: %s is off, it could not start: %s",
-                          prefix or "/", spans[prefix].failure)
-            if len(self._failed) == len(spans):
+            await asyncio.gather(*(self._start(prefix) for prefix in self._spans))
+            if len(self._off) == len(self._apps):
                 await send({"type": "lifespan.startup.failed", "message": "no app could start"})
                 return
+            retries = [asyncio.create_task(self._retry(prefix, app, scope))
+                       for prefix, app in self._apps if prefix in self._off]
             await send({"type": "lifespan.startup.complete"})
             await receive()
-            running = {p: span for p, span in spans.items() if p not in self._failed}
-            await asyncio.gather(*(span.tell("shutdown") for span in running.values()))
-            for prefix, span in running.items():
-                if span.failure:
-                    log.error("Network interface: %s did not stop well: %s",
-                              prefix or "/", span.failure)
+            await _cancel(retries)
+            await asyncio.gather(*(self._stop(prefix) for prefix in self._spans
+                                   if prefix not in self._off))
             await send({"type": "lifespan.shutdown.complete"})
         finally:
-            await asyncio.gather(*(span.end() for span in spans.values()))
+            await _cancel(retries)
+            await asyncio.gather(*(span.end() for span in self._spans.values()))
+
+    async def _start(self, prefix: str) -> None:
+        span = self._spans[prefix]
+        await span.tell("startup", START_S)
+        if span.failure:
+            self._off.add(prefix)
+            log.error("Network interface: %s is off, it could not start: %s",
+                      prefix or "/", span.failure)
+            await span.end()
+        else:
+            self._off.discard(prefix)
+
+    async def _retry(self, prefix: str, app: Any, scope: Any) -> None:
+        while prefix in self._off:
+            await asyncio.sleep(self._retry_s)
+            self._spans[prefix] = _Lifespan(app, dict(scope))
+            # Lets the app run up to its first wait, as at the first start, so that
+            # the time limit does not count slow set-up that blocks the loop anyway.
+            await asyncio.sleep(0)
+            await self._start(prefix)
+        log.info("Network interface: %s has started", prefix or "/")
+
+    async def _stop(self, prefix: str) -> None:
+        span = self._spans[prefix]
+        await span.tell("shutdown", STOP_S)
+        if span.failure:
+            log.error("Network interface: %s did not stop well: %s", prefix or "/", span.failure)
+
+
+async def _cancel(tasks: Collection[asyncio.Task[Any]]) -> None:
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # --- the server ---------------------------------------------------------------
@@ -284,14 +324,15 @@ async def serve(
 ) -> None:
     """Serve ``apps``, path prefix -> ASGI app, until ``stop`` is set.
 
-    After a failure the apps are started again, so each must allow a second lifespan.
+    An app that cannot start is started again every ``retry_s``, and so are all of them
+    after a failure of the server, so each must allow a second lifespan.
     Raises only what is meant for the caller: cancellation and KeyboardInterrupt.
     """
     try:
         await unless_stopped(_import_libraries, stop)  # can take a Pi many seconds
         while not stop.is_set():
             try:
-                await _serve_once(server, apps, stop)
+                await _serve_once(server, Apps(apps, retry_s), stop)
             except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit, ImportError):
                 raise
             except OSError as exc:
@@ -317,9 +358,7 @@ async def _wait(awaitable: Awaitable[Any], stop: asyncio.Event) -> None:
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _cancel(tasks)
 
 
 async def unless_stopped(call: Callable[[], T], stop: asyncio.Event) -> T | None:
@@ -416,7 +455,7 @@ def _connection_class() -> type[asyncio.Protocol]:
     return Connection
 
 
-async def _serve_once(cfg: ServerConfig, apps: Mapping[str, Any], stop: asyncio.Event) -> None:
+async def _serve_once(cfg: ServerConfig, app: Any, stop: asyncio.Event) -> None:
     import uvicorn
 
     class Server(uvicorn.Server):
@@ -429,7 +468,7 @@ async def _serve_once(cfg: ServerConfig, apps: Mapping[str, Any], stop: asyncio.
     # answer everyone with 503 as soon as that many are open. The backlog is also
     # how many asyncio accepts at once.
     server = Server(uvicorn.Config(
-        Guard(Apps(apps), cfg.token, allowed), http=_connection_class(), lifespan="on", ws="none",
+        Guard(app, cfg.token, allowed), http=_connection_class(), lifespan="on", ws="none",
         log_config=None, access_log=False, timeout_graceful_shutdown=SHUTDOWN_S,
         backlog=MAX_CONNECTIONS))
 

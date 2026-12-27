@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import math
+import traceback
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -190,19 +191,23 @@ def build_app(api: ControlApi) -> Any:
     """The ASGI app with MCP at /mcp."""
     from mcp.server.transport_security import TransportSecuritySettings
 
-    server = build_server(api)
     current: Any = None
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
         nonlocal current
         if scope["type"] == "lifespan":
-            # A new one each time: the SDK's app can be started only once, and the
-            # listener starts it again after a failure. The listener's Guard checks
-            # hosts: the SDK's check cannot express "any address or local name".
-            current = server.streamable_http_app(
-                stateless_http=True, json_response=True,
-                transport_security=TransportSecuritySettings(
-                    enable_dns_rebinding_protection=False))
+            # Set up at each start, so that the listener can try again after a failure,
+            # also because the SDK's app can be started only once. The listener's Guard
+            # checks hosts: the SDK's check cannot express "any address or local name".
+            try:
+                current = build_server(api).streamable_http_app(
+                    stateless_http=True, json_response=True,
+                    transport_security=TransportSecuritySettings(
+                        enable_dns_rebinding_protection=False))
+            except Exception:  # raised, it would mean that this app has no lifespan
+                await send({"type": "lifespan.startup.failed",
+                            "message": traceback.format_exc()})
+                return
         await current(scope, receive, send)
 
     return app
