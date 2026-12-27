@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sqlite3
+from collections.abc import Sequence
 
 from bluepowmon.readings import BatteryReading, ChargerReading
 
@@ -394,6 +395,23 @@ class Store:
     def outbox_done(self, row_id: int) -> None:
         self._db.execute("DELETE FROM outbox WHERE id = ?", (row_id,))
         self._db.commit()
+
+    def outbox_done_many(self, row_ids: Sequence[int]) -> None:
+        with self._db:  # one transaction
+            self._delete_outbox(row_ids)
+
+    def outbox_replace(self, event_json: str, drop: Sequence[int]) -> int:
+        """Add an event and remove the rows ``drop``: both or, on a failure, neither.
+        Returns the id of the new row."""
+        with self._db:
+            self._delete_outbox(drop)
+            cur = self._db.execute("INSERT INTO outbox (event) VALUES (?)", (event_json,))
+        if cur.lastrowid is None:
+            raise RuntimeError("outbox insert returned no row id")
+        return cur.lastrowid
+
+    def _delete_outbox(self, row_ids: Sequence[int]) -> None:
+        self._db.executemany("DELETE FROM outbox WHERE id = ?", [(i,) for i in row_ids])
 
     # --- retention --------------------------------------------------------
 

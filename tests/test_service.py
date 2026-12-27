@@ -817,7 +817,7 @@ class SpyStore:
     """Wraps a Store: records write calls; raises from writes while broken."""
 
     WRITES = {"add_battery", "add_charger", "prune", "set_state",
-              "outbox_add", "outbox_done"}
+              "outbox_add", "outbox_done", "outbox_replace", "outbox_done_many"}
 
     def __init__(self, inner):
         self.inner = inner

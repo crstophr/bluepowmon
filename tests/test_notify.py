@@ -1,3 +1,6 @@
+import json
+import sqlite3
+
 import httpx
 import pytest
 
@@ -8,6 +11,7 @@ from bluepowmon.notify import (
     Dispatcher,
     LogNotifier,
     NtfyNotifier,
+    _to_json,
     deadman_ping,
 )
 from bluepowmon.store import Store
@@ -461,9 +465,167 @@ async def test_a_refused_urgent_event_stops_the_round_and_is_not_repeated_elsewh
 async def test_a_round_is_limited_and_what_is_dropped_does_not_count(store):
     p = Phone()
     d = Dispatcher(store, [p], wall=lambda: NOW + LATE_AFTER_S + 1)
-    d.enqueue([ev(kind="repeat", msg="old") for _ in range(60)])
+    d.enqueue([ev(kind="repeat", key=f"k{i}", msg="old") for i in range(60)])
     store.outbox_add("not json")
     d.enqueue([ev(Tier.WARNING, "note", "k", f"w{i}", wall=NOW + 300) for i in range(60)])
     assert await d.flush() == ROUND_MAX == 50
     assert store.outbox_count() == 10
     assert p.got == [f"w{i}" for i in range(50)]
+
+
+# --- a long outage --------------------------------------------------------------
+
+def repeat(msg, key="soc_urgent", device="", wall=NOW):
+    return AlertEvent(wall=wall, key=key, tier=Tier.URGENT, kind="repeat", message=msg,
+                      device=device)
+
+
+def queued(store):
+    return [json.loads(text)["message"] for _, text in store.outbox_pending()]
+
+
+class DeleteSpy:
+    """Wraps a Store and notes each call that removes rows; may refuse them."""
+
+    def __init__(self, inner, broken=False):
+        self.inner, self.broken, self.deletes = inner, broken, []
+
+    def __getattr__(self, name):
+        attr = getattr(self.inner, name)
+        if name not in ("outbox_done", "outbox_done_many"):
+            return attr
+
+        def delete(arg):
+            self.deletes.append(name)
+            if self.broken:
+                raise sqlite3.OperationalError("disk I/O error")
+            return attr(arg)
+
+        return delete
+
+
+async def test_a_repeat_replaces_the_unsent_one_before(store):
+    p = Phone(limit=0)
+    d = Dispatcher(store, [p], wall=lambda: NOW)
+    d.enqueue([ev(msg="raised")])
+    for i in range(100):
+        d.enqueue([repeat(f"r{i}")])
+        assert await d.flush() == 0
+    assert queued(store) == ["raised", "r99"]
+    p.limit = 9
+    assert await d.flush() == 2
+    assert p.got == ["raised", "r99"]
+
+
+def test_repeats_of_other_alerts_and_devices_stay(store):
+    d = Dispatcher(store, [], wall=lambda: NOW)
+    d.enqueue([repeat("a"), repeat("b", key="other"), repeat("c", device="second"),
+               ev(msg="raised"), ev(Tier.WARNING, "cleared", msg="cleared"),
+               ev(Tier.INFO, "note", msg="note"), repeat("a2")])
+    assert queued(store) == ["b", "c", "raised", "cleared", "note", "a2"]
+
+
+async def test_a_repeat_one_notifier_has_taken_is_replaced_too(store):
+    first, second = Phone(), Phone(limit=0)
+    second.name = "second"
+    d = Dispatcher(store, [first, second], wall=lambda: NOW)
+    d.enqueue([repeat("r1")])
+    assert await d.flush() == 0
+    assert len(d._sent) == 1
+    d.enqueue([repeat("r2")])
+    assert d._sent == {}
+    assert queued(store) == ["r2"]
+    second.limit = 9
+    assert await d.flush() == 1
+    assert first.got == ["r1", "r2"] and second.got == ["r2"]
+    assert d._sent == {} and d._repeats == {}
+
+
+@pytest.mark.parametrize("limit, left", [(0, ["r1", "r2"]), (9, [])])
+async def test_a_repeat_being_sent_is_not_dropped(store, limit, left):
+    p = Phone(limit)
+    d = Dispatcher(store, [p], wall=lambda: NOW)
+    during = []
+
+    def post(event):
+        if event.message == "r1":
+            d.enqueue([repeat("r2")])
+            during.extend(queued(store))
+
+    p.hook = post
+    d.enqueue([repeat("r1")])
+    await d.flush()
+    assert during == ["r1", "r2"]
+    assert queued(store) == left
+    assert p.tried == (["r1"] if left else ["r1", "r2"])
+    p.hook = None
+    d.enqueue([repeat("r3")])  # the newest one is known, whether r1 went out or not
+    assert queued(store) == left[:1] + ["r3"]
+
+
+async def test_stale_repeats_go_in_one_transaction(store):
+    for i in range(500):
+        store.outbox_add(_to_json(repeat(f"r{i}")))
+    store.outbox_add(_to_json(ev(msg="raised", wall=NOW + LATE_AFTER_S)))
+    spy, p = DeleteSpy(store), Phone()
+    d = Dispatcher(spy, [p], wall=lambda: NOW + LATE_AFTER_S + 1)
+    assert await d.flush() == 1
+    assert p.got == ["raised"]
+    assert spy.deletes == ["outbox_done_many", "outbox_done"]  # the stale ones, the sent one
+    assert store.outbox_count() == 0
+
+
+async def test_an_alert_goes_out_although_stale_repeats_cannot_be_removed(store):
+    for event in (ev(msg="raised", wall=NOW + LATE_AFTER_S), repeat("old")):
+        store.outbox_add(_to_json(event))
+    p = Phone()
+    d = Dispatcher(DeleteSpy(store, broken=True), [p], wall=lambda: NOW + LATE_AFTER_S + 1)
+    with pytest.raises(sqlite3.OperationalError):
+        await d.flush()
+    assert p.got == ["raised"]
+
+
+async def test_a_repeat_that_gets_stale_during_a_flush_is_dropped(store):
+    now = {"t": NOW}
+    p = Phone()
+    d = Dispatcher(store, [p], wall=lambda: now["t"])
+    p.hook = lambda event: now.update(t=NOW + LATE_AFTER_S + 1)
+    d.enqueue([ev(msg="raised"), repeat("r")])
+    assert await d.flush() == 1
+    assert p.got == ["raised"]
+    assert store.outbox_count() == 0 and d._repeats == {}
+
+
+def test_replacing_works_after_a_restart(store):
+    store.outbox_add("not json")
+    Dispatcher(store, [], wall=lambda: NOW).enqueue([ev(msg="raised"), repeat("r1")])
+    d = Dispatcher(store, [], wall=lambda: NOW)
+    d.enqueue([repeat("r2")])
+    rows = [text for _, text in store.outbox_pending()]
+    assert rows == ["not json", _to_json(ev(msg="raised")), _to_json(repeat("r2"))]
+
+
+def test_a_repeat_that_cannot_be_queued_leaves_the_one_before(store, monkeypatch):
+    d = Dispatcher(store, [], wall=lambda: NOW)
+    d.enqueue([repeat("r1")])
+    with monkeypatch.context() as m:
+        m.setattr(store, "outbox_replace", BrokenStore().outbox_replace)
+        with pytest.raises(RuntimeError):
+            d.enqueue([repeat("r2")])
+    assert queued(store) == ["r1"]
+    d.enqueue([repeat("r2")])
+    assert queued(store) == ["r2"]
+
+
+async def test_forget_queue_reads_the_queue_again(store):
+    d = Dispatcher(store, [Scripted("ok"), Scripted("down", fail=9)], wall=lambda: NOW)
+    d.enqueue([repeat("r1")])
+    await d.flush()
+    d.enqueue([ev(msg="raised")])
+    [old, _] = store.outbox_pending()
+    store.outbox_done(old[0])  # another database: other rows, other ids
+    store.outbox_add(old[1])
+    d.forget_queue()
+    assert d._sent == {} and not d._added
+    d.enqueue([repeat("r2")])
+    assert queued(store) == ["raised", "r2"]

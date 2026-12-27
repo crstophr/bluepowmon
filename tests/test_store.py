@@ -111,6 +111,24 @@ def test_outbox(store):
     assert store.outbox_pending() == [(b, "two"), (c, "three")]
 
 
+def test_outbox_replace_and_done_many(store):
+    a, b, c = (store.outbox_add(t) for t in ("one", "two", "three"))
+    d = store.outbox_replace("four", [a, c])
+    assert store.outbox_pending() == [(b, "two"), (d, "four")]
+    e = store.outbox_replace("five", [])
+    store.outbox_done_many([b, e])
+    assert store.outbox_pending() == [(d, "four")]
+    assert not store._db.in_transaction
+
+
+def test_a_failed_outbox_replace_keeps_the_old_rows(store):
+    a = store.outbox_add("one")
+    with pytest.raises(sqlite3.IntegrityError):
+        store.outbox_replace(None, [a])  # the column is NOT NULL
+    store.outbox_add("two")  # its commit must not bring the deletion along
+    assert [text for _, text in store.outbox_pending()] == ["one", "two"]
+
+
 def test_prune_rolls_up_and_keeps_recent(store):
     now = 200 * DAY
     old_hour = 10 * DAY  # aligned to an hour boundary

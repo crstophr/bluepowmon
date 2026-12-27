@@ -129,6 +129,9 @@ class Dispatcher:
         # row id -> names of notifiers that already accepted it (memory only)
         self._sent: dict[int, set[str]] = {}
         self._added = False  # rows were added since _pending() last looked
+        self._sending: int | None = None  # row id that flush() is sending at the moment
+        # (device, key) -> row id of the newest queued repeat; None: queue not read yet
+        self._repeats: dict[tuple[str, str], int] | None = None
 
     async def _send_one(self, n: Notifier, event: AlertEvent) -> bool:
         """One notifier's attempt. A permanent rejection counts as accepted
@@ -147,15 +150,56 @@ class Dispatcher:
 
     def _done(self, row_id: int) -> None:
         self._store.outbox_done(row_id)
-        self._sent.pop(row_id, None)
+        self._forget([row_id])
+
+    def _forget(self, row_ids: list[int]) -> None:
+        """These rows are no longer in the outbox."""
+        gone = set(row_ids)
+        for row_id in gone:
+            self._sent.pop(row_id, None)
+        if self._repeats:
+            self._repeats = {a: i for a, i in self._repeats.items() if i not in gone}
+
+    def forget_queue(self) -> None:
+        """Forget what is known about the rows: the store has another database now."""
+        self._repeats = None
+        self._sent.clear()
+        self._added = False
 
     def backlog(self) -> int:
         return self._store.outbox_count()
 
     def enqueue(self, events: list[AlertEvent]) -> None:
+        """Add the events to the outbox. A repeat takes the place of the one still
+        queued for the same alert, so that an outage does not pile them up."""
+        if self._repeats is None:
+            self._repeats = self._queued_repeats()
         for e in events:
-            self._store.outbox_add(_to_json(e))
+            if e.kind == "repeat":
+                self._enqueue_repeat(e, self._repeats)
+            else:
+                self._store.outbox_add(_to_json(e))
             self._added = True
+
+    def _enqueue_repeat(self, event: AlertEvent, repeats: dict[tuple[str, str], int]) -> None:
+        alert = event.device, event.key
+        before = repeats.get(alert)
+        # one being sent stays: flush() has yet to note whether it was delivered
+        drop = [] if before is None or before == self._sending else [before]
+        repeats[alert] = self._store.outbox_replace(_to_json(event), drop)
+        for row_id in drop:
+            self._sent.pop(row_id, None)
+
+    def _queued_repeats(self) -> dict[tuple[str, str], int]:
+        repeats = {}
+        for row_id, text in self._store.outbox_pending():
+            try:
+                event = _from_json(text)
+            except (ValueError, KeyError, TypeError):
+                continue  # _pending() reports and drops it
+            if event.kind == "repeat":
+                repeats[event.device, event.key] = row_id
+        return repeats
 
     async def send_now(self, event: AlertEvent) -> bool:
         """Send to every notifier without touching the store (for when the
@@ -187,37 +231,61 @@ class Dispatcher:
         ranked.sort(key=lambda r: r[:2], reverse=True)
         return [(row_id, event) for _, row_id, event in ranked]
 
+    def _is_stale(self, event: AlertEvent) -> bool:
+        return event.kind == "repeat" and self._wall() - event.wall > LATE_AFTER_S
+
+    def _drop_stale(
+        self, queue: list[tuple[int, AlertEvent]]
+    ) -> list[tuple[int, AlertEvent]]:
+        """The queue without the repeats that are too old to send, which are removed
+        from the outbox in one go."""
+        stale = [row_id for row_id, event in queue if self._is_stale(event)]
+        if not stale:
+            return queue
+        try:
+            self._store.outbox_done_many(stale)
+        except Exception as exc:
+            # flush() meets them again, after the alerts that go before them
+            log.warning("old repeats not removed from the outbox: %r", exc)
+            return queue
+        self._forget(stale)
+        gone = set(stale)
+        return [(row_id, event) for row_id, event in queue if row_id not in gone]
+
     async def flush(self) -> int:
         """Deliver up to ROUND_MAX pending events, most urgent first; stop at the first
         failure. The next flush starts again with the most urgent, so a refused lower one
         does not hold it up."""
         delivered = 0
-        queue = self._pending()
+        queue = self._drop_stale(self._pending())
         while delivered < ROUND_MAX:
             if self._added:  # during the last send: it may be more urgent than the rest
                 queue = self._pending()
             if not queue:
                 break
             row_id, event = queue.pop()
-            age = self._wall() - event.wall
-            if age > LATE_AFTER_S:
-                if event.kind == "repeat":
-                    self._done(row_id)
-                    continue
+            if self._is_stale(event):  # since the start of this flush
+                self._done(row_id)
+                continue
+            if self._wall() - event.wall > LATE_AFTER_S:
                 stamp = datetime.fromtimestamp(event.wall, UTC).strftime(
                     "%Y-%m-%d %H:%M UTC"
                 )
                 event = replace(event, message=f"[{stamp}] {event.message}")
             done = self._sent.setdefault(row_id, set())
             ok = True
-            for n in self._notifiers:
-                if n.name in done:
-                    continue
-                accepted = await self._send_one(n, event)
-                if accepted:
-                    done.add(n.name)
-                else:
-                    ok = False
+            self._sending = row_id
+            try:
+                for n in self._notifiers:
+                    if n.name in done:
+                        continue
+                    accepted = await self._send_one(n, event)
+                    if accepted:
+                        done.add(n.name)
+                    else:
+                        ok = False
+            finally:
+                self._sending = None
             if not ok:
                 break
             self._done(row_id)
