@@ -1002,6 +1002,52 @@ async def test_skipped_poll_keeps_last_decision_for_alerts(clock, store):
     assert [e.kind for e in guard] == ["raised"]
 
 
+# --- a low cell --------------------------------------------------------------
+
+def low_cell(n, **kw):
+    """Reading n of a battery with a low cell."""
+    return replace(bat(**kw), ts=WALL0 + 60 * n, cell_voltages=(3.3, 3.05, 3.3, 3.3))
+
+
+@pytest.mark.parametrize("mode", ["travel", "storage"])
+async def test_a_low_cell_ends_charging_off(clock, store, mode):
+    store.set_state("options", json.dumps({"battery": {"charging": "off"}}))
+    b = FakeBattery([low_cell(n, on=False) for n in range(6)])
+    rig = Rig(clock, store, config(mode=mode), b)
+    await rig.polls(2)
+    assert rig.bat.charging == "off" and b.writes == []
+    await rig.polls(1)
+    # saved in the same poll, so also if the power fails now
+    assert rig.bat.charging == "auto" and json.loads(store.get_state("options")) == {}
+    clock.advance(60)
+    await rig.polls(3)
+    assert b.writes == [True]
+    [note] = [e for e in rig.rec.events if e.key == "charging_resumed"]
+    assert note.tier is Tier.WARNING
+    assert note.message == (
+        'Charging option returned from "off" to "auto" because a cell is low')
+    [low] = [e for e in rig.rec.events if e.key == "low_cell_on"]
+    assert low.tier is Tier.WARNING and "a cell is low" in low.message
+
+
+async def test_a_low_cell_sends_nothing_without_allow_writes(clock, store):
+    b = FakeBattery([low_cell(n, on=False) for n in range(6)])
+    rig = Rig(clock, store, config(allow_writes=False), b)
+    await rig.polls(6)
+    assert rig.bat.controller.low_cell and rig.bat.decision.wanted_on
+    await rig.svc.shutdown()
+    assert b.writes == []
+
+
+async def test_a_low_cell_in_the_cold_sends_nothing(clock, store):
+    b = FakeBattery([low_cell(n, on=False, temp=-1.0) for n in range(6)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(6)
+    assert rig.bat.controller.low_cell and rig.bat.decision.cold_blocked
+    await rig.svc.shutdown()
+    assert b.writes == []
+
+
 # --- retention ---------------------------------------------------------------
 
 @pytest.mark.parametrize("keep_days, kept", [(0, True), (7, False), (30, True)])

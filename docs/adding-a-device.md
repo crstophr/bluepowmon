@@ -118,6 +118,8 @@ To let the service control charging, set `controls_charge = True` and provide bo
 
 **`cell_temp_c` must be the lowest plausible cell sensor**, not the first one or an average. The rule against cold charging looks at nothing else, so any other choice can allow charging with a cold cell. Report `None` if no sensor is plausible; the service then does not switch charging on.
 
+**Refuse a reading that cannot be true**, such as a state of charge above 100% or a cell at 0 V: raise `DriverError` instead of returning it. The state of charge and the cell voltages decide when charging is switched.
+
 Prove the exact frames by hand on the real battery first, and run with `allow_writes = false` until the log shows sensible decisions.
 
 ## Settings that can be changed

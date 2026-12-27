@@ -180,7 +180,9 @@ An alert limit that would cross its own clear value is refused, because the aler
 
 - `auto` follows the mode. This is the normal value.
 - `on` charges in storage mode as in travel mode.
-- `off` stops charging in either mode. A forgotten `off` ends by itself: when the charge falls to `low_soc` or 20%, whichever is higher, the option returns to `auto` and you get a warning. If a load draws a lot of current, charging can come on before that (`discharge_guard_a`). Stopping the service also switches charging back on if the battery is warm enough.
+- `off` stops charging in either mode. A forgotten `off` ends by itself: when the charge falls to `low_soc` or 20%, whichever is higher, or a cell is low (`low_cell_v`), the option returns to `auto` and you get a warning. If a load draws a lot of current, charging can come on before that (`discharge_guard_a`). Stopping the service also switches charging back on if the battery is warm enough.
+
+The state of charge is a count that drifts over months. In storage mode, if a cell stays below `low_cell_v` or the battery reports over-discharge protection, charging is therefore allowed whatever the state of charge says. It stays allowed until the battery is full or you change the mode, and you get a warning. Until then `off` returns to `auto` at the next poll. The battery is still never charged while it is too cold. This has not been tried on a real battery yet.
 
 It needs `allow_writes = true`.
 

@@ -10,10 +10,11 @@ DAY = 86400
 S, T = Mode.STORAGE, Mode.TRAVEL
 
 
-def reading(soc=55, current=0.0, temp=20.0, charge_on=True, protections=()):
+def reading(soc=55, current=0.0, temp=20.0, charge_on=True, protections=(), ts=0.0,
+            cells=(3.3, 3.3, 3.3, 3.3)):
     return BatteryReading(
-        ts=0.0, soc=soc, voltage=13.2, current=current,
-        cell_voltages=(3.3, 3.3, 3.3, 3.3), cell_temp_c=temp,
+        ts=ts, soc=soc, voltage=13.2, current=current,
+        cell_voltages=cells, cell_temp_c=temp,
         mos_temp_c=25.0, pcb_temp_c=25.0, remaining_ah=55.0, full_ah=100.0,
         design_ah=100.0, cycles=7, charge_mos_on=charge_on, discharge_mos_on=True,
         protections=tuple(protections), faults=(), warnings=(),
@@ -994,3 +995,177 @@ def test_changing_the_charging_option_keeps_the_cold_latch():
     c.set_charging("on")
     d = step(c, 60, T, reading(temp=1.0, charge_on=False))
     assert d.command is Command.NONE and d.cold_blocked
+
+
+# --- a low cell: the state of charge is probably wrong -----------------------------
+
+LOW = (3.3, 3.09, 3.3, 3.3)
+EMPTY_FLAG = ("cell_overdischarge",)
+
+
+def feed(c, start, count, mode=S, **kw):
+    """That many new readings, a minute apart; the decision of the last."""
+    kw = {"charge_on": False, "cells": LOW, **kw}
+    for i in range(count):
+        d = step(c, start + 60 * i, mode, reading(ts=start + 60 * i, **kw))
+    return d
+
+
+def low_cell_ctl(**cfg):
+    """A controller in storage mode, inside the band, that charges for a low cell."""
+    c = ctl(**cfg)
+    feed(c, 0, 1, protections=EMPTY_FLAG)
+    assert c.low_cell
+    return c
+
+
+def test_low_cell_in_three_readings_wants_charge():
+    c = ctl()
+    feed(c, 0, 2)
+    d = feed(c, 120, 1)
+    assert c.low_cell and d.wanted_on and d.command is Command.CHARGE_ON
+    assert d.events == ("low_cell_on", "charge_on_sent")
+    assert "low_cell_on" not in feed(c, 180, 1).events
+
+
+def test_two_low_readings_are_not_enough():
+    c = ctl()
+    feed(c, 0, 2)
+    feed(c, 120, 1, cells=(3.10,) * 4)  # the limit itself is not low
+    d = feed(c, 180, 2)
+    assert not c.low_cell and d.wanted_on is False and d.command is Command.NONE
+
+
+def test_the_same_reading_counts_once():
+    c = ctl()
+    r = reading(charge_on=False, cells=LOW, ts=7.0)
+    for t in (0, 60, 120, 180):
+        assert step(c, t, S, r, age=5.0 + t).wanted_on is False
+    assert not c.low_cell
+
+
+def test_a_reading_without_cells_neither_counts_nor_resets():
+    c = ctl()
+    feed(c, 0, 2)
+    feed(c, 120, 3, cells=())
+    assert not c.low_cell
+    feed(c, 300, 1)
+    assert c.low_cell
+
+
+@pytest.mark.parametrize("flag", ["cell_overdischarge", "total_overdischarge"])
+def test_an_over_discharge_flag_acts_at_once(flag):
+    c = ctl()
+    d = feed(c, 0, 1, cells=(), protections=(flag,))
+    assert c.low_cell and d.command is Command.CHARGE_ON
+
+
+def test_zero_turns_the_voltage_part_off():
+    c = ctl(low_cell_v=0.0)
+    assert feed(c, 0, 5).wanted_on is False
+    assert feed(c, 300, 1, protections=EMPTY_FLAG).wanted_on is True
+
+
+def test_low_cell_is_held_until_full():
+    c = low_cell_ctl()
+    for i, soc in enumerate((55, 60, 70, 80)):
+        d = feed(c, 60 + 60 * i, 1, soc=soc, charge_on=True, cells=(3.35,) * 4)
+        assert c.low_cell and d.wanted_on and d.command is Command.NONE
+    d = feed(c, 600, 1, soc=80, charge_on=True, cells=(3.4, 3.50, 3.4, 3.4))
+    assert not c.low_cell and d.command is Command.CHARGE_OFF
+    assert d.events == ("low_cell_off", "charge_off_sent")
+
+
+@pytest.mark.parametrize("full", [{"soc": 100}, {"protections": ("cell_overcharge",)}])
+def test_other_signs_of_a_full_battery_end_the_low_cell_charge(full):
+    c = low_cell_ctl()
+    d = feed(c, 60, 1, charge_on=True, cells=(3.4,) * 4, **full)
+    assert not c.low_cell and "low_cell_off" in d.events
+
+
+def test_a_wrong_full_count_does_not_stop_the_charge_of_a_low_cell():
+    # a count that says 100 % while the cells are empty must not start and end it in turn
+    c = ctl()
+    seen = [e for i in range(10) for e in feed(c, 60 * i, 1, soc=100, charge_on=i > 2).events]
+    assert c.low_cell
+    assert [e for e in seen if e.startswith("low_cell")] == ["low_cell_on"]
+
+
+def test_a_full_cell_beside_a_low_one_does_not_start_the_charge():
+    c = ctl()
+    assert feed(c, 0, 5, cells=(3.0, 3.5, 3.4, 3.4)).wanted_on is False
+    assert not c.low_cell
+
+
+def test_after_a_full_charge_three_new_low_readings_are_needed():
+    # one cell far below the others: must not go on and off with every reading
+    c = ctl()
+    feed(c, 0, 3)
+    assert "low_cell_off" in feed(c, 180, 1, cells=(3.0, 3.5, 3.4, 3.4)).events
+    assert feed(c, 240, 2).wanted_on is False
+    assert feed(c, 360, 1).wanted_on is True
+
+
+@pytest.mark.parametrize("why", [
+    {"temp": -1.0}, {"temp": None}, {"temp": 200.0}, {"stale": True}])
+def test_low_cell_respects_the_cold_rule(why):
+    why = dict(why)
+    age = 301.0 if why.pop("stale", False) else 5.0
+    c = low_cell_ctl()  # charging for the low cell already; the battery has not switched yet
+    c.confirm_sent(0, Command.CHARGE_ON, ok=True)
+    for i in range(1, 30):
+        t = 600.0 * i  # every retry is due
+        r = reading(charge_on=False, cells=LOW, ts=t, protections=EMPTY_FLAG, **why)
+        d = step(c, t, S, r, age=age)
+        assert d.command is Command.NONE
+        assert (d.wanted_on is None) if age > 300 else d.cold_blocked
+        assert c.shutdown_command(r, age) is Command.NONE
+
+
+def test_low_cell_found_in_the_cold_waits_for_the_recover_temperature():
+    c = ctl()
+    d = feed(c, 0, 3, temp=-1.0)
+    assert c.low_cell and d.wanted_on and d.cold_blocked and d.command is Command.NONE
+    assert feed(c, 180, 1, temp=1.0).command is Command.NONE  # above the trip only
+    assert feed(c, 240, 1, temp=2.0).command is Command.CHARGE_ON
+
+
+def test_a_stale_reading_does_not_count_as_low():
+    c = ctl()
+    for t in (0, 60, 120):
+        step(c, t, S, reading(ts=t, charge_on=False, protections=EMPTY_FLAG), age=301.0)
+    assert not c.low_cell
+
+
+def test_low_cell_survives_a_restart():
+    snap = low_cell_ctl().snapshot()
+    assert snap["low_cell"] == "1"
+    c = ctl(saved=snap)
+    assert c.low_cell
+    d = feed(c, 0, 1, cells=(3.3,) * 4)
+    assert d.command is Command.CHARGE_ON and "low_cell_on" not in d.events
+    assert not ctl(saved={**snap, "low_cell": "x"}).low_cell
+    # a mode changed while the service was stopped ends it as well
+    c = ctl(saved=snap)
+    feed(c, 0, 1, mode=T, cells=(3.3,) * 4)
+    assert not c.low_cell
+
+
+def test_low_cell_does_nothing_in_travel_mode():
+    c = ctl()
+    d = feed(c, 0, 5, mode=T, protections=EMPTY_FLAG, charge_on=True)
+    assert not c.low_cell and d.wanted_on and d.events == ()
+
+
+def test_low_cell_wins_over_charging_off_in_travel_mode():
+    c = forced("off")
+    d = feed(c, 0, 3, mode=T)
+    assert c.low_cell and d.command is Command.CHARGE_ON
+
+
+def test_a_change_of_mode_ends_the_low_cell_charge_and_it_can_start_again():
+    c = low_cell_ctl()
+    d = feed(c, 60, 1, mode=T, cells=(3.3,) * 4)
+    assert not c.low_cell and "low_cell_off" in d.events and d.wanted_on
+    assert feed(c, 120, 1, cells=(3.3,) * 4).wanted_on is False
+    assert feed(c, 180, 3).wanted_on is True and c.low_cell

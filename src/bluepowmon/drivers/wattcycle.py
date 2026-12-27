@@ -98,6 +98,7 @@ _COLD_LIMITS_READ = bytes.fromhex("1e 00 01 03 00 01 00 00 9a d4 0d")
 _CHARGE_MOS_BIT = 0x02
 _DISCHARGE_MOS_BIT = 0x04
 _TEMP_MIN_C, _TEMP_MAX_C = -40.0, 100.0
+_CELL_MIN_V, _CELL_MAX_V = 1.5, 4.5  # outside this a cell voltage is nonsense
 _ITEM_SIZE = 12  # six big-endian uint16 values per DP1 item
 _CHARGE_LOW_TEMP_ITEM = 1
 
@@ -348,6 +349,17 @@ def _plausible(temp_c: float) -> float | None:
     return temp_c if _TEMP_MIN_C <= temp_c <= _TEMP_MAX_C else None
 
 
+def _check_plausible(r: BatteryReading) -> None:
+    """Refuse a reading that cannot be true: charge control rests on these values."""
+    if not 0 <= r.soc <= 100:
+        raise DriverError(f"implausible reading: state of charge {r.soc}%")
+    if not r.cell_voltages:
+        raise DriverError("implausible reading: no cells")
+    for n, volts in enumerate(r.cell_voltages, 1):
+        if not _CELL_MIN_V <= volts <= _CELL_MAX_V:
+            raise DriverError(f"implausible reading: cell {n} at {volts:.3f} V")
+
+
 def to_reading(
     aq: AnalogQuantity, wi: WarningInfo, ts: float, raw: dict[str, str] | None = None
 ) -> BatteryReading:
@@ -531,7 +543,9 @@ class WattcycleBattery(BatteryDriver):
             if wi is None:
                 raise DriverError("warning info reply could not be parsed")
             raw = {str(DP_ANALOG_QUANTITY): aq_reply.hex(), str(DP_WARNING_INFO): wi_reply.hex()}
-            return to_reading(aq, wi, self._clock(), raw)
+            reading = to_reading(aq, wi, self._clock(), raw)
+            _check_plausible(reading)
+            return reading
 
         return await self._session(work)
 

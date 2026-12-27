@@ -619,14 +619,16 @@ class BatteryMonitor(DeviceMonitor):
         with self.stages.stage("store"):
             if new is not None:
                 self._rt.store.add_battery(self.name, new)
-        if new is not None:
-            self._end_charging_off(new.soc)
         if self._options_unsaved:
             self._save_options()
+        if new is not None and new.soc <= max(self.control.low_soc, CHARGING_OFF_MIN_SOC):
+            self._end_charging_off(f"at {new.soc}% state of charge")
 
         decision = self._held_decision()
         with self.stages.stage("controller"):
             decision = await self._control(mono, wall)
+        if self.controller is not None and self.controller.low_cell:
+            self._end_charging_off("because a cell is low")
         with self.stages.stage("persist controller"):
             if self.controller is not None:
                 self._save_state(self._state_key("controller"),
@@ -671,18 +673,19 @@ class BatteryMonitor(DeviceMonitor):
         Empty after a restart."""
         return tuple(self._currents)
 
-    def _end_charging_off(self, soc: int) -> None:
+    def _end_charging_off(self, reason: str) -> None:
         """A forgotten charging option "off" must not drain the battery. It ends in
         memory first, so also when the database cannot be written."""
-        if self.charging != "off" or soc > max(self.control.low_soc, CHARGING_OFF_MIN_SOC):
+        if self.charging != "off":
             return
         self.options = {k: v for k, v in self.options.items() if k != CHARGING}
         if self.controller is not None:
             self.controller.set_charging(self.charging)
-        self._options_unsaved = True
         self._post([AlertEvent(
             wall=self._rt.wall(), key="charging_resumed", tier=Tier.WARNING, kind="note",
-            message=f'Charging option returned from "off" to "auto" at {soc}% state of charge')])
+            message=f'Charging option returned from "off" to "auto" {reason}')])
+        self._options_unsaved = True
+        self._save_options()
 
     def _save_options(self) -> None:
         try:

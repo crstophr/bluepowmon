@@ -775,6 +775,14 @@ async def test_the_reason_of_a_decision(rig, change, text):
     assert text in rig.api.status()["devices"]["house"]["decision"]["reason"]
 
 
+async def test_the_reason_for_charging_a_low_cell(rig):
+    m = rig.svc.devices["house"]
+    m.decision = replace(m.decision, wanted_on=True)
+    m.controller._low_cell = True
+    reason = rig.api.status()["devices"]["house"]["decision"]["reason"]
+    assert "a cell was low" in reason and "60%" not in reason
+
+
 async def test_status_before_the_first_poll(tmp_path):
     rig = Rig(tmp_path)
     house = rig.api.status()["devices"]["house"]

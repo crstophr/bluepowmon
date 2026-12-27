@@ -527,6 +527,7 @@ def rules_for(rules: Sequence[Rule], opted_in: Collection[str]) -> list[Rule]:
 _EVENT_TIERS: dict[str, Tier] = {
     "calibration_timeout": Tier.WARNING,
     "cold_limit_unread": Tier.WARNING,
+    "low_cell_on": Tier.WARNING,
 }
 _EVENT_MESSAGES: dict[str, str] = {
     "calibration_timeout": (
@@ -536,6 +537,13 @@ _EVENT_MESSAGES: dict[str, str] = {
         "Charging waits: the changed charge low-temperature limit could not be read back "
         "from the battery yet. It is switched on once that works, or once the cells are "
         f"at {COLD_TRIP_RANGE_C[1]:g} C"
+    ),
+    "low_cell_on": (
+        "Charging allowed although the state of charge says it is not needed: a cell is "
+        "low. The state of charge shown is probably wrong; it is corrected by a full charge"
+    ),
+    "low_cell_off": (
+        "Charging for a low cell ended: the battery is full or the mode was changed"
     ),
 }
 _NOTE_KEYS = ("expected_cold_charge", "expected_over_voltage")
@@ -674,6 +682,8 @@ class AlertEngine:
         reading = v.ctx.charger if key in _CHARGER_KEYS else v.ctx.battery
         if reading is None and not rule.of_silence:
             return False
+        if all(t.cond(v) is None for t in rule.triggers):
+            return False  # nothing says what is the case now: the last message stays
         flags = None if rule.members is None else rule.members(v)
         if rule.members is not None and not flags:
             return False

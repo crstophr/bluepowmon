@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import re
 import struct
 from types import SimpleNamespace
 
@@ -37,12 +38,13 @@ def deci_k(c: float) -> int:
     return round(c * 10 + 2730)
 
 
-def analog_payload(cell_temps=(25.0, 24.0), mos=30.0, pcb=28.0) -> bytes:
-    p = bytes([4]) + b"".join(struct.pack(">H", v) for v in (3300, 3301, 3302, 3303))
+def analog_payload(cell_temps=(25.0, 24.0), mos=30.0, pcb=28.0, soc=50,
+                   cells=(3300, 3301, 3302, 3303)) -> bytes:
+    p = bytes([len(cells)]) + b"".join(struct.pack(">H", v) for v in cells)
     temps = [mos, pcb, *cell_temps]
     p += bytes([len(temps)]) + b"".join(struct.pack(">H", deci_k(t)) for t in temps)
     p += bytes([0x40, 25])  # +2.5 A in the library's convention
-    p += struct.pack(">HHHHHH", 1321, 500, 1000, 12, 1000, 50)
+    p += struct.pack(">HHHHHH", 1321, 500, 1000, 12, 1000, soc)
     return p
 
 
@@ -159,6 +161,29 @@ async def test_read_good_frames():
     assert r.current == 2.5 and r.cycles == 12
     assert stub.frame_head == 0x1E and stub.disconnects == 1
     assert all(c[0] == 0x1E for c in stub.sent)
+
+
+@pytest.mark.parametrize("nonsense,what", [
+    ({"soc": 101}, "state of charge 101%"),
+    ({"soc": 65535}, "state of charge 65535%"),
+    ({"cells": ()}, "no cells"),
+    ({"cells": (3300, 1499, 3300, 3300)}, "cell 2 at 1.499 V"),
+    ({"cells": (3300, 3300, 3300, 4501)}, "cell 4 at 4.501 V"),
+    ({"cells": (0, 0, 0, 0)}, "cell 1 at 0.000 V"),
+])
+async def test_read_refuses_a_nonsense_reading(nonsense, what):
+    drv, stub = make(good_replies(**nonsense))
+    with pytest.raises(DriverError, match=f"^implausible reading: {re.escape(what)}"):
+        await drv.read()
+    assert stub.disconnects == 1
+
+
+@pytest.mark.parametrize("edge", [
+    {"soc": 0}, {"soc": 100}, {"cells": (1500, 4500, 3300, 3300)}])
+async def test_read_accepts_the_limits_of_what_is_plausible(edge):
+    drv, _ = make(good_replies(**edge))
+    r = await drv.read()
+    assert r.soc == edge.get("soc", 50) and len(r.cell_voltages) == 4
 
 
 async def test_read_rejects_missing_warning_info():

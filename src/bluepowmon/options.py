@@ -38,7 +38,8 @@ _CONTROL_SETTINGS = (
     Setting(
         key=CHARGING, title="Charging", kind="choice", choices=("auto", "on", "off"),
         warning="Off stops charging in either mode until it is changed, or until the state of "
-                "charge falls to low_soc or 20%, whichever is higher; it then returns to auto. "
+                "charge falls to low_soc or 20%, whichever is higher, or a cell is low; it "
+                "then returns to auto. "
                 "Stopping the service switches charging back on if the battery is warm enough. "
                 "On charges in storage mode as in travel mode"),
     Setting(key="low_soc", title="Storage mode: charge at or below", kind="number", unit="%",

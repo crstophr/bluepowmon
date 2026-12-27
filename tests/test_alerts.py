@@ -785,6 +785,34 @@ def test_requested_discharge_off_is_not_an_unrequested_one():
     assert "its charge path" in events[0].message
 
 
+def test_text_of_a_mos_switched_off_stays_while_there_is_no_decision():
+    """Charge MOS is off too, but without a decision nobody knows if that was asked for."""
+    eng = engine()
+    key = "unrequested_mos_off"
+    run(eng, [0, 200], battery=bat(discharge_mos_on=False))
+    [before] = [a["message"] for a in eng.active() if a["key"] == key]
+    assert "its discharge path" in before
+    undecided = {"battery": bat(charge_mos_on=False), "decision": dec(wanted_on=None)}
+    assert kinds(run(eng, [260], **undecided), key) == []
+    assert [a["message"] for a in eng.active() if a["key"] == key] == [before]
+    # with a decision the text follows again
+    run(eng, [320], battery=bat(charge_mos_on=False))
+    [after] = [a["message"] for a in eng.active() if a["key"] == key]
+    assert "its charge path" in after
+
+
+@pytest.mark.parametrize("name,tier,text", [
+    ("low_cell_on", Tier.WARNING,
+     "Charging allowed although the state of charge says it is not needed: a cell is low. "
+     "The state of charge shown is probably wrong; it is corrected by a full charge"),
+    ("low_cell_off", Tier.INFO,
+     "Charging for a low cell ended: the battery is full or the mode was changed"),
+])
+def test_low_cell_events_are_notes(name, tier, text):
+    [e] = engine().evaluate(ctx(decision=dec(events=(name,))))
+    assert (e.key, e.kind, e.tier, e.message) == (name, "note", tier, text)
+
+
 def test_requested_discharge_off_clears_the_alert_already_raised():
     eng = engine()
     off = {"battery": bat(discharge_mos_on=False)}

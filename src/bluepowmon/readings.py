@@ -14,6 +14,8 @@ battery's own names to these (the ones wattcycle_ble uses):
 Any other name still raises the protection alert. One that starts with
 ``charge_`` or contains ``overcharge`` counts as refusing to charge, which keeps
 the service from switching charging on; the rest do not.
+``cell_overdischarge`` and ``total_overdischarge`` (any name that contains
+``overdischarge``) allow charging in storage mode whatever the state of charge says.
 ``charge_low_temp`` and the over-voltage flags are treated as normal when the
 battery is cold or full.
 """
@@ -93,3 +95,8 @@ def blocks_charge(flag: str) -> bool:
     """
     f = flag.lower()
     return f.startswith("charge_") or "overcharge" in f or f in _BLOCKS_CHARGE
+
+
+def is_low_voltage(flag: str) -> bool:
+    """True if this protection flag means that the battery is empty."""
+    return "overdischarge" in flag.lower()

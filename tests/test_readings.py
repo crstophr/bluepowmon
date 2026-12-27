@@ -1,6 +1,6 @@
 import pytest
 
-from bluepowmon.readings import blocks_charge, classify_flag
+from bluepowmon.readings import blocks_charge, classify_flag, is_low_voltage
 
 # every protection name wattcycle_ble's WarningInfo.protections can report
 REAL_FLAGS = {
@@ -59,3 +59,9 @@ def test_blocks_charge_covers_every_real_flag():
 @pytest.mark.parametrize("flag,expected", sorted(BLOCKS_CHARGE.items()))
 def test_blocks_charge_real_names(flag, expected):
     assert blocks_charge(flag) is expected
+
+
+def test_is_low_voltage_real_names():
+    assert {f for f in REAL_FLAGS if is_low_voltage(f)} == {
+        "cell_overdischarge", "total_overdischarge"}
+    assert is_low_voltage("Cell_OverDischarge")

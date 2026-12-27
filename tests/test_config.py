@@ -142,6 +142,12 @@ def test_alerts_non_numeric_rejected(tmp_path):
         load_config(write(tmp_path, BASE + '\n[alerts]\nsome_name = "x"\n'))
 
 
+@pytest.mark.parametrize("value", ["0", "0.0", "2.5", "3.3"])
+def test_low_cell_v_limits_and_zero_are_accepted(tmp_path, value):
+    cfg = load_config(write(tmp_path, BASE + f"\n[control]\nlow_cell_v = {value}\n"))
+    assert cfg.control.low_cell_v == float(value)
+
+
 def test_invalid_toml_is_config_error(tmp_path):
     with pytest.raises(ConfigError):
         load_config(write(tmp_path, "[battery\n"))
@@ -176,6 +182,10 @@ OUT_OF_RANGE = [
         "control.write_failed_retry_max_s",
     ),
     ("[control]\nwrite_undelivered_s = 0\n", "control.write_undelivered_s"),
+    ("[control]\nlow_cell_v = 2.49\n", "control.low_cell_v"),
+    ("[control]\nlow_cell_v = 3.31\n", "control.low_cell_v"),
+    ("[control]\nlow_cell_v = -0.1\n", "control.low_cell_v"),
+    ("[control]\nlow_cell_v = nan\n", "control.low_cell_v"),
     ("[poll]\nmax_parallel = 0\n", "poll.max_parallel"),
     ("[poll]\nmax_parallel = 33\n", "poll.max_parallel"),
     ("[poll]\ninterval_s = 4\n", "poll.interval_s"),
