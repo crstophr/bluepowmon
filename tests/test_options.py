@@ -11,8 +11,8 @@ from bluepowmon.config import (
     ConfigError,
     ControlConfig,
     Device,
-    McpConfig,
     PollConfig,
+    ServerConfig,
     load_config,
 )
 from bluepowmon.drivers import DeviceConfig
@@ -223,8 +223,8 @@ def test_band_goes_through_the_shared_config_check():
 
 
 def test_service_goes_through_the_shared_config_check():
-    with pytest.raises(ConfigError, match=r"mcp\.port"):
-        apply_service(replace(BASE, mcp=McpConfig(port=0)), {"poll_interval_s": 30})
+    with pytest.raises(ConfigError, match=r"server\.port"):
+        apply_service(replace(BASE, server=ServerConfig(port=0)), {"poll_interval_s": 30})
 
 
 @pytest.mark.parametrize("interval, verify", [(5, 5), (10, 10), (15, 15), (110, 15)])

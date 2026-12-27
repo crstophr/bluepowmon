@@ -87,7 +87,7 @@ def _hex_pattern(digits: str) -> str:
 
 def _config_patterns(cfg: Config) -> list[str]:
     """Matches the addresses, URLs and tokens of the config file."""
-    literals = [cfg.notify.ntfy_token, cfg.mcp.token]
+    literals = [cfg.notify.ntfy_token, cfg.server.token]
     patterns = []
     for device in cfg.devices:
         address = device.config.address.strip()

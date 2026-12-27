@@ -9,7 +9,7 @@ import pytest
 from test_service import WALL0, Clock, Recorder, bat, chg
 
 from bluepowmon import control_api
-from bluepowmon.config import Config, ControlConfig, Device, McpConfig, NotifyConfig
+from bluepowmon.config import Config, ControlConfig, Device, NotifyConfig, ServerConfig
 from bluepowmon.control_api import ApiError, ControlApi
 from bluepowmon.drivers import DeviceConfig, DriverError, WriteRejected
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
@@ -23,15 +23,15 @@ OTHER_MAC = "12:34:56:78:9A:BC"
 SERIAL = "SERIAL-0000-TEST"
 NTFY = "https://ntfy.example/private-topic"
 DEADMAN = "https://ping.example/check/0000-1111-2222-3333"
-NTFY_TOKEN, MCP_TOKEN = "ntfy-token-for-tests", "mcp-token-for-tests"
+NTFY_TOKEN, SERVER_TOKEN = "ntfy-token-for-tests", "server-token-for-tests"
 RAW_FRAME = "1e00010300deadbeef"
 SECRETS = (ADDRESS, ADDRESS.replace(":", ""), ADDRESS.replace(":", "_"), OTHER_MAC, SERIAL,
            SERIAL.encode().hex(), "ntfy.example", "private-topic", "ping.example",
-           "0000-1111-2222-3333", "elsewhere.example", NTFY_TOKEN, MCP_TOKEN, RAW_FRAME)
+           "0000-1111-2222-3333", "elsewhere.example", NTFY_TOKEN, SERVER_TOKEN, RAW_FRAME)
 LEAK = " ".join((ADDRESS + "1", "dev_" + (ADDRESS + "2").replace(":", "_"),
                  (ADDRESS + "1").replace(":", "").lower(), OTHER_MAC, SERIAL,
                  SERIAL.encode().hex(), SERIAL.encode().hex(" "), NTFY, DEADMAN + "/fail",
-                 "https://elsewhere.example/x", NTFY_TOKEN, MCP_TOKEN))
+                 "https://elsewhere.example/x", NTFY_TOKEN, SERVER_TOKEN))
 
 
 def put(raw, block, offset, word):
@@ -123,7 +123,7 @@ class Rig:
                 Device("dcdc", "charger", DeviceConfig(ADDRESS + "3"), battery="house"),
                 Device("spare", "charger", DeviceConfig(ADDRESS + "4", enabled=False)),
             ),
-            control=control, mcp=McpConfig(token=MCP_TOKEN),
+            control=control, server=ServerConfig(token=SERVER_TOKEN),
             notify=NotifyConfig(ntfy_url=NTFY, ntfy_token=NTFY_TOKEN, deadman_url=DEADMAN))
         self.settled = []
         self.build()

@@ -17,7 +17,7 @@ from mcp import Client
 from uvicorn.server import ServerState
 
 from bluepowmon import mcp_server
-from bluepowmon.config import McpConfig
+from bluepowmon.config import ServerConfig
 from bluepowmon.control_api import ApiError
 from bluepowmon.history import BATTERY_FIELDS, CHARGER_FIELDS
 from bluepowmon.mcp_server import Guard, host_allowed, serve
@@ -99,7 +99,7 @@ async def running(api, **options):
     """serve() on a loopback port; yields its /mcp URL, the stop event and the task."""
     port = free_port()
     stop = asyncio.Event()
-    cfg = McpConfig(host="127.0.0.1", port=port, **options)
+    cfg = ServerConfig(host="127.0.0.1", port=port, **options)
     task = asyncio.create_task(serve(cfg, api, stop))
     try:
         await accepting(port)
@@ -161,6 +161,13 @@ async def ask(token="", headers=(), allowed=()):
 ])
 async def test_guard_host_and_origin(headers, status):
     assert (await ask(headers=headers)).status_code == status
+
+
+@pytest.mark.parametrize("header", ["Host", "Origin"])
+async def test_guard_refusal_names_the_setting(header):
+    value = "http://evil.com" if header == "Origin" else "evil.com"
+    response = await ask(headers=[(header, value)])
+    assert "server.allowed_hosts" in response.text
 
 
 async def test_guard_listed_host():
@@ -399,7 +406,7 @@ async def test_port_in_use_is_retried(caplog):
         waits.append(delay)
         await again.wait()
 
-    cfg = McpConfig(host="127.0.0.1", port=port)
+    cfg = ServerConfig(host="127.0.0.1", port=port)
     with socket.create_server(("127.0.0.1", port)):
         task = asyncio.create_task(serve(cfg, StubApi(), stop, sleep=sleep, retry_s=60.0))
         async with asyncio.timeout(10):
@@ -419,7 +426,8 @@ async def test_stop_ends_the_wait_for_the_port():
     port = free_port()
     stop = asyncio.Event()
     with socket.create_server(("127.0.0.1", port)):
-        task = asyncio.create_task(serve(McpConfig(host="127.0.0.1", port=port), StubApi(), stop))
+        cfg = ServerConfig(host="127.0.0.1", port=port)
+        task = asyncio.create_task(serve(cfg, StubApi(), stop))
         await asyncio.sleep(0.2)
         assert not task.done()
         stop.set()
@@ -430,7 +438,7 @@ async def test_stop_ends_the_wait_for_the_port():
                                     "uvicorn.protocols.http.h11_impl"])
 async def test_import_failure_is_logged_and_mcp_stays_off(monkeypatch, caplog, module):
     monkeypatch.setitem(sys.modules, module, None)
-    await asyncio.wait_for(serve(McpConfig(host="127.0.0.1"), StubApi(), asyncio.Event()), 5)
+    await asyncio.wait_for(serve(ServerConfig(host="127.0.0.1"), StubApi(), asyncio.Event()), 5)
     assert [r.levelno for r in caplog.records if r.name == mcp_server.__name__] == [logging.ERROR]
 
 
@@ -443,7 +451,7 @@ async def test_missing_module_found_late_turns_mcp_off(monkeypatch):
         raise ModuleNotFoundError("h11")
 
     monkeypatch.setattr(mcp_server, "build_server", broken)
-    cfg = McpConfig(host="127.0.0.1", port=free_port())
+    cfg = ServerConfig(host="127.0.0.1", port=free_port())
     await asyncio.wait_for(serve(cfg, StubApi(), asyncio.Event()), 5)
 
 
@@ -454,7 +462,7 @@ async def test_crash_during_import_turns_mcp_off(monkeypatch, caplog, error):
         raise error
 
     monkeypatch.setattr(mcp_server, "_import_libraries", broken)
-    await asyncio.wait_for(serve(McpConfig(host="127.0.0.1"), StubApi(), asyncio.Event()), 5)
+    await asyncio.wait_for(serve(ServerConfig(host="127.0.0.1"), StubApi(), asyncio.Event()), 5)
     assert "MCP is off" in caplog.text
 
 
@@ -465,7 +473,7 @@ async def test_interrupts_of_the_main_thread_are_not_swallowed(monkeypatch, erro
 
     monkeypatch.setattr(mcp_server, "build_server", interrupted)
     with pytest.raises(error):  # not in a task, which would end the test's loop
-        await serve(McpConfig(host="127.0.0.1", port=free_port()), StubApi(), asyncio.Event())
+        await serve(ServerConfig(host="127.0.0.1", port=free_port()), StubApi(), asyncio.Event())
 
 
 @pytest.mark.parametrize("slow", ["_import_libraries", "_listen"])
@@ -483,7 +491,7 @@ def test_slow_import_or_lookup_does_not_hold_up_the_stop(monkeypatch, slow, canc
     async def main():
         stop = asyncio.Event()
         task = asyncio.create_task(
-            serve(McpConfig(host="127.0.0.1", port=free_port()), StubApi(), stop))
+            serve(ServerConfig(host="127.0.0.1", port=free_port()), StubApi(), stop))
         async with asyncio.timeout(10):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
@@ -512,7 +520,7 @@ async def test_failure_of_the_server_does_not_escape(monkeypatch, caplog, error)
         stop.set()
 
     monkeypatch.setattr(mcp_server, "build_server", broken)
-    cfg = McpConfig(host="127.0.0.1", port=free_port())
+    cfg = ServerConfig(host="127.0.0.1", port=free_port())
     await asyncio.wait_for(serve(cfg, StubApi(), stop, sleep=sleep), 5)
     assert "MCP" in caplog.text
 
@@ -535,7 +543,7 @@ async def test_failing_lifespan_does_not_escape(monkeypatch):
     monkeypatch.setattr(mcp_server, "build_server", lambda _api: Broken())
     port = free_port()
     await asyncio.wait_for(
-        serve(McpConfig(host="127.0.0.1", port=port), StubApi(), stop, sleep=sleep), 5)
+        serve(ServerConfig(host="127.0.0.1", port=port), StubApi(), stop, sleep=sleep), 5)
     assert waits == [60.0]
     socket.create_server(("127.0.0.1", port)).close()  # the port was given back
 
@@ -568,7 +576,7 @@ async def test_stops_while_a_tool_is_running(mode):
 async def test_cancelling_serve_frees_the_port():
     port = free_port()
     task = asyncio.create_task(
-        serve(McpConfig(host="127.0.0.1", port=port), StubApi(), asyncio.Event()))
+        serve(ServerConfig(host="127.0.0.1", port=port), StubApi(), asyncio.Event()))
     await accepting(port)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

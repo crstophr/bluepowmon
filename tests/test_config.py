@@ -11,6 +11,7 @@ from bluepowmon.config import (
     McpConfig,
     NotifyConfig,
     PollConfig,
+    ServerConfig,
     load_config,
     validate_config,
 )
@@ -240,16 +241,22 @@ def test_charger_hold_open_default_and_override(tmp_path):
     assert device(load_config(write(tmp_path, text)), "charger").hold_open is True
 
 
-# --- [mcp] and the reusable checks -------------------------------------------
+# --- [mcp], [server] and the reusable checks ---------------------------------
 
-def test_mcp_defaults_without_a_section(tmp_path):
-    assert load_config(write(tmp_path, BASE)).mcp == McpConfig(
-        enabled=True, host="0.0.0.0", port=8765, token="", allowed_hosts="")
+def test_defaults_without_the_mcp_and_server_sections(tmp_path):
+    cfg = load_config(write(tmp_path, BASE))
+    assert cfg.mcp == McpConfig(enabled=True)
+    assert cfg.server == ServerConfig(host="0.0.0.0", port=8765, token="", allowed_hosts="")
+
+
+def test_mcp_can_be_switched_off(tmp_path):
+    assert load_config(write(tmp_path, BASE + "\n[mcp]\nenabled = false\n")).mcp.enabled is False
 
 
 @pytest.mark.parametrize("port", [1, 65535])
-def test_mcp_port_limits_accepted(tmp_path, port):
-    assert load_config(write(tmp_path, BASE + f"\n[mcp]\nport = {port}\n")).mcp.port == port
+def test_server_port_limits_accepted(tmp_path, port):
+    cfg = load_config(write(tmp_path, BASE + f"\n[server]\nport = {port}\n"))
+    assert cfg.server.port == port
 
 
 @pytest.mark.parametrize("line, key", [
@@ -260,16 +267,32 @@ def test_mcp_port_limits_accepted(tmp_path, port):
     ('token = "abcdefghijklmnop\\n"', "token"),
     ('token = "abcdefghijklmnop\u00e9"', "token"),
 ])
-def test_bad_mcp_value_rejected(tmp_path, line, key):
-    with pytest.raises(ConfigError, match=rf"^mcp\.{key}: ") as err:
-        load_config(write(tmp_path, BASE + f"\n[mcp]\n{line}\n"))
+def test_bad_server_value_rejected(tmp_path, line, key):
+    with pytest.raises(ConfigError, match=rf"^server\.{key}: ") as err:
+        load_config(write(tmp_path, BASE + f"\n[server]\n{line}\n"))
     assert "abcdefgh" not in str(err.value)  # the message is logged
 
 
-def test_mcp_token_accepted_and_never_in_the_repr(tmp_path):
+@pytest.mark.parametrize("line, key", [
+    ('host = "127.0.0.1"', "host"), ("port = 8765", "port"),
+    ('token = "abcdefghijklmnop"', "token"), ('allowed_hosts = "pi.example"', "allowed_hosts"),
+])
+def test_network_key_under_mcp_points_to_server(tmp_path, line, key):
+    with pytest.raises(ConfigError) as err:
+        load_config(write(tmp_path, BASE + f"\n[mcp]\n{line}\n"))
+    assert str(err.value) == f"mcp.{key}: moved to the [server] section"  # no value: it is logged
+
+
+@pytest.mark.parametrize("section", ["mcp", "server"])
+def test_unknown_network_key_rejected(tmp_path, section):
+    with pytest.raises(ConfigError, match=rf"^unknown key {section}\.bogus$"):
+        load_config(write(tmp_path, BASE + f"\n[{section}]\nbogus = 1\n"))
+
+
+def test_server_token_accepted_and_never_in_the_repr(tmp_path):
     token = "abcdefghijklmnop"
-    cfg = load_config(write(tmp_path, BASE + f'\n[mcp]\ntoken = "{token}"\n'))
-    assert cfg.mcp.token == token
+    cfg = load_config(write(tmp_path, BASE + f'\n[server]\ntoken = "{token}"\n'))
+    assert cfg.server.token == token
     assert token not in repr(cfg)
 
 
@@ -300,10 +323,10 @@ def test_validate_config_checks_every_device(tmp_path, name, change, message):
         validate_config(replace(cfg, devices=devices))
 
 
-def test_validate_config_checks_mcp(tmp_path):
+def test_validate_config_checks_server(tmp_path):
     cfg = load_config(write(tmp_path, BASE))
-    with pytest.raises(ConfigError, match=r"mcp\.port"):
-        validate_config(replace(cfg, mcp=McpConfig(port=0)))
+    with pytest.raises(ConfigError, match=r"server\.port"):
+        validate_config(replace(cfg, server=ServerConfig(port=0)))
 
 
 # --- several devices --------------------------------------------------------------

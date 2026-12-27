@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Collection
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urlsplit
 
-from bluepowmon.config import McpConfig
+from bluepowmon.config import ServerConfig
 from bluepowmon.control_api import ApiError
 from bluepowmon.history import BATTERY_FIELDS, CHARGER_FIELDS
 
@@ -114,10 +114,10 @@ class Guard:
 
         hosts, origins = values(b"host"), values(b"origin")
         if len(hosts) != 1 or not host_allowed(hosts[0].decode("latin-1"), self._allowed_hosts):
-            return 403, "Host not allowed; the owner can add it to mcp.allowed_hosts\n"
+            return 403, "Host not allowed; the owner can add it to server.allowed_hosts\n"
         if len(origins) > 1 or not all(
                 _origin_allowed(o.decode("latin-1"), self._allowed_hosts) for o in origins):
-            return 403, "Origin not allowed; the owner can add it to mcp.allowed_hosts\n"
+            return 403, "Origin not allowed; the owner can add it to server.allowed_hosts\n"
         if self._token:
             sent = values(b"authorization")
             scheme, _, token = sent[0].partition(b" ") if len(sent) == 1 else (b"", b"", b"")
@@ -279,7 +279,7 @@ def build_server(api: ControlApi) -> MCPServer:
 
 
 async def serve(
-    cfg: McpConfig, api: ControlApi, stop: asyncio.Event,
+    cfg: ServerConfig, api: ControlApi, stop: asyncio.Event,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep, retry_s: float = 60.0,
 ) -> None:
     """Serve MCP until ``stop`` is set.
@@ -415,7 +415,7 @@ def _connection_class() -> type[asyncio.Protocol]:
     return Connection
 
 
-async def _serve_once(cfg: McpConfig, api: ControlApi, stop: asyncio.Event) -> None:
+async def _serve_once(cfg: ServerConfig, api: ControlApi, stop: asyncio.Event) -> None:
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
 

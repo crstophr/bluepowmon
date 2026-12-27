@@ -60,6 +60,12 @@ class NotifyConfig:
 @dataclass(frozen=True)
 class McpConfig:
     enabled: bool = True
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """The HTTP listener."""
+
     host: str = "0.0.0.0"
     port: int = 8765
     token: str = field(default="", repr=False)  # empty = open to anyone who can reach the port
@@ -88,6 +94,7 @@ class Config:
     db_path: str = "/var/lib/bluepowmon/bluepowmon.db"
     keep_days: int = 90  # full-detail readings; older ones become hourly summaries; 0 = keep all
     mcp: McpConfig = field(default_factory=McpConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
 
     def enabled(self, kind: str) -> tuple[Device, ...]:
         return tuple(d for d in self.devices if d.kind == kind and d.config.enabled)
@@ -102,7 +109,7 @@ KINDS = {"battery": "batteries", "charger": "chargers"}  # kind -> table of name
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _RESERVED_NAMES = frozenset({"service"})
 
-MCP_TOKEN_MIN = 16
+SERVER_TOKEN_MIN = 16
 
 _MODES = {"storage", "travel"}
 _TOP_LEVEL = frozenset(f.name for f in fields(Config)) - {"devices"} | {*KINDS, *KINDS.values()}
@@ -363,19 +370,29 @@ def validate_config(cfg: Config) -> None:
     for device in cfg.devices:
         validate_device(device)
     _validate(cfg.poll, cfg.notify)
-    _validate_mcp(cfg.mcp)
+    _validate_server(cfg.server)
 
 
-def _validate_mcp(mcp: McpConfig) -> None:
-    if not mcp.host.strip():
-        raise ConfigError("mcp.host: must not be empty")
-    _bounded("mcp.port", mcp.port, 1, 65535)
+def _validate_server(server: ServerConfig) -> None:
+    if not server.host.strip():
+        raise ConfigError("server.host: must not be empty")
+    _bounded("server.port", server.port, 1, 65535)
     # the message must not repeat the token: it is logged
-    if mcp.token and (len(mcp.token) < MCP_TOKEN_MIN
-                      or not all("!" <= c <= "~" for c in mcp.token)):
+    if server.token and (len(server.token) < SERVER_TOKEN_MIN
+                         or not all("!" <= c <= "~" for c in server.token)):
         raise ConfigError(
-            f"mcp.token: must be at least {MCP_TOKEN_MIN} printable ASCII characters "
+            f"server.token: must be at least {SERVER_TOKEN_MIN} printable ASCII characters "
             "without spaces, or empty for no token")
+
+
+def _mcp(raw: Any) -> McpConfig:
+    """[mcp], with its own message for a key that belongs in [server]."""
+    if isinstance(raw, dict):
+        for key in raw:
+            if key in {f.name for f in fields(ServerConfig)}:
+                # the value must not be repeated: it may be the token
+                raise ConfigError(f"mcp.{key}: moved to the [server] section")
+    return _section("mcp", raw, McpConfig)
 
 
 def load_config(path: str | Path) -> Config:
@@ -394,7 +411,8 @@ def load_config(path: str | Path) -> Config:
     control = _control(raw.get("control", {}))
     poll = _section("poll", raw.get("poll", {}), PollConfig)
     notify = _section("notify", raw.get("notify", {}), NotifyConfig)
-    mcp = _section("mcp", raw.get("mcp", {}), McpConfig)
+    mcp = _mcp(raw.get("mcp", {}))
+    server = _section("server", raw.get("server", {}), ServerConfig)
     alerts = _alerts("alerts", raw.get("alerts", {}))
     devices = _devices(raw, control, alerts)
 
@@ -412,6 +430,7 @@ def load_config(path: str | Path) -> Config:
         db_path=db_path,
         keep_days=keep_days,
         mcp=mcp,
+        server=server,
     )
     validate_config(cfg)
     return cfg
