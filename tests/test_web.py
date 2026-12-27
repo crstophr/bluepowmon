@@ -2,7 +2,7 @@
 the page, and the two beside MCP on one port."""
 import ast
 import asyncio
-import importlib.metadata
+import hashlib
 import shutil
 import subprocess
 import zipfile
@@ -20,7 +20,6 @@ from bluepowmon.config import ServerConfig
 ROOT = Path(__file__).parent.parent
 STATIC = ROOT / "src" / "bluepowmon" / "web_static"
 CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
-VERSION = importlib.metadata.version("bluepowmon")
 INTERNAL = {"error": "internal error; see the service log"}
 JSON = {"Content-Type": "application/json"}
 CHANGE = dict(zip(("target", "key", "value"), VOLTS, strict=True))
@@ -42,6 +41,10 @@ def client_for(app):
 async def client(rig):
     async with client_for(web.build_app(rig.api)) as c:
         yield c
+
+
+def etag(content):
+    return f'"{hashlib.sha256(content).hexdigest()}"'
 
 
 def check_headers(response, cache):
@@ -289,20 +292,35 @@ async def test_static_files(rig, files, url, name, kind):
     assert response.status_code == head.status_code == 200
     assert response.content == name.encode()
     assert response.headers["content-type"] == kind
-    assert response.headers["etag"] == f'"{VERSION}"'
+    assert response.headers["etag"] == head.headers["etag"] == etag(name.encode())
     check_headers(response, "no-cache")
 
 
 @pytest.mark.parametrize("sent, status", [
-    (f'"{VERSION}"', 304), (f'W/"{VERSION}"', 304), (f'"old", "{VERSION}"', 304), ("*", 304),
-    ('"old"', 200), (VERSION, 200),
+    ("{tag}", 304), ("W/{tag}", 304), ('"old", {tag}', 304), ("*", 304),
+    ('"old"', 200), ("{bare}", 200),
 ])
 async def test_if_none_match(client, sent, status):
+    tag = etag((STATIC / "index.html").read_bytes())
+    sent = sent.replace("{tag}", tag).replace("{bare}", tag.strip('"'))
     response = await client.get("/", headers={"If-None-Match": sent})
     assert response.status_code == status
     assert bool(response.content) == (status == 200)
-    assert response.headers["etag"] == f'"{VERSION}"'
+    assert response.headers["etag"] == tag
     check_headers(response, "no-cache")
+
+
+async def test_a_changed_file_has_another_etag(rig, files):
+    async with client_for(web.build_app(rig.api)) as client:
+        old = (await client.get("/app.css")).headers["etag"]
+        other = (await client.get("/js/app.js")).headers["etag"]
+    (files / "app.css").write_bytes(b"changed")
+    async with client_for(web.build_app(rig.api)) as client:  # as after an update
+        response = await client.get("/app.css", headers={"If-None-Match": old})
+        same = await client.get("/js/app.js", headers={"If-None-Match": other})
+    assert (response.status_code, response.content) == (200, b"changed")
+    assert response.headers["etag"] not in (old, other)
+    assert same.status_code == 304
 
 
 @pytest.mark.parametrize("path", [

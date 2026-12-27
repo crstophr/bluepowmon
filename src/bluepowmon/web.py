@@ -5,7 +5,7 @@ here reaches a device or the database but through ControlApi.
 """
 from __future__ import annotations
 
-import importlib.metadata
+import hashlib
 import inspect
 import json
 import logging
@@ -189,11 +189,12 @@ class _Files:
     """
 
     def __init__(self) -> None:
-        self._etag = f'"{importlib.metadata.version("bluepowmon")}"'
-        self._files = {
-            path: (entry.read_bytes(),
-                   _TYPES.get(PurePosixPath(path).suffix, "application/octet-stream"))
-            for path, entry in _walk(resources.files("bluepowmon") / "web_static")}
+        self._files: dict[str, tuple[bytes, str, str]] = {}  # content, type, ETag
+        for path, entry in _walk(resources.files("bluepowmon") / "web_static"):
+            content = entry.read_bytes()
+            self._files[path] = (
+                content, _TYPES.get(PurePosixPath(path).suffix, "application/octet-stream"),
+                f'"{hashlib.sha256(content).hexdigest()}"')
         if "/index.html" not in self._files:
             raise FileNotFoundError("web_static/index.html is missing from the installation")
         self._files["/"] = self._files["/index.html"]
@@ -205,13 +206,13 @@ class _Files:
             raise HTTPException(404, "Not found")
         if request.method not in ("GET", "HEAD"):
             raise HTTPException(405, headers={"Allow": "GET, HEAD"})
-        headers = {"ETag": self._etag}
+        content, content_type, etag = found
+        headers = {"ETag": etag}
         known = [tag.strip().removeprefix("W/")
                  for tag in request.headers.get("if-none-match", "").split(",")]
-        if self._etag in known or known == ["*"]:
+        if etag in known or known == ["*"]:
             response = Response(status_code=304, headers=headers)
         else:
-            content, content_type = found
             response = Response(content, headers=headers | {"Content-Type": content_type})
         await response(scope, receive, send)
 
