@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from operator import ge, gt, le, lt
 
@@ -50,7 +50,9 @@ class AlertEvent:
     wall: float
     key: str
     tier: Tier
-    kind: str  # "raised" | "cleared" | "repeat" | "note"
+    # "raised" | "cleared" | "repeat" | "note" | "returned" (an urgent alert that keeps
+    # coming back is there again)
+    kind: str
     message: str
     device: str = ""  # name of the device it is about; "" = the service itself
 
@@ -769,7 +771,7 @@ class AlertEngine:
                 if key in self._unseen:
                     if all(t.cond(v) is None for t in rule.triggers):
                         if self._no_data_long(key, mono):
-                            return self._clear(rule, v)
+                            return self._end_without_data(rule, v)
                     else:
                         self._unseen.discard(key)
                 return self._still_active(rule, v)
@@ -792,7 +794,10 @@ class AlertEngine:
                 opinion = True
         if key in self._away:
             away = self._held_s((key, _AWAY), opinion, mono)
-            if (self._no_data_long(key, mono) if away is None else away >= FLAP_WINDOW_S):
+            if away is None:
+                if self._no_data_long(key, mono):
+                    return self._end_without_data(rule, v)
+            elif away >= FLAP_WINDOW_S:
                 return self._clear(rule, v)
         return None
 
@@ -827,6 +832,11 @@ class AlertEngine:
         self._stop_timers(rule)
         return AlertEvent(v.ctx.wall, key, tier, "cleared", f"Cleared: {rule.title}")
 
+    def _end_without_data(self, rule: Rule, v: _View) -> AlertEvent:
+        """The cause may be present: after a restart it is not known if it had cleared."""
+        return replace(self._clear(rule, v), message=(
+            f"Ended: {rule.title}. There has been no data about it for a day"))
+
     def _stop_timers(self, rule: Rule) -> None:
         for i in (_AWAY, *range(len(rule.triggers))):
             self._pending.pop((rule.key, i), None)
@@ -843,7 +853,7 @@ class AlertEngine:
             due = last is not None and mono - last >= self._repeat_s
             if key in self._untold and (due or last is None):
                 # not a repeat: the dispatcher drops one that it cannot deliver at once
-                return self._tell(rule, v, "raised", "Back again: ")
+                return self._tell(rule, v, "returned", "Back again: ")
             if due:
                 return self._tell(rule, v, "repeat", "Still active: ")
             if last is None:

@@ -23,6 +23,8 @@ HTTP_TIMEOUT_S = 10
 # On a whole send. httpx's limit is per read or write, so a server that answers in
 # drips could otherwise hold it up for ever.
 SEND_LIMIT_S = 30
+# Of these only the newest is kept in the queue, per alert and kind.
+REPLACED_KINDS = frozenset({"repeat", "returned"})
 ROUND_MAX = 50  # events per flush, so that a long queue does not hold up the rest of a round
 # ntfy answers these when the request itself is wrong; retrying cannot help.
 PERMANENT_STATUS = frozenset({400, 401, 403, 404, 413})
@@ -130,8 +132,9 @@ class Dispatcher:
         self._sent: dict[int, set[str]] = {}
         self._added = False  # rows were added since _pending() last looked
         self._sending: int | None = None  # row id that flush() is sending at the moment
-        # (device, key) -> row id of the newest queued repeat; None: queue not read yet
-        self._repeats: dict[tuple[str, str], int] | None = None
+        # (device, key, kind) -> row id of the newest queued event of REPLACED_KINDS;
+        # None: queue not read yet
+        self._repeats: dict[tuple[str, str, str], int] | None = None
 
     async def _send_one(self, n: Notifier, event: AlertEvent) -> bool:
         """One notifier's attempt. A permanent rejection counts as accepted
@@ -171,18 +174,20 @@ class Dispatcher:
 
     def enqueue(self, events: list[AlertEvent]) -> None:
         """Add the events to the outbox. A repeat takes the place of the one still
-        queued for the same alert, so that an outage does not pile them up."""
+        queued for the same alert, so that an outage does not pile them up, and so does
+        a return."""
         if self._repeats is None:
             self._repeats = self._queued_repeats()
         for e in events:
-            if e.kind == "repeat":
+            if e.kind in REPLACED_KINDS:
                 self._enqueue_repeat(e, self._repeats)
             else:
                 self._store.outbox_add(_to_json(e))
             self._added = True
 
-    def _enqueue_repeat(self, event: AlertEvent, repeats: dict[tuple[str, str], int]) -> None:
-        alert = event.device, event.key
+    def _enqueue_repeat(self, event: AlertEvent,
+                        repeats: dict[tuple[str, str, str], int]) -> None:
+        alert = event.device, event.key, event.kind
         before = repeats.get(alert)
         # one being sent stays: flush() has yet to note whether it was delivered
         drop = [] if before is None or before == self._sending else [before]
@@ -190,15 +195,15 @@ class Dispatcher:
         for row_id in drop:
             self._sent.pop(row_id, None)
 
-    def _queued_repeats(self) -> dict[tuple[str, str], int]:
+    def _queued_repeats(self) -> dict[tuple[str, str, str], int]:
         repeats = {}
         for row_id, text in self._store.outbox_pending():
             try:
                 event = _from_json(text)
             except (ValueError, KeyError, TypeError):
                 continue  # _pending() reports and drops it
-            if event.kind == "repeat":
-                repeats[event.device, event.key] = row_id
+            if event.kind in REPLACED_KINDS:
+                repeats[event.device, event.key, event.kind] = row_id
         return repeats
 
     async def send_now(self, event: AlertEvent) -> bool:

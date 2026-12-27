@@ -477,6 +477,37 @@ async def test_ntfy_down_alerts_queue_and_deliver_later(clock, store):
     assert store.outbox_pending() == []
 
 
+async def test_a_recurring_urgent_alert_does_not_fill_the_outbox_in_an_outage(clock, store):
+    """Very low for 40 minutes of each hour, without a network for a day."""
+    up = {"ok": False}
+    b = FakeBattery([replace(bat(10 if n % 60 < 40 else 55), ts=WALL0 + 60 * n)
+                     for n in range(24 * 60 + 11)])
+    rig = Rig(clock, store, config(mode="travel", ntfy_url=NTFY), b, notifiers="real",
+              status=lambda req: 200 if up["ok"] else 503)
+
+    def queued():
+        events = [json.loads(text) for _, text in store.outbox_pending()]
+        return [e for e in events if e["key"] == "soc_urgent"]
+
+    most = 0
+    for _ in range(24 * 60 + 10):  # to the 10th minute of a return
+        await rig.polls(1)
+        most = max(most, len(queued()))
+        clock.advance(60)
+    # the first three raises, two clears, the newest return and the newest repeat
+    assert most == 7
+    kinds = [e["kind"] for e in queued()]
+    assert kinds[:5] == ["raised", "cleared", "raised", "cleared", "raised"]
+    [back] = [e for e in queued() if e["kind"] == "returned"]
+    assert back["wall"] == WALL0 + 60 * (24 * 60 + 1)  # after its hold time of 60 s
+    up["ok"] = True
+    rig.requests.clear()
+    await rig.polls(1)
+    assert store.outbox_pending() == []
+    posted = [r.content.decode() for r in rig.requests if r.method == "POST"]
+    assert [back["message"] in p for p in posted].count(True) == 1
+
+
 async def test_deadman_not_called_when_url_empty(clock, store):
     rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
     await rig.polls(11)

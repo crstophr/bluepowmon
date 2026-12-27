@@ -209,7 +209,7 @@ async function alerts(devices, from, to, now, signal) {
         + " the first mark. Choose a later or shorter time.");
     }
   });
-  const marks = found.flat().filter((e) => e.kind === "raised")
+  const marks = found.flat().filter((e) => ["raised", "returned"].includes(e.kind))
     .map(({ time, device, tier, message }) => ({ time: seconds(time), device, tier, message }))
     .filter((e) => e.time >= from && e.time <= to).sort((a, b) => a.time - b.time);
   if (marks.length > MAX_MARKS) {

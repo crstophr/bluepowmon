@@ -1200,7 +1200,7 @@ def test_an_urgent_recurring_alert_repeats_in_one_stream():
     for m in range(2460, 2400 + 4 * HOUR, 60):
         sent += run(eng, [m], **(URGENT_LOW if (m // 600) % 2 == 0 else LOW))
     repeats = [e for e in sent if e.key == "soc_urgent"]
-    assert {(e.kind, e.message) for e in repeats} == {("raised", BACK)}
+    assert {(e.kind, e.message) for e in repeats} == {("returned", BACK)}
     times = [e.wall - WALL for e in repeats]
     assert all(b - a >= 1800 for a, b in zip(times, times[1:], strict=False))
     assert 5 <= len(times) <= 8
@@ -1212,7 +1212,7 @@ def test_an_urgent_recurring_alert_does_not_repeat_while_it_is_away():
     # back after more than the repeat time: told at once, and repeated from then on
     back = 3000 + 2 * HOUR
     [ev] = run(eng, [back], **URGENT_LOW)
-    assert (ev.key, ev.kind, ev.message) == ("soc_urgent", "raised", BACK)
+    assert (ev.key, ev.kind, ev.message) == ("soc_urgent", "returned", BACK)
     assert kinds(run(eng, [back + 60, back + 1799], **URGENT_LOW), "soc_urgent") == []
     [ev] = run(eng, [back + 1800], **URGENT_LOW)
     assert (ev.kind, ev.message) == (
@@ -1224,7 +1224,7 @@ def test_an_urgent_return_soon_after_a_message_is_told_when_the_next_one_is_due(
     run(eng, [3000], **LOW)
     assert run(eng, [3600, 4199], **URGENT_LOW) == []
     [ev] = run(eng, [4200], **URGENT_LOW)
-    assert (ev.kind, ev.message) == ("raised", BACK)
+    assert (ev.kind, ev.message) == ("returned", BACK)
     assert kinds(run(eng, [5999, 6000], **URGENT_LOW), "soc_urgent") == ["repeat"]
 
 
@@ -1236,7 +1236,7 @@ def test_an_urgent_alert_that_returns_after_a_restart_is_sent_at_once(first):
         assert kinds(run(eng, [n * 60], **state), "soc_urgent") == []
     [ev] = run(eng, [600], **URGENT_LOW)
     assert (ev.key, ev.kind, ev.tier, ev.message) == (
-        "soc_urgent", "raised", Tier.URGENT, BACK)
+        "soc_urgent", "returned", Tier.URGENT, BACK)
     # once per repeat time, also when it goes and comes back
     run(eng, [660], **LOW)
     assert run(eng, [720], **URGENT_LOW) == []
@@ -1262,8 +1262,20 @@ def test_a_recurring_alert_without_data_for_a_day_clears(restart):
     day = 24 * HOUR
     assert run(eng, [3060, 3060 + day - 1], **MOS_OFF) == []
     [ev] = run(eng, [3060 + day, 3120 + 2 * day], **MOS_OFF)
-    assert (ev.key, ev.kind) == ("voltage_mismatch", "cleared")
+    assert (ev.key, ev.kind, ev.message) == ("voltage_mismatch", "cleared", (
+        "Ended: Voltage mismatch. There has been no data about it for a day"))
     assert eng.active() == []
+
+
+def test_an_alert_that_ends_while_the_battery_is_silent_does_not_say_cleared():
+    """The charge was very low when the data stopped, and then the service restarted."""
+    old = recurring(URGENT_LOW, LOW)
+    run(old, [2460], battery=None)
+    eng = engine(saved=json.loads(json.dumps(old.snapshot())))
+    events = run(eng, range(0, 25 * HOUR, 60), battery=None)
+    [ev] = [e for e in events if e.key == "soc_urgent" and e.kind != "repeat"]
+    assert (ev.kind, ev.wall, ev.message) == ("cleared", WALL + 24 * HOUR, (
+        "Ended: Very low state of charge. There has been no data about it for a day"))
 
 
 def test_a_day_without_data_does_not_clear_an_alert_that_was_present():

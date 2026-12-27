@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -525,6 +526,28 @@ def test_repeats_of_other_alerts_and_devices_stay(store):
     assert queued(store) == ["b", "c", "raised", "cleared", "note", "a2"]
 
 
+def returned(msg, **kw):
+    return replace(repeat(msg, **kw), kind="returned")
+
+
+def test_a_return_replaces_only_the_unsent_return_of_the_same_alert(store):
+    d = Dispatcher(store, [], wall=lambda: NOW)
+    d.enqueue([ev(msg="raised"), ev(kind="cleared", msg="cleared"), repeat("r1"), returned("b1"),
+               returned("other", key="other"), returned("second", device="second")])
+    d.enqueue([returned("b2")])
+    d = Dispatcher(store, [], wall=lambda: NOW)  # after a restart
+    d.enqueue([returned("b3"), repeat("r2")])
+    assert queued(store) == ["raised", "cleared", "other", "second", "b3", "r2"]
+
+
+async def test_a_return_waits_for_delivery_however_old_it_is(store):
+    p = Phone()
+    d = Dispatcher(store, [p], wall=lambda: NOW)
+    d.enqueue([returned("back", wall=NOW - 86400)])
+    await d.flush()
+    assert len(p.got) == 1 and p.got[0].endswith("back")
+
+
 async def test_a_repeat_one_notifier_has_taken_is_replaced_too(store):
     first, second = Phone(), Phone(limit=0)
     second.name = "second"
@@ -542,24 +565,26 @@ async def test_a_repeat_one_notifier_has_taken_is_replaced_too(store):
 
 
 @pytest.mark.parametrize("limit, left", [(0, ["r1", "r2"]), (9, [])])
-async def test_a_repeat_being_sent_is_not_dropped(store, limit, left):
+@pytest.mark.parametrize("kind", ["repeat", "returned"])
+async def test_a_repeat_being_sent_is_not_dropped(store, limit, left, kind):
     p = Phone(limit)
     d = Dispatcher(store, [p], wall=lambda: NOW)
     during = []
 
     def post(event):
         if event.message == "r1":
-            d.enqueue([repeat("r2")])
+            d.enqueue([replace(repeat("r2"), kind=kind)])
             during.extend(queued(store))
 
     p.hook = post
-    d.enqueue([repeat("r1")])
+    d.enqueue([replace(repeat("r1"), kind=kind)])
     await d.flush()
     assert during == ["r1", "r2"]
     assert queued(store) == left
     assert p.tried == (["r1"] if left else ["r1", "r2"])
     p.hook = None
-    d.enqueue([repeat("r3")])  # the newest one is known, whether r1 went out or not
+    # the newest one is known, whether r1 went out or not
+    d.enqueue([replace(repeat("r3"), kind=kind)])
     assert queued(store) == left[:1] + ["r3"]
 
 
