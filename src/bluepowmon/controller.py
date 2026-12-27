@@ -219,6 +219,11 @@ class ChargeController:
         """Charging is wanted because a cell was low, until the battery is full."""
         return self._low_cell
 
+    @property
+    def cold_latched(self) -> bool:
+        """A cell was below the trip temperature and has not reached the recover one."""
+        return self._cold_latched
+
     # --- persistence ---------------------------------------------------------
 
     def snapshot(self) -> dict[str, str]:

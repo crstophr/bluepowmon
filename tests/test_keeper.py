@@ -316,7 +316,8 @@ async def test_the_band_memory_of_this_run_is_newer(system):
 
 @pytest.mark.parametrize("saved", [
     {"controller": {**CONTROLLER, "cold_latched": "1"}}, {"controller": "nonsense"},
-    {"cold_seen": "-3"}, {"cold_seen": "nonsense"}])
+    {"cold_seen": "-3"}, {"cold_seen": "nonsense"},
+    {"controller": CONTROLLER, "limits": "nonsense"}])
 async def test_a_cold_cell_known_only_to_the_file_holds_charging(system, saved):
     b = FakeBattery([bat(61, on=True, temp=5.0), bat(45, on=False, temp=1.0)])
     s = system(b, cfg=config(mode="travel"), state=saved)

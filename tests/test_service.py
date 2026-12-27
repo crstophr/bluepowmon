@@ -2863,7 +2863,11 @@ async def test_a_cold_cell_is_handed_to_the_controller_and_saved_by_it(clock, st
     assert json.loads(store.get_state("controller"))["cold_latched"] == "1"
     clock.advance(60)
     await next_run_waits_for_recovery(clock, store)
-    # recovered: it is not cold once more after the next restart
+    # recovered, and stopped cleanly: it is not cold once more after the next restart
+    clock.advance(60)
+    warm = Rig(clock, store, config(), FakeBattery([bat(55, on=False, temp=5.0)]))
+    await warm.polls(1)
+    await warm.svc.shutdown()
     clock.advance(60)
     b = FakeBattery([bat(45, on=False, temp=1.0)])
     await Rig(clock, store, config(), b).polls(1)
@@ -2976,8 +2980,8 @@ async def test_the_cold_latch_is_synced_to_the_disk_once_when_it_is_set(clock, s
         b.writes.clear()
         assert await polls(-1.0) == [True]
         assert await polls(1.0) == [] and b.writes == []
-        assert await polls(5.0) == [False]  # recovered: an ordinary write
-        assert b.writes != []
+        assert await polls(5.0) == [] and b.writes != []  # recovered
+        assert await polls(5.0, n=60) == [False]  # for an hour: an ordinary write
 
 
 async def test_a_latch_that_cannot_be_saved_is_synced_at_the_next_poll(clock, store):
@@ -3064,6 +3068,166 @@ async def test_the_first_start_ever_is_not_cold(clock, store, caplog):
     b = FakeBattery([bat(45, on=False, temp=1.0)])
     await Rig(clock, store, config(), b).polls(1)
     assert b.writes == [True] and "held until" not in caplog.text
+
+
+# --- cold limits and latch across a power cut, and a latch that comes and goes ---
+
+async def test_accepted_limits_are_synced_at_the_first_read_and_on_a_change(clock, store):
+    for _ in range(2):  # the second run finds the same limits saved, perhaps not synced
+        written = state_writes(store, "limits")
+        b = FakeBattery([bat(55)])
+        rig = Rig(clock, store, config(), b)
+        await rig.polls(5)
+        assert written == [{"durable": True}]
+        clock.advance(monitor.LIMITS_REFRESH_S)
+        await rig.polls(3)
+        assert b.limit_reads == 2 and len(written) == 1  # read again, but the same
+    b._limits = ColdLimits(4.0, 6.0)
+    clock.advance(monitor.LIMITS_REFRESH_S)
+    await rig.polls(3)
+    assert written == [{"durable": True}] * 2
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_limits_are_never_on_the_disk_before_the_latch_that_they_set(clock, store, fails):
+    """A restart in between would find limits that have not changed, and no latch."""
+    b = FakeBattery([bat(55, on=False, temp=5.0)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    b._limits = ColdLimits(8.0, 12.0)
+    rig.bat.forget_cold_limits()
+    order, set_state = [], store.set_state
+
+    def recording(key, *a, **kw):
+        if key == "controller" and fails:
+            raise sqlite3.OperationalError("disk I/O error")
+        if key in ("controller", "limits"):
+            order.append((key, kw.get("durable", False)))
+        set_state(key, *a, **kw)
+
+    store.set_state = recording
+    await rig.svc.shutdown()  # reads the limits, then the battery, which can take long
+    assert order == ([] if fails else [("controller", True), ("limits", True)])
+    assert b.writes == []
+
+
+DAMAGED_LIMITS = [
+    "", "nonsense", "[]", "null", "{}", '{"trip_c": 0.0}', '{"trip_c": [], "recover_c": 2.0}',
+    '{"trip_c": NaN, "recover_c": NaN}', '{"trip_c": 11.0, "recover_c": 12.0}',
+    '{"trip_c": 5.0, "recover_c": 2.0}']
+
+
+@pytest.mark.parametrize("allow_writes", [False, True])
+@pytest.mark.parametrize("text", [*DAMAGED_LIMITS, sqlite3.OperationalError("disk I/O error")])
+async def test_unusable_saved_limits_count_as_cold(clock, store, caplog, text, allow_writes):
+    await limits_saved(clock, store)
+    get_state = store.get_state
+    if isinstance(text, str):
+        store.set_state("limits", text)
+    else:
+        def broken(key):
+            if key == "limits":
+                raise text
+            return get_state(key)
+        store.get_state = broken
+    caplog.clear()
+    b = FakeBattery([bat(45, on=False, temp=1.0)], limit_failures=3)
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+    await rig.polls(3)
+    assert rig.bat.controller is None
+    clock.advance(60)
+    await rig.polls(3)
+    assert rig.bat.limits == ColdLimits(0.0, 2.0) and b.writes == []
+    [warning] = [r for r in caplog.records if "saved cold limits" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+    assert "ignoring unreadable" not in caplog.text
+    store.get_state = get_state
+    clock.advance(60)
+    await next_run_waits_for_recovery(clock, store, allow_writes)
+
+
+FLICKER = ColdLimits(0.0, 0.0)  # check_cold_limits allows trip = recover
+
+
+async def test_a_latch_that_flickers_is_synced_once(clock, store):
+    b = FakeBattery([bat(55, on=False)], limits=FLICKER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(20)  # until the clock is trusted, which dates the calibration
+    written = state_writes(store, "controller")
+    for i in range(300):
+        temp = 0.0 if i % 2 else -0.1
+        b._script._items[:] = [bat(55, on=False, temp=temp)]
+        clock.advance(60)
+        await rig.polls(1)
+        # in memory, where commands are decided, it comes and goes
+        assert rig.bat.controller.cold_latched == (temp < 0)
+        assert json.loads(store.get_state("controller"))["cold_latched"] == "1"
+    assert written == [{"durable": True}]
+
+
+async def test_a_cleared_latch_is_saved_after_an_hour(clock, store):
+    b = FakeBattery([bat(55, on=False, temp=-1.0), bat(55, on=False, temp=5.0)])
+    rig = Rig(clock, store, config(), b)
+    saved = lambda: json.loads(store.get_state("controller"))["cold_latched"]  # noqa: E731
+    await rig.polls(2)  # clear since the second one
+    assert not rig.bat.controller.cold_latched
+    clock.advance(60)
+    await rig.polls(59)
+    assert saved() == "1"
+    b._script._items[:] = [bat(55, on=False, temp=-1.0), bat(55, on=False, temp=5.0)]
+    clock.advance(30)
+    await rig.polls(2, every=30)  # cold again: the hour starts afresh
+    clock.advance(60)
+    await rig.polls(59)
+    assert saved() == "1"
+    clock.advance(60)
+    await rig.polls(1)
+    assert saved() == "0"
+
+
+async def test_other_state_is_saved_while_a_cleared_latch_is_not(clock, store):
+    b = FakeBattery([bat(45, on=False, temp=-1.0), bat(45, on=False, temp=5.0)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(2)
+    assert b.writes == [True]  # what is on the disk holds nothing back in this run
+    rig.svc.set_option("battery", "mode", "travel")
+    clock.advance(60)
+    await rig.polls(1)
+    saved = json.loads(store.get_state("controller"))
+    assert saved["cold_latched"] == "1" and saved["mode"] == "travel"
+
+
+@pytest.mark.parametrize("clean", [False, True])
+async def test_a_restart_within_the_hour_is_latched_unless_it_was_clean(clock, store, clean):
+    b = FakeBattery([bat(55, on=False, temp=-1.0), bat(55, on=False, temp=5.0)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(2)
+    if clean:
+        await rig.svc.shutdown()
+    clock.advance(60)
+    b = FakeBattery([bat(45, on=False, temp=1.0)])
+    await Rig(clock, store, config(), b).polls(1)
+    assert b.writes == [True] * clean
+
+
+@pytest.mark.parametrize(("text", "cause"), [
+    ("nonsense", "damaged content"), ('{"cold_latched": "x"}', "damaged content"),
+    (sqlite3.OperationalError("disk I/O error"), "database error: disk I/O error")])
+async def test_the_warning_says_why_the_controller_state_is_unreadable(
+        clock, store, caplog, text, cause):
+    if isinstance(text, str):
+        store.set_state("controller", text)
+    else:
+        get_state = store.get_state
+
+        def broken(key):
+            if key == "controller":
+                raise text
+            return get_state(key)
+        store.get_state = broken
+    await Rig(clock, store, config(), FakeBattery([bat(55)])).polls(3)
+    [warning] = [r for r in caplog.records if "held until" in r.getMessage()]
+    assert warning.levelno == logging.WARNING and cause in warning.getMessage()
 
 
 # --- just before "on" is written ---

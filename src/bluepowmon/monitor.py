@@ -54,6 +54,7 @@ TEMP_RISE_WINDOW_S = (30.0, 120.0)  # a previous reading this old gives a rate
 LIMITS_REFRESH_S = 86400  # cold limits are read again once a day
 LIMITS_RETRY_S = 3600  # after a failed daily re-read, try again this much later
 LIMITS_BEFORE_ON_S = 3600  # limits older than this are read again before "charge on"
+LATCH_CLEAR_S = 3600  # a cold latch that was synced stays on the disk until clear for this long
 SETTINGS_REFRESH_S = 86400  # each device's settings are snapshotted once a day
 SETTINGS_RETRY_S = 3600  # after a failed settings snapshot, try again this much later
 SHUTDOWN_WRITE_ATTEMPTS = 3  # tries for the shutdown "charge on"...
@@ -588,7 +589,9 @@ class BatteryMonitor(DeviceMonitor):
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
-        self._latch_synced = False  # its cold latch is set, and that is on the disk
+        self._latch_synced = False  # a set cold latch is on the disk, by a synced write
+        self._latch_clear_at: float | None = None  # clear since then, but not on the disk
+        self._limits_warned = False  # that the saved limits cannot be used
         self._new = False  # the latest reading was obtained in this poll
         # cell temperatures with their times: the last one, and as far back as one
         # that is TEMP_RISE_WINDOW_S[0] older
@@ -663,8 +666,7 @@ class BatteryMonitor(DeviceMonitor):
         if self.controller is not None and self.controller.low_cell:
             self._end_charging_off("because a cell was low and the battery is to be "
                                    "charged until it is full")
-        self._save_controller()
-        self._save_limits()
+        self._save_cold_state()
         self._end_cold_seen()
 
         events: list[AlertEvent] = []
@@ -736,39 +738,62 @@ class BatteryMonitor(DeviceMonitor):
 
     # --- what the cold rule must not forget -------------------------------------
 
-    def _save_controller(self) -> None:
+    def _save_cold_state(self, stopping: bool = False) -> None:
+        """The latch first: new limits on the disk without the latch that they set would
+        look to the next run like limits that have not changed."""
+        self._save_controller(stopping)
+        self._save_limits()
+
+    def _save_controller(self, stopping: bool) -> None:
         """Save the state of the controller or, while there is none, how cold it was.
         A cold latch is synced to the disk when it is set (and once in a run that starts
         with it), so that a power cut cannot lose it. "On" stays blocked in this poll, so
-        none goes out before that. Losing a cleared one is the safe side."""
+        none goes out before that. Losing a cleared one is the safe side. So a cleared one
+        is written only when it has been clear for LATCH_CLEAR_S or the service is
+        stopping: a cell that flickers around the limit must not cause a sync each time."""
         with self.stages.stage("persist controller"):
             if self.controller is None:
                 self._save_cold_seen()
+                return
+            latched = self.controller.cold_latched
+            snapshot = self.controller.snapshot()
+            if latched or not self._latch_synced:
+                self._latch_clear_at = None
             else:
-                snapshot = self.controller.snapshot()
-                latched = snapshot["cold_latched"] == "1"
-                self._save_state(self._state_key("controller"), json.dumps(snapshot),
-                                 durable=latched and not self._latch_synced)
-                self._latch_synced = latched
+                mono = self._rt.mono()
+                if self._latch_clear_at is None:
+                    self._latch_clear_at = mono
+                if not stopping and mono - self._latch_clear_at < LATCH_CLEAR_S:
+                    latched = True
+                    snapshot["cold_latched"] = "1"
+            self._save_state(self._state_key("controller"), json.dumps(snapshot),
+                             durable=latched and not self._latch_synced)
+            self._latch_synced = latched
 
-    def _load_controller(self) -> tuple[dict[str, str] | None, bool]:
-        """The saved state of the controller, None if there is none, and whether it was
-        readable: if not, a cold latch may have been in it. That is also so if there is
-        none because it was lost (Runtime.saved_state_lost). Values that are not text are
-        left out, so the controller uses its defaults for them."""
+    def _load_controller(self) -> tuple[dict[str, str] | None, str | None]:
+        """The saved state of the controller, None if there is none, and why it could not
+        be read, None if it could: if not, a cold latch may have been in it. That is also
+        so if there is none because it was lost (Runtime.saved_state_lost). Values that are
+        not text are left out, so the controller uses its defaults for them."""
         try:
             text = self._rt.store.get_state(self._state_key("controller"))
-            if text is None:
-                return None, not self._rt.saved_state_lost
+        except Exception as exc:
+            return None, f"database error: {exc}"
+        if text is None:
+            lost = self._rt.saved_state_lost
+            return None, "the database was lost or could not be opened" if lost else None
+        try:
             saved = {k: v for k, v in json.loads(text).items() if isinstance(v, str)}
-        except Exception as exc:  # the database, or nonsense in it
-            log.debug("%s: controller state: %r", self.name, exc)
-            return None, False
-        return saved, saved.get("cold_latched") in ("0", "1")
+        except Exception as exc:
+            return None, f"damaged content: {exc}"
+        if saved.get("cold_latched") not in ("0", "1"):
+            return saved, "damaged content: no valid cold_latched"
+        return saved, None
 
     def state_lost(self) -> None:
         super().state_lost()
         self._latch_synced = self._refused_saved = False
+        self._latch_clear_at = None
         self._cold_saved = math.inf
 
     def adopt_saved(self) -> None:
@@ -803,15 +828,17 @@ class BatteryMonitor(DeviceMonitor):
                 self.controller.refuse_limits()
         if self.controller is not None:
             self.controller.note_cold(coldest)
-            saved, readable = self._load_controller()
-            if not readable:
+            saved, fault = self._load_controller()
+            if fault is not None:
+                self._warn_controller_unreadable(fault)
+                self.controller.note_cold(-math.inf)
+            if not self._saved_limits()[1]:
                 self.controller.note_cold(-math.inf)
             if saved is not None:
                 if saved.get("mode") != self.mode.value:  # changed since: a new band
                     saved.pop("storage_on", None)
                 self.controller.adopt(saved)
-        self._save_controller()
-        self._save_limits()
+        self._save_cold_state()
 
     def _load_cold_seen(self) -> float:
         """What _save_cold_seen saved in an earlier run; inf if nothing. A value that makes
@@ -848,7 +875,7 @@ class BatteryMonitor(DeviceMonitor):
         if self._cold_saved == math.inf or self._state_key("controller") not in self._saved_state:
             return
         with self.stages.stage("persist cold limits"):
-            if self._saved_limits() is not None:
+            if self._saved_limits()[0] is not None:
                 self._save_state(self._state_key("cold_seen"), ENDED)
                 self._cold_saved = math.inf
 
@@ -886,8 +913,10 @@ class BatteryMonitor(DeviceMonitor):
         if forgotten != self._limits_forgotten:
             return  # changed since: these may be the old ones
         # by way of the saved ones, so that a change since then is noticed
-        saved = self._saved_limits()
+        saved, usable = self._saved_limits()
         self._start_control(limits if saved is None else saved, limits_saved=saved is not None)
+        if not usable:  # whether they have changed, and a cell was cold by them, is not known
+            self.controller.note_cold(-math.inf)
         self.controller.set_limits(limits)
         self.limits, self.limits_refused = limits, None
         self._limits_at = self._rt.mono()
@@ -906,28 +935,37 @@ class BatteryMonitor(DeviceMonitor):
         self._save_limits()  # at once: a restart must not forget it
 
     def _start_control(self, limits: ColdLimits, limits_saved: bool) -> None:
-        saved, readable = self._load_controller()
+        saved, fault = self._load_controller()
         controller = ChargeController(
             self.control, limits, saved=saved, limits_saved=limits_saved)
         controller.set_charging(self.charging)  # before its first step
         controller.note_cold(self._coldest_before)
-        if not readable:
+        if fault is not None:
             controller.note_cold(-math.inf)  # sets the cold latch
-            log.warning("%s: the saved controller state could not be read; charging is held "
-                        "until the battery is seen warm (%.1f C or more)", self.name,
-                        limits.recover_c)
+            self._warn_controller_unreadable(fault)
         self.limits, self.controller = limits, controller
 
-    def _saved_limits(self) -> ColdLimits | None:
+    def _warn_controller_unreadable(self, fault: str) -> None:
+        log.warning("%s: the saved controller state could not be read (%s); charging is held "
+                    "until the battery is seen warm (at its recover temperature or above)",
+                    self.name, fault)
+
+    def _saved_limits(self) -> tuple[ColdLimits | None, bool]:
+        """The saved limits, None if there are none that can be used, and False if there
+        may be some that cannot: then a cell counts as having been cold."""
         try:
-            saved = self._load_state(self._state_key("limits"))
-            if saved is None:
-                return None
+            text = self._rt.store.get_state(self._state_key("limits"))
+            if text is None:
+                return None, True
+            saved = json.loads(text)
             return check_cold_limits(ColdLimits(
-                trip_c=float(saved["trip_c"]), recover_c=float(saved["recover_c"])))
+                trip_c=float(saved["trip_c"]), recover_c=float(saved["recover_c"]))), True
         except Exception as exc:  # the database, or nonsense in it
-            log.warning("%s: the saved cold limits cannot be used: %r", self.name, exc)
-            return None
+            if not self._limits_warned:  # this is tried at every poll
+                log.warning("%s: the saved cold limits cannot be used, so charging is held "
+                            "until the battery is seen warm: %r", self.name, exc)
+                self._limits_warned = True
+            return None, False
 
     def _use_saved_limits(self) -> None:
         """After a restart, when the limits cannot be read: control with those read
@@ -936,7 +974,7 @@ class BatteryMonitor(DeviceMonitor):
         has reported some that were refused, in this run or before it."""
         if self.limits_refused is not None:
             return
-        limits = self._saved_limits()
+        limits, _ = self._saved_limits()
         if limits is None:
             return
         self._start_control(limits, limits_saved=True)
@@ -946,7 +984,10 @@ class BatteryMonitor(DeviceMonitor):
     def _save_limits(self) -> None:
         """Save the limits for _use_saved_limits, if they are fresh from the battery, or
         else that they are refused. That is written when it begins, not again when the
-        refused values change, and ends when limits are accepted.
+        refused values change, and ends when limits are accepted. Accepted ones are synced
+        to the disk, as the latch is: with older ones the next run could end it too early.
+        That is once in a run and when they change. Not before the latch, see
+        _save_cold_state; if that could not be saved, they wait as well.
         Called at every poll, so that a failed write is tried again."""
         with self.stages.stage("persist cold limits"):
             refused = self.limits_refused
@@ -956,7 +997,10 @@ class BatteryMonitor(DeviceMonitor):
                                      self._limits_text(refused), durable=True)
                     self._refused_saved = True
             elif self._limits_at is not None:
-                self._save_state(self._state_key("limits"), self._limits_text(self.limits))
+                if self.controller.cold_latched and not self._latch_synced:
+                    return
+                self._save_state(self._state_key("limits"), self._limits_text(self.limits),
+                                 durable=True)
                 if self._refused_saved:
                     self._save_state(self._state_key("limits_refused"), ENDED)
                     self._refused_saved = False
@@ -1197,14 +1241,14 @@ class BatteryMonitor(DeviceMonitor):
         async with self.exclusive():
             if self.limits is not None and self._limits_at is None:
                 await self._shutdown_limits()
-                self._save_limits()
+                self._save_cold_state()
             new = await self._read_battery()
             with self.stages.stage("store"):
                 if new is not None:
                     self._rt.store.add_battery(self.name, new)
             with self.stages.stage("shutdown command"):
                 await self._shutdown_command()
-            self._save_controller()  # it may have found a cold cell
+            self._save_cold_state(stopping=True)  # it may have found a cold cell
 
     async def _shutdown_limits(self) -> None:
         """Read limits that are in doubt or too old for "charge on". Without them only a
@@ -1235,7 +1279,7 @@ class BatteryMonitor(DeviceMonitor):
         # as before an "on" in a poll; limits in doubt have been tried already
         if self._limits_at is not None and not self._limits_young():
             await self._shutdown_limits()
-            self._save_limits()
+            self._save_cold_state()
         await self._shutdown_charge_on()
 
     async def _shutdown_charge_on(self) -> None:
