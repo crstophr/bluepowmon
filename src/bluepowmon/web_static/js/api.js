@@ -100,11 +100,6 @@ export function serviceNow() {
   return (service.time + since(service.at)) / 1000;
 }
 
-function covers(catalogue, status) {
-  const known = catalogue?.devices.map((d) => d.name).sort().join();
-  return known === Object.keys(status.devices).sort().join();
-}
-
 /**
  * How old the last reading of a device is at this moment, in seconds or null, going by
  * the state of connect(). `stale`: too old to count as the present. `old`: that, or
@@ -156,8 +151,8 @@ export function connect(changed) {
     try {
       const status = await send("/api/status", options);
       let { catalogue } = state;
-      // after an interruption it may be another version, or have another config file
-      if (failures || !covers(catalogue, status)) {
+      // after a restart it may be another version, or have another config file
+      if (catalogue?.run_id !== status.run_id) {
         catalogue = await send("/api/catalogue", options);
       }
       failures = 0;

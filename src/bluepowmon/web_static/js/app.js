@@ -73,7 +73,7 @@ function App() {
       <div role="status">${state?.lost && html`<${Lost} state=${state} />`}</div>
       <h1>${screen.title}</h1>
       ${state?.status
-        ? html`<${Screen} key=${screen.id} view=${screen.view} path=${path} ...${state}
+        ? html`<${Screen} key=${screen.id + state.catalogue?.run_id} view=${screen.view} path=${path} ...${state}
             change=${{ ...change, version }} forget=${forget}
             refresh=${(name) => connection.current.refresh(name)} />`
         : html`<p class="notice">Loading…</p>`}
@@ -101,7 +101,8 @@ function Lost({ state }) {
       ${state.status && ` The values below are from ${localTime(state.askedAt.wall)}.`}</p>`;
 }
 
-/** A fault in one screen leaves the menu usable. */
+/** A fault in one screen leaves the menu usable. Its key above makes it new after a restart
+ *  of the service, as what it has loaded may be out of date. */
 function Screen({ view, ...state }) {
   const [error] = useErrorBoundary((e) => console.error(e));
   return error

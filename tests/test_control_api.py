@@ -727,6 +727,17 @@ async def test_status(rig):
     assert not {"details", "registers"} & (house["reading"].keys() | dcdc["reading"].keys())
 
 
+async def test_each_start_of_the_service_has_an_id(rig):
+    """By which a client sees that what the catalogue said may have changed."""
+    run = rig.api.status()["run_id"]
+    assert isinstance(run, str) and len(run) == 8
+    rig.clock.advance(3600)
+    await rig.poll()
+    assert rig.api.status()["run_id"] == rig.api.catalogue()["run_id"] == run
+    again = ControlApi(rig.svc, rig.store, rig.path)
+    assert again.status()["run_id"] == again.catalogue()["run_id"] != run
+
+
 async def test_status_says_from_which_age_on_a_reading_is_stale(rig):
     limit = rig.api.status()["stale_after_s"]
     assert limit == control_api.READING_MAX_AGE_S

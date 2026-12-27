@@ -325,6 +325,7 @@ class ControlApi:
         self._mono = mono
         self._sleep = sleep
         self._proposal_s = proposal_s
+        self._run_id = secrets.token_hex(4)  # says nothing but "another start"
         self._proposals: dict[str, _Proposal] = {}  # by id, oldest first
         self._applied: deque[float] = deque()  # monotonic times of the last changes
         self._applying = 0  # to a device, not yet known whether they count
@@ -440,10 +441,11 @@ class ControlApi:
 
     def catalogue(self) -> dict:
         """What there is: every device with what it captures and what can be set, and
-        the options of the service. No present values; no device is asked."""
+        the options of the service. No present values; no device is asked. It holds for
+        as long as ``status`` gives the same ``run_id``."""
         with self._errors():
             return self._clean({
-                "version": importlib.metadata.version("bluepowmon"),
+                "run_id": self._run_id, "version": importlib.metadata.version("bluepowmon"),
                 "devices": [self._declared(m) for m in self._service.devices.values()],
                 "service_options": [s.describe() for s in service_settings()]})
 
@@ -466,10 +468,12 @@ class ControlApi:
         ``values`` has the declared fields of the last reading by key; a field
         without a value is left out. ``stale`` says that reading is too old to count
         as the present, and then there is no ``estimate``. That is once it is older than
-        ``stale_after_s``, for a client that shows a status for some time."""
+        ``stale_after_s``, for a client that shows a status for some time. ``run_id`` is
+        a random text, another one after each start of the service."""
         with self._errors():
             return self._clean({
-                "time": _iso(self._wall()), "stale_after_s": READING_MAX_AGE_S,
+                "time": _iso(self._wall()), "run_id": self._run_id,
+                "stale_after_s": READING_MAX_AGE_S,
                 "devices": {name: self._device_status(self._monitor(name), state)
                             for name, state in self._service.snapshot().items()}})
 

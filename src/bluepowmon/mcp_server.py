@@ -95,7 +95,8 @@ def build_server(api: ControlApi) -> MCPServer:
           "and its reason, the mode, active alerts, and whether device writes are allowed. "
           "Lists the device names that the other tools take. Battery current is in A, positive "
           "= charging, negative = discharging. A battery's estimate is a rough time to full or "
-          "time left in hours, null when it cannot be said.")
+          "time left in hours, null when it cannot be said. run_id changes when the service has "
+          "been restarted; proposals made before that are lost.")
     async def get_status() -> str:
         return await _answer(api.status)
 
