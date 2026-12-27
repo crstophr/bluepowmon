@@ -18,6 +18,7 @@ from enum import Enum
 from operator import ge, gt, le, lt
 
 from bluepowmon.controller import TEMP_RANGE_C, Decision, Mode
+from bluepowmon.drivers import COLD_TRIP_RANGE_C
 from bluepowmon.readings import (
     BatteryReading,
     ChargerReading,
@@ -488,10 +489,18 @@ def rules_for(rules: Sequence[Rule], opted_in: Collection[str]) -> list[Rule]:
     return [r for r in rules if r.key not in OPTIONAL_RULES or r.key in opted_in]
 
 
-_EVENT_TIERS: dict[str, Tier] = {"calibration_timeout": Tier.WARNING}
+_EVENT_TIERS: dict[str, Tier] = {
+    "calibration_timeout": Tier.WARNING,
+    "cold_limit_unread": Tier.WARNING,
+}
 _EVENT_MESSAGES: dict[str, str] = {
     "calibration_timeout": (
         "Calibration charge stopped: battery did not reach full in the time allowed"
+    ),
+    "cold_limit_unread": (
+        "Charging waits: the changed charge low-temperature limit could not be read back "
+        "from the battery yet. It is switched on once that works, or once the cells are "
+        f"at {COLD_TRIP_RANGE_C[1]:g} C"
     ),
 }
 _NOTE_KEYS = ("expected_cold_charge", "expected_over_voltage")

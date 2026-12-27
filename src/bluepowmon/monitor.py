@@ -31,7 +31,6 @@ from bluepowmon.alerts import (
 from bluepowmon.config import Device, PollConfig
 from bluepowmon.controller import TEMP_RANGE_C, ChargeController, Command, Decision, Mode
 from bluepowmon.drivers import (
-    COLD_TRIP_RANGE_C,
     BatteryDriver,
     ChargerDriver,
     Driver,
@@ -62,6 +61,7 @@ POLL_CALLS = 4
 # The longest operation (DeviceMonitor.operation): read, write, wait, read back.
 OP_DRIVER_CALLS = 3
 OP_SETTLE_S = 3.0
+OP_MARGIN_S = 10.0  # for what it does besides; Runtime.operation_s ends one that takes longer
 OP_WAIT_S = 60.0  # an operation that has not got its turn by then is refused
 # Charging option "off" returns to "auto" at low_soc or this, whichever is higher.
 CHARGING_OFF_MIN_SOC = 20
@@ -85,6 +85,10 @@ UNKNOWN_LIMITS = ColdLimits(trip_c=math.nan, recover_c=math.nan)
 
 class DeviceBusy(Exception):
     """An operation did not get the device; nothing was sent."""
+
+
+class OperationTimeout(Exception):
+    """An operation took too long and was ended. What it sent may have taken effect."""
 
 
 def _discard_result(task: asyncio.Future) -> None:
@@ -143,6 +147,11 @@ class Runtime:
     # set when the service is stopping: no operation starts any more
     stop: asyncio.Event = field(default_factory=asyncio.Event)
 
+    @property
+    def operation_s(self) -> float:
+        """Longest time that an operation can hold a device and the radio."""
+        return OP_DRIVER_CALLS * self.driver_timeout_s + OP_SETTLE_S + OP_MARGIN_S
+
 
 class DeviceMonitor(ABC):
     allow_writes: bool  # whether anything at all may be written to the device
@@ -163,6 +172,7 @@ class DeviceMonitor(ABC):
         # through operation()
         self.lock = asyncio.Lock()
         self._operating = False  # an operation holds the device or waits for it
+        self._operation_ends: float | None = None  # event loop time; one holds the device
         self.wake = asyncio.Event()  # set it to have the device polled now
         self._poll_waiters: list[asyncio.Future[bool]] = []  # answered by the next poll
         self._good_reads = 0
@@ -222,7 +232,9 @@ class DeviceMonitor(ABC):
         """exclusive() for work from outside, of at most OP_DRIVER_CALLS driver
         calls (made with ``call``) and OP_SETTLE_S of waiting. DeviceBusy if there is
         another operation already, no turn came within OP_WAIT_S, or the service is
-        stopping: then the batteries need the radio."""
+        stopping: then the batteries need the radio. OperationTimeout when the work
+        takes longer than Runtime.operation_s: nothing may keep a battery from being
+        made safe at shutdown."""
         if self._stopping:
             raise DeviceBusy(f"{self.name}: the service is stopping")
         if self._operating:
@@ -238,12 +250,30 @@ class DeviceMonitor(ABC):
                         f"{self.name} was not free within {OP_WAIT_S:g} s") from None
                 if self._stopping:
                     raise DeviceBusy(f"{self.name}: the service is stopping")
-                yield
+                limit_s = self._rt.operation_s
+                try:
+                    async with asyncio.timeout(limit_s) as limit:
+                        self._operation_ends = limit.when()
+                        yield
+                except TimeoutError as exc:
+                    if not limit.expired():
+                        raise  # the work's own
+                    raise OperationTimeout(
+                        f"{self.name}: the operation took longer than {limit_s:g} s and "
+                        "was ended") from exc
         finally:
             self._operating = False
+            self._operation_ends = None
 
     async def call(self, awaitable: Awaitable[T]) -> T:
-        """A driver call within operation(), with the usual time limit."""
+        """A driver call within operation(), with the usual time limit. DriverError
+        without starting it if the operation's own limit could cut it off."""
+        ends = self._operation_ends
+        if ends is not None and (ends - asyncio.get_running_loop().time()
+                                 < self._rt.driver_timeout_s + OP_MARGIN_S / 2):
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()  # never started
+            raise DriverError("not sent: too late within the operation")
         return await self._bounded(awaitable)
 
     async def request_poll(self, timeout_s: float = 100.0) -> bool:
@@ -524,7 +554,10 @@ class BatteryMonitor(DeviceMonitor):
         self._limits_failed_at: float | None = None  # last failed daily re-read
         self.controller: ChargeController | None = None
         self._new = False  # the latest reading was obtained in this poll
-        self._prev: tuple[BatteryReading, float] | None = None
+        # cell temperatures with their times: the last one, and as far back as one
+        # that is TEMP_RISE_WINDOW_S[0] older
+        self._temps: list[tuple[float | None, float]] = []
+        self._limits_forgotten = 0  # how often
         self._pre_command = False  # last reading predates a successful send
         self.decision: Decision | None = None  # last real controller decision
         self._awaiting: bool | None = None  # Charge MOS state sent, not yet reported
@@ -608,13 +641,15 @@ class BatteryMonitor(DeviceMonitor):
             self._post(await self._copy_settings())
 
     async def _read_battery(self) -> BatteryReading | None:
-        before = None if self.reading is None else (self.reading, self.reading_at)
         r = await self._read()
         self._new = r is not None
         if r is None:
             return None
-        if before is not None:
-            self._prev = before
+        assert self.reading_at is not None
+        self._temps.append((r.cell_temp_c, self.reading_at))
+        while len(self._temps) > 2 and (
+                self.reading_at - self._temps[1][1] >= TEMP_RISE_WINDOW_S[0]):
+            del self._temps[0]
         self._pre_command = False
         if self._max_full_ah is None or r.full_ah > self._max_full_ah:
             self._max_full_ah = r.full_ah
@@ -649,15 +684,18 @@ class BatteryMonitor(DeviceMonitor):
     # --- cold limits ----------------------------------------------------------
 
     async def _read_limits(self) -> None:
+        forgotten = self._limits_forgotten
         try:
-            self.limits = check_cold_limits(
-                await self._bounded(self.driver.read_cold_limits()))
+            limits = check_cold_limits(await self._bounded(self.driver.read_cold_limits()))
         except DriverError as exc:
             log.warning("%s cold limits not read yet: %s", self.name, exc)
             return
         except Exception:
             log.exception("%s cold limits read failed", self.name)
             return
+        if forgotten != self._limits_forgotten:
+            return  # changed since: these may be the old ones
+        self.limits = limits
         self._limits_at = self._rt.mono()
         log.info("%s cold limits: trip %.1f C, recover %.1f C", self.name,
                  self.limits.trip_c, self.limits.recover_c)
@@ -668,17 +706,13 @@ class BatteryMonitor(DeviceMonitor):
 
     def forget_cold_limits(self) -> None:
         """The battery's limits were changed: read them again at the next poll. Call
-        this inside the operation that writes them, so that no poll comes between.
-        The old ones stay in force until then, but see _on_allowed."""
+        this inside the operation that writes them, before the write, so that no poll
+        comes between. The old ones stay in force until then, but may be too low: see
+        ChargeController.doubt_limits."""
         self._limits_at = self._limits_failed_at = None
-
-    def _on_allowed(self) -> bool:
-        """While changed limits have not been read again, the old ones may be too
-        low: "on" then needs a cell at or above the highest limit there can be."""
-        if self._limits_at is not None:
-            return True
-        t = None if self.reading is None else self.reading.cell_temp_c
-        return t is not None and t >= COLD_TRIP_RANGE_C[1]
+        self._limits_forgotten += 1
+        if self.controller is not None:
+            self.controller.doubt_limits()
 
     def _limits_refresh_due(self) -> bool:
         if self._limits_at is None:  # forgotten: every poll until it works
@@ -693,6 +727,7 @@ class BatteryMonitor(DeviceMonitor):
         is merely unreachable must not raise internal_error. A failed read keeps
         the old limits and is tried again LIMITS_RETRY_S later, after a change at
         the next poll."""
+        forgotten = self._limits_forgotten
         try:
             new = check_cold_limits(await self._bounded(self.driver.read_cold_limits()))
         except DriverError as exc:
@@ -704,12 +739,13 @@ class BatteryMonitor(DeviceMonitor):
             self._limits_failed_at = self._rt.mono()
             log.exception("%s cold limits re-read failed, keeping the old ones", self.name)
             return
+        if forgotten != self._limits_forgotten:
+            return  # changed since: these may be the old ones
         self._limits_at = self._rt.mono()
         self._limits_failed_at = None
-        if new == self.limits:
-            return
-        log.info("%s cold limits changed: trip %.1f C, recover %.1f C", self.name,
-                 new.trip_c, new.recover_c)
+        if new != self.limits:
+            log.info("%s cold limits changed: trip %.1f C, recover %.1f C", self.name,
+                     new.trip_c, new.recover_c)
         self.limits = new
         if self.controller is not None:
             self.controller.set_limits(new)
@@ -744,8 +780,6 @@ class BatteryMonitor(DeviceMonitor):
             self.controller.confirm_sent(self._rt.mono(), d.command, ok=False)
             return d  # write_failed is masked for dry runs in _context
         try:
-            if on and not self._on_allowed():
-                raise DriverError("cold limits were changed and not read again yet")
             await self._bounded(self.driver.set_charge_mos(on))
         except WriteRejected as exc:
             # the battery got it and said no: that uses up an attempt
@@ -799,21 +833,21 @@ class BatteryMonitor(DeviceMonitor):
             return None
 
     def _temp_rise_per_min(self, mono: float) -> float | None:
-        """Cell temperature change per minute between the last two readings; None
-        when the latest is stale, the gap is outside TEMP_RISE_WINDOW_S, or either
-        temperature is implausible."""
+        """Cell temperature change per minute since the newest reading that is at
+        least TEMP_RISE_WINDOW_S[0] older than the latest (polls on request come at any
+        distance); None when the latest is stale, that gap is outside
+        TEMP_RISE_WINDOW_S, or either temperature is implausible."""
         if not self._new:  # a rate is evidence only once, from the poll that made it
             return None
-        if self._prev is None or self.reading is None or self.reading_at is None:
+        if len(self._temps) < 2:
             return None
-        if mono - self.reading_at > self.control.temp_max_age_s:
+        (prev_t, prev_at), (now_t, now_at) = self._temps[0], self._temps[-1]
+        if mono - now_at > self.control.temp_max_age_s:
             return None
-        prev, at = self._prev
-        gap = self.reading_at - at
+        gap = now_at - prev_at
         lo, hi = TEMP_RISE_WINDOW_S
         if not lo <= gap <= hi:
             return None
-        now_t, prev_t = self.reading.cell_temp_c, prev.cell_temp_c
         lo_t, hi_t = TEMP_RANGE_C
         if now_t is None or prev_t is None:
             return None
@@ -828,13 +862,24 @@ class BatteryMonitor(DeviceMonitor):
         on if warm (honours allow_writes)."""
         async with self.exclusive():
             if self.limits is not None and self._limits_at is None:
-                await self._refresh_limits()  # changed since the last poll
+                await self._shutdown_limits()
             new = await self._read_battery()
             with self.stages.stage("store"):
                 if new is not None:
                     self._rt.store.add_battery(self.name, new)
             with self.stages.stage("shutdown command"):
                 await self._shutdown_command()
+
+    async def _shutdown_limits(self) -> None:
+        """Limits changed since the last poll: without them only a cell at the
+        highest possible limit may be charged, so try as often as "charge on"."""
+        for attempt in range(1, SHUTDOWN_WRITE_ATTEMPTS + 1):
+            await self._refresh_limits()
+            if self._limits_at is not None:
+                return
+            if attempt < SHUTDOWN_WRITE_ATTEMPTS:
+                await self._rt.sleep(SHUTDOWN_RETRY_S)
+        log.warning("%s shutdown: the changed cold limits cannot be read", self.name)
 
     async def _shutdown_command(self) -> None:
         if self.controller is None:
@@ -847,10 +892,7 @@ class BatteryMonitor(DeviceMonitor):
         cmd = self.controller.shutdown_command(reading, self.age(self._rt.mono()))
         if cmd is not Command.CHARGE_ON:
             return
-        if not self._on_allowed():
-            log.warning("%s shutdown: CHARGE_ON not sent: the cold limits were changed and "
-                        "cannot be read", self.name)
-        elif self.control.allow_writes:
+        if self.control.allow_writes:
             await self._shutdown_charge_on()
         else:
             log.info("%s shutdown: would send CHARGE_ON (allow_writes = false)", self.name)

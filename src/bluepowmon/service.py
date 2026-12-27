@@ -29,8 +29,6 @@ from bluepowmon.delivery import Delivery
 from bluepowmon.drivers import BatteryDriver, ChargerDriver, Driver
 from bluepowmon.monitor import (
     DRIVER_TIMEOUT_S,
-    OP_DRIVER_CALLS,
-    OP_SETTLE_S,
     POLL_CALLS,
     BatteryMonitor,
     ChargerMonitor,
@@ -72,7 +70,6 @@ INTERNAL_ERROR_KEY = "internal_error"
 HEARTBEAT_S = 30
 EXTEND_S = 180
 STALL_MARGIN_S = 60
-OP_END_MARGIN_S = 10  # at shutdown, for what an operation does besides driver calls
 DELIVERY_END_S = 60  # at shutdown, for the delivery round in progress and for the last one
 
 SERVICE = "service"  # target of the options that belong to no device
@@ -432,12 +429,8 @@ class Service:
         turns = math.ceil(len(self.devices) / self.config.poll.max_parallel)
         shared = max(Counter(m.device.config.address.upper() for m in monitors).values(),
                      default=1)
-        turn_s = POLL_CALLS * self._rt.driver_timeout_s + self._operation_s()
+        turn_s = POLL_CALLS * self._rt.driver_timeout_s + self._rt.operation_s
         return self.config.poll.interval_s + turns * shared * turn_s + STALL_MARGIN_S
-
-    def _operation_s(self) -> float:
-        """The longest operation once it has the device."""
-        return OP_DRIVER_CALLS * self._rt.driver_timeout_s + OP_SETTLE_S
 
     def _any_stalled(self) -> bool:
         """A device loop or the delivery loop that has ended or got stuck, which
@@ -507,8 +500,7 @@ class Service:
         """Wait for them, but never cancel one: it may be writing to a device."""
         if not self._operations:
             return
-        _, running = await asyncio.wait(
-            self._operations, timeout=self._operation_s() + OP_END_MARGIN_S)
+        _, running = await asyncio.wait(self._operations, timeout=self._rt.operation_s)
         if running:
             log.error("%d operation(s) did not end; stopping without them", len(running))
 

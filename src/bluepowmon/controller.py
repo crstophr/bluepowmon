@@ -8,7 +8,9 @@ Rules, in priority order (spec section 6):
 1. No reading, or one older than temp_max_age_s: do nothing, no opinion.
 2. Work out the wanted state (mode, storage band, discharge guard, calibration;
    the charging option "on" or "off" replaces all of these but the guard).
-3. Cold rule: never send "on" while the cell is cold, recovering, or unknown.
+3. Cold rule: never send "on" while the cell is cold, recovering, or unknown. While
+   changed limits have not been read back (doubt_limits), the highest trip a battery
+   can have counts as well.
 4. Battery reports charge off with a charge-blocking protection flag: it is
    protecting itself.
 5. Reported state already matches: nothing to send.
@@ -28,6 +30,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from bluepowmon.config import ControlConfig
+from bluepowmon.drivers import COLD_TRIP_RANGE_C
 from bluepowmon.readings import BatteryReading, ColdLimits, blocks_charge, classify_flag
 
 MIN_PLAUSIBLE_WALL = 1_700_000_000.0  # earlier than this, the clock is not set
@@ -72,8 +75,22 @@ _UNSET = object()  # "no mode seen yet", distinct from mode None
 class ChargeController:
     def set_limits(self, limits: ColdLimits) -> None:
         """Use new cold limits from the next step. The cold latch is left as it is:
-        it clears only by the normal rule (temperature reaching the recover value)."""
+        it clears only by the normal rule (temperature reaching the recover value).
+        Ends doubt_limits: the send attempts start afresh, and a cell that was below
+        the new trip in the meantime counts as cold."""
         self._limits = limits
+        if self._doubted:
+            self._doubted = False
+            if self._coldest_in_doubt < limits.trip_c:
+                self._cold_latched = True
+            self._reset_attempts()
+
+    def doubt_limits(self) -> None:
+        """The battery's limits were changed and the new ones are not known. Until
+        set_limits, "on" also needs a cell at or above the highest trip there can be."""
+        self._doubted = True
+        self._doubt_reported = False
+        self._coldest_in_doubt = math.inf
 
     def reconfigure(self, cfg: ControlConfig) -> None:
         """Use a new config from the next step. Attempts, latches and the band
@@ -97,6 +114,9 @@ class ChargeController:
         self._cfg = cfg
         self._limits = limits
         self._charging = "auto"
+        self._doubted = False  # see doubt_limits
+        self._doubt_reported = False
+        self._coldest_in_doubt = math.inf
         # persisted across restarts (see snapshot)
         self._storage_on: bool | None = None  # band memory: last wanted state in storage
         self._cold_latched = False
@@ -165,14 +185,20 @@ class ChargeController:
     def _fresh(self, reading: BatteryReading | None, age: float | None) -> bool:
         return reading is not None and age is not None and age <= self._cfg.temp_max_age_s
 
-    def _cold_blocks(self, reading: BatteryReading) -> bool:
+    def _known_cold(self, reading: BatteryReading) -> bool:
         t = _cell_temp(reading)
         return t is None or t < self._limits.trip_c or self._cold_latched
+
+    def _cold_blocks(self, reading: BatteryReading) -> bool:
+        if self._known_cold(reading):
+            return True
+        return self._doubted and _cell_temp(reading) < COLD_TRIP_RANGE_C[1]
 
     def _update_cold_latch(self, reading: BatteryReading) -> None:
         t = _cell_temp(reading)
         if t is None:
             return
+        self._coldest_in_doubt = min(self._coldest_in_doubt, t)
         if t < self._limits.trip_c:
             self._cold_latched = True
         elif t >= self._limits.recover_c:
@@ -317,6 +343,9 @@ class ChargeController:
             # Nothing is being sent: an old undelivered streak says nothing now.
             self._undelivered_since = None
             self._write_undelivered = False
+            if not self._known_cold(r) and not self._doubt_reported:
+                self._doubt_reported = True
+                events.append("cold_limit_unread")
             return self._decision(Command.NONE, wanted, events, cold_blocked=True)
         # Rule 4: battery protecting itself (only flags that block charging count).
         if wanted and not r.charge_mos_on and any(blocks_charge(p) for p in r.protections):

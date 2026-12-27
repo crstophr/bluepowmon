@@ -189,6 +189,84 @@ async def test_call_has_the_driver_time_limit(fleet):
             await svc.devices["b"].call(asyncio.Event().wait())
 
 
+@pytest.fixture
+def short(monkeypatch):
+    """Real time limits so short that a test can wait for them: 0.7 s an operation."""
+    monkeypatch.setattr(monitor_module, "OP_SETTLE_S", 0.0)
+    monkeypatch.setattr(monitor_module, "OP_MARGIN_S", 0.1, raising=False)
+    build = Fleet.build
+
+    def with_limit(self):
+        svc = build(self)
+        svc._rt.driver_timeout_s = 0.2
+        return svc
+
+    monkeypatch.setattr(Fleet, "build", with_limit)
+
+
+async def test_a_hung_operation_is_ended_and_gives_everything_back(store, short):
+    fleet = Fleet(store, max_parallel=1)
+    fleet.battery("a")
+    fleet.battery("b")
+    svc = fleet.build()
+    async with asyncio.timeout(3):
+        with pytest.raises(monitor_module.OperationTimeout, match="b: .*took longer"):
+            async with svc.devices["b"].operation():
+                await asyncio.Event().wait()
+        for m in svc.devices.values():
+            async with m.operation():
+                pass
+
+
+async def test_the_operation_limit_cannot_cut_off_a_write(store, short):
+    fleet = Fleet(store)
+    fleet.battery("b")
+    m = fleet.build().devices["b"]
+    ends = []
+
+    async def call(seconds):
+        try:
+            await asyncio.sleep(seconds)
+            ends.append("done")
+        except asyncio.CancelledError:
+            ends.append("cut off")
+            raise
+
+    async with m.operation():  # the longest there is: every call nearly at its limit
+        for _ in range(3):
+            await m.call(call(0.17))
+    assert ends == ["done"] * 3
+    # one that dawdled elsewhere may not start a call that the limit could cut off
+    with pytest.raises(DriverError, match="too late"):
+        async with m.operation():
+            await asyncio.sleep(0.5)
+            await m.call(call(0))
+    await asyncio.sleep(0)
+    assert ends == ["done"] * 3
+
+
+@pytest.mark.parametrize("hung", ["b", "c"])
+async def test_a_hung_operation_does_not_keep_a_battery_from_being_made_safe(
+        store, short, hung):
+    fleet = Fleet(store, max_parallel=1)
+    b = fleet.battery("b", [bat(55, on=False)], seconds=0)
+    fleet.charger("c", seconds=0)
+
+    async def hang(m):
+        async with m.operation():
+            await asyncio.Event().wait()  # not a driver call, so nothing else limits it
+
+    async def body(svc, stop):
+        await fleet.vt.sleep(5)
+        svc.run_operation(hang(svc.devices[hung]))
+        await fleet.vt.sleep(1)
+        assert svc.devices[hung].lock.locked()
+
+    async with asyncio.timeout(10):
+        await running(fleet, body)
+    assert b.writes == [True] and b.closes == 1
+
+
 # --- request_poll ---------------------------------------------------------------------
 
 async def test_request_poll_says_whether_there_is_a_new_reading(fleet):
@@ -601,6 +679,124 @@ async def test_shutdown_right_after_a_change_uses_the_new_limits(fleet):
     assert b.writes == [] and svc.devices["b"].controller._limits.trip_c == 5.0
 
 
+@pytest.mark.parametrize(("failures", "limits", "writes"), [
+    (2, ColdLimits(0.0, 2.0), [True]),  # 5 C is warm enough for these
+    (2, ColdLimits(6.0, 8.0), []),
+    (99, ColdLimits(0.0, 2.0), [])])
+async def test_shutdown_tries_again_to_read_changed_limits(fleet, failures, limits, writes):
+    b = fleet.battery("b", [bat(55, on=False, temp=5.0)])
+    svc = fleet.build()
+
+    async def body():
+        await svc.poll_once()
+        b._limits, b._limit_failures = limits, b.limit_reads + failures
+        svc.devices["b"].forget_cold_limits()
+        before = b.limit_reads
+        await svc.shutdown()
+        assert b.limit_reads == before + 3
+
+    await fleet.vt.drive(body())
+    assert b.writes == writes
+
+
+async def test_waiting_for_changed_limits_is_reported_as_what_it_is(fleet, store):
+    b = fleet.battery("b", [bat(55, on=False, temp=5.0)], replace(STORAGE, mode="travel"))
+
+    async def body(svc, stop):
+        m = svc.devices["b"]
+        async with m.operation():
+            b._limit_failures = 1000
+            m.forget_cold_limits()
+        await fleet.vt.sleep(3000)
+        assert b.writes == []
+        found = {e["key"]: e for e in store.events(0, 1000)}
+        assert not {"charge_on_sent", "unrequested_mos_off", "write_undelivered",
+                    "write_failed", "no_charge_current"} & found.keys()
+        [note] = events(store, "cold_limit_unread")
+        assert note["device"] == "b" and "10 C" in note["message"]
+        assert svc.snapshot()["b"]["decision"].cold_blocked
+
+        # it answers again: "on" goes out in the first poll that can judge it
+        b._limit_failures = 0
+        since = b.limit_reads
+        while b.limit_reads == since:
+            await fleet.vt.sleep(1)
+        await fleet.vt.sleep(6)
+        assert b.writes == [True]
+        assert len(events(store, "charge_on_sent")) == 1
+
+    # limits first read before the operation: the first poll must not send
+    b._script._items.insert(0, bat(55, on=True, temp=5.0))
+    await running(fleet, body)
+
+
+async def test_sends_that_failed_before_the_re_read_do_not_delay_charging(fleet):
+    # the link is down for writes and limits: retries have slowed to one in 600 s
+    b = fleet.battery("b", [bat(55, on=False, temp=12.0)], replace(STORAGE, mode="travel"),
+                      write_failures=1000)
+
+    async def body(svc, stop):
+        m = svc.devices["b"]
+        await fleet.vt.sleep(20)
+        async with m.operation():
+            b._limit_failures = 1000
+            m.forget_cold_limits()
+        await fleet.vt.sleep(900)
+        assert m.decision.write_undelivered
+        b.writes.clear()
+        b._limit_failures = b._write_failures = 0
+        await fleet.vt.sleep(70)
+        assert b.writes == [True]
+
+    await running(fleet, body)
+
+
+async def test_a_dip_below_the_new_limit_counts_although_it_was_not_known_yet(fleet):
+    # raised to 5/7 C; 4 C while it could not be read, 6 C when it could: recovering
+    b = fleet.battery("b", [bat(55, on=False, temp=t) for t in (4.0, 6.0, 6.0, 7.0)])
+    svc = fleet.build()
+    m = svc.devices["b"]
+    svc.set_option("b", "mode", "travel")
+
+    async def body():
+        m.limits, m._limits_at = ColdLimits(0.0, 2.0), fleet.vt.now
+        m.controller = monitor_module.ChargeController(m.control, m.limits)
+        m.forget_cold_limits()
+        b._limits, b._limit_failures = ColdLimits(5.0, 7.0), 1
+        for writes in ([], [], [], [True]):
+            await m.poll()
+            assert b.writes == writes
+
+    await fleet.vt.drive(body())
+
+
+@pytest.mark.parametrize("answer", [1, 2])  # the first read, or the one after a change
+async def test_limits_read_while_they_are_being_forgotten_do_not_count(fleet, answer):
+    b = fleet.battery("b", [bat(55, on=False, temp=3.0)], replace(STORAGE, mode="travel"))
+    m = fleet.build().devices["b"]
+    b._script._items.insert(0, bat(55, on=True, temp=3.0))
+    read = b.read_cold_limits
+
+    async def read_cold_limits():
+        old = await read()
+        if b.limit_reads == answer:
+            m.forget_cold_limits()  # changed after this answer
+            b._limits = ColdLimits(5.0, 7.0)
+        return old
+
+    b.read_cold_limits = read_cold_limits
+
+    async def body():
+        await m.poll()
+        if answer == 2:
+            m.forget_cold_limits()
+        for _ in range(3):
+            await m.poll()
+
+    await fleet.vt.drive(body())
+    assert b.writes == [] and m.limits == ColdLimits(5.0, 7.0)
+
+
 # --- alerts and events ----------------------------------------------------------------
 
 async def test_no_alert_when_discharge_was_switched_off_on_purpose(fleet):
@@ -619,6 +815,30 @@ async def test_no_alert_when_discharge_was_switched_off_on_purpose(fleet):
         assert len(fleet.raised("unrequested_mos_off")) == 1
 
     await running(fleet, body)
+
+
+@pytest.mark.parametrize("every", [None, 5, 20, 29])
+@pytest.mark.parametrize(("per_minute", "raised"), [(2.0, 1), (0.5, 0)])
+async def test_polls_on_request_do_not_hide_a_rising_temperature(
+        store, every, per_minute, raised):
+    class Warming(slow(FakeBattery)):
+        async def read(self):
+            r = await super().read()
+            return replace(r, cell_temp_c=20 + per_minute * (self.traffic.vt.now - 1000) / 60)
+
+    fleet = Fleet(store)
+    fleet.battery("b")
+    fleet.drivers["b"] = b = Warming([bat()])
+    b.traffic, b.address, b.seconds = fleet.traffic, "b", 1.0
+
+    async def body(svc, stop):
+        for _ in range(600 // (every or 600)):
+            await fleet.vt.sleep(every or 600)
+            if every:
+                await svc.devices["b"].request_poll()
+
+    await running(fleet, body)
+    assert len(fleet.raised("temp_rising")) == raised
 
 
 async def test_events_are_stored_once_although_delivery_is_retried(store, monkeypatch):
@@ -729,8 +949,9 @@ async def test_shutdown_waits_for_a_charger_operation_and_its_record(fleet):
 async def test_shutdown_does_not_wait_for_ever_and_cancels_no_operation(fleet, monkeypatch):
     b = fleet.battery("b", [bat(55, on=False)])
     svc = fleet.build()
-    monkeypatch.setattr("bluepowmon.service.OP_END_MARGIN_S", 0.02)
-    monkeypatch.setattr(svc, "_operation_s", lambda: 0.0)
+    monkeypatch.setattr(monitor_module, "OP_DRIVER_CALLS", 0)
+    monkeypatch.setattr(monitor_module, "OP_SETTLE_S", 0.0)
+    monkeypatch.setattr(monitor_module, "OP_MARGIN_S", 0.02, raising=False)
     task = svc.run_operation(asyncio.Event().wait())
     await fleet.vt.drive(svc.poll_once())
     async with asyncio.timeout(5):
@@ -837,4 +1058,4 @@ async def test_stall_limit_holds_with_an_operation_ahead_of_every_poll(
     svc = await running(fleet, body, shutdown=False)
     assert len(operations) > 20 and "not running" not in caplog.text
     turns = {1: 5, 2: 3}[max_parallel]
-    assert svc.stall_after_s() == 60 + turns * (4 * 45 + 3 * 45 + 3) + 60
+    assert svc.stall_after_s() == 60 + turns * (4 * 45 + 3 * 45 + 3 + 10) + 60
