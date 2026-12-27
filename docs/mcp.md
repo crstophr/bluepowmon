@@ -165,8 +165,8 @@ Options belong to bluepowmon, not to a device. They do not need `allow_writes`, 
 | each battery | `mode` | storage, travel |
 | each battery | `charging` | auto, on, off |
 | each battery | `low_soc`, `high_soc` | 0 to 100 %, low below high |
-| each battery | `calibration_days` | 0 or more, 0 = never |
-| each battery | `calibration_max_hours` | 0 or more, 0 = no limit |
+| each battery | `calibration_days` | 0 or more, 0 = never. Default 120 |
+| each battery | `calibration_max_hours` | 0 or more, 0 = no limit. Time too cold to charge does not count |
 | each battery | `shore_power_in_storage` | on, off |
 | each battery and charger | `alert.<name>` | A limit for one of its alerts, such as `alert.soc_low` |
 

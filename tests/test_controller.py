@@ -25,8 +25,8 @@ def ctl(saved=None, **cfg):
     return ChargeController(ControlConfig(**cfg), LIMITS, saved)
 
 
-def step(c, mono, mode, r, age=5.0, wall=None):
-    return c.step(mono, WALL + mono if wall is None else wall, mode, r, age)
+def step(c, mono, mode, r, age=5.0, wall=None, clock_ok=True):
+    return c.step(mono, WALL + mono if wall is None else wall, mode, r, age, clock_ok=clock_ok)
 
 
 # --- wanted state -----------------------------------------------------------
@@ -775,80 +775,140 @@ def test_a_lingering_guard_waits_for_the_recover_temperature():
 
 # --- calibration ------------------------------------------------------------
 
-def test_calibration_starts_after_30_days_and_ends_at_100():
+CAL = 120 * DAY  # the default calibration_days
+
+
+def test_calibration_starts_after_120_days_and_ends_at_100():
     c = ctl()
     assert step(c, 0, S, reading(soc=60, charge_on=False), wall=WALL).command is Command.NONE
-    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY - 1)
+    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + CAL - 1)
     assert not d.calibrating
-    d = step(c, 120, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY)
+    d = step(c, 120, S, reading(soc=58, charge_on=False), wall=WALL + CAL)
     assert d.calibrating and "calibration_start" in d.events
     assert d.command is Command.CHARGE_ON
-    d = step(c, 180, S, reading(soc=99, charge_on=True), wall=WALL + 31 * DAY)
+    d = step(c, 180, S, reading(soc=99, charge_on=True), wall=WALL + CAL + DAY)
     assert d.calibrating and d.command is Command.NONE
-    d = step(c, 240, S, reading(soc=100, charge_on=True), wall=WALL + 32 * DAY)
+    d = step(c, 240, S, reading(soc=100, charge_on=True), wall=WALL + CAL + 2 * DAY)
     assert not d.calibrating and "calibration_done" in d.events
     assert d.command is Command.CHARGE_OFF
-    assert c.snapshot()["last_calibration"] == repr(WALL + 32 * DAY)
+    assert c.snapshot()["last_calibration"] == repr(WALL + CAL + 2 * DAY)
 
 
 def _start_calibration(**cfg):
-    """Storage mode, calibration begins at WALL + 30 days (mono 120)."""
+    """Storage mode, calibration begins at WALL + 120 days (mono 120)."""
     c = ctl(**cfg)
     step(c, 0, S, reading(soc=60, charge_on=False), wall=WALL)
-    d = step(c, 120, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY)
+    d = step(c, 120, S, reading(soc=58, charge_on=False), wall=WALL + CAL)
     assert d.calibrating and "calibration_start" in d.events
     return c
 
 
+def calibrate(c, start, hours, every=300, wall=None, clock_ok=True, **kw):
+    """Polls that end that long after start, the battery charging but never full; the
+    decision of the last. The calibration must not end before."""
+    kw = {"soc": 97, **kw}
+    for t in range(start + every, int(start + hours * 3600) + 1, every):
+        d = step(c, t, S, reading(ts=t, **kw), clock_ok=clock_ok,
+                 wall=WALL + CAL - 120 + t if wall is None else wall)
+        assert d.calibrating or t + every > start + hours * 3600
+    return d
+
+
 def test_calibration_times_out_after_48_h():
     c = _start_calibration()
-    start = WALL + 30 * DAY
-    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
+    end = 120 + 48 * 3600
+    d = calibrate(c, 120, 48 - 1 / 12)
     assert d.calibrating and "calibration_timeout" not in d.events
-    d = step(c, 240, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
+    assert step(c, end - 1, S, reading(soc=97)).calibrating
+    d = step(c, end, S, reading(soc=97))
     assert d.calibrating is False
     assert "calibration_timeout" in d.events
     assert d.command is Command.CHARGE_OFF and d.wanted_on is False
 
 
+def test_a_long_gap_between_steps_counts_as_five_minutes():
+    c = _start_calibration(calibration_max_hours=1)
+    for i in range(1, 12):
+        assert step(c, 120 + i * DAY, S, reading(soc=97)).calibrating
+        # a reading that is too old says nothing about the time since the last one
+        assert step(c, 150 + i * DAY, S, reading(soc=97), age=301.0).calibrating
+    assert "calibration_timeout" in step(c, 120 + 12 * DAY, S, reading(soc=97)).events
+
+
+def _timed_out():
+    """A calibration that timed out at mono 172920, wall WALL + 122 days."""
+    c = _start_calibration()
+    assert "calibration_timeout" in calibrate(c, 120, 48).events
+    return c, 120 + 48 * 3600, WALL + CAL + 48 * 3600
+
+
 def test_calibration_timeout_sets_last_calibration():
-    c = _start_calibration()
-    end = WALL + 30 * DAY + 48 * 3600
-    step(c, 180, S, reading(soc=97, charge_on=True), wall=end)
-    assert c.snapshot()["last_calibration"] == repr(end)
-    assert "calibration_started" not in c.snapshot()
-    d = step(c, 240, S, reading(soc=58, charge_on=False), wall=end + 30 * DAY - 1)
-    assert not d.calibrating
-    d = step(c, 300, S, reading(soc=58, charge_on=False), wall=end + 30 * DAY)
-    assert d.calibrating and "calibration_start" in d.events
-
-
-def test_calibration_started_survives_restart():
-    c = _start_calibration()
-    start = WALL + 30 * DAY
+    c, _, end = _timed_out()
     snap = c.snapshot()
-    assert snap["calibration_started"] == repr(start)
+    assert snap["last_calibration"] == repr(end) and snap["calibration_retry"] == "1"
+    assert "calibration_started" not in snap and "calibration_elapsed_s" not in snap
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_timeout_is_tried_again_after_three_days(restart):
+    c, mono, end = _timed_out()
+    if restart:
+        c = ctl(saved=c.snapshot())
+    off = reading(soc=58, charge_on=False)
+    assert not step(c, mono + 60, S, off, wall=end + 3 * DAY - 1).calibrating
+    d = step(c, mono + 120, S, off, wall=end + 3 * DAY)
+    assert "calibration_start" in d.events and d.command is Command.CHARGE_ON
+    # with the whole limit again, and completing it ends the short interval
+    assert c.snapshot()["calibration_elapsed_s"] == "0"
+    done = end + 4 * DAY
+    assert "calibration_done" in step(c, mono + 180, S, reading(soc=100), wall=done).events
+    assert c.snapshot()["calibration_retry"] == "0"
+    assert not step(c, mono + 240, S, off, wall=done + CAL - 1).calibrating
+    assert step(c, mono + 300, S, off, wall=done + CAL).calibrating
+
+
+def test_a_retry_does_not_wait_longer_than_calibration_days():
+    c, mono, end = _timed_out()
+    c.reconfigure(ControlConfig(calibration_days=1))
+    off = reading(soc=58, charge_on=False)
+    assert not step(c, mono + 60, S, off, wall=end + DAY - 1).calibrating
+    assert step(c, mono + 120, S, off, wall=end + DAY).calibrating
+
+
+def test_the_time_of_a_calibration_survives_a_restart():
+    c = _start_calibration()
+    calibrate(c, 120, 47.25)
+    snap = c.snapshot()
+    assert snap["calibration_elapsed_s"] == str(47 * 3600)
     assert all(isinstance(v, str) for v in snap.values())
     c2 = ctl(saved=snap)
-    d = step(c2, 0, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
-    assert d.calibrating and "calibration_timeout" not in d.events
-    d = step(c2, 60, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
+    step(c2, 0, S, reading(soc=97), wall=1000.0, clock_ok=False)  # the time off does not count
+    assert calibrate(c2, 0, 1 - 1 / 12, wall=1000.0, clock_ok=False).calibrating
+    d = step(c2, 3600, S, reading(soc=97), wall=1000.0, clock_ok=False)
     assert not d.calibrating and "calibration_timeout" in d.events
 
 
-def test_restore_ignores_bad_calibration_started_and_last_calibration():
-    for bad in (None, "garbage", "nan", "inf", "-inf"):
-        saved = {"calibrating": "1", "mode": "storage", "last_calibration": repr(WALL)}
+def test_the_elapsed_time_is_saved_in_half_hours():
+    c = _start_calibration()
+    snaps = []
+    for t in range(180, 120 + 2 * 3600, 60):
+        step(c, t, S, reading(soc=97), wall=WALL + CAL)
+        if not snaps or c.snapshot() != snaps[-1]:
+            snaps.append(c.snapshot())
+    assert [s["calibration_elapsed_s"] for s in snaps] == ["0", "1800", "3600", "5400"]
+
+
+def test_restore_ignores_bad_calibration_elapsed_and_last_calibration():
+    for bad in (None, "garbage", "nan", "inf", "-inf", "-3600"):
+        saved = {"calibrating": "1", "mode": "storage", "last_calibration": repr(WALL),
+                 "calibration_started": repr(WALL)}  # from an older version
         if bad is not None:
-            saved["calibration_started"] = bad
-        c = ctl(saved=saved)
-        start = WALL + 30 * DAY
-        d = step(c, 0, S, reading(soc=97, charge_on=True), wall=start)
-        assert d.calibrating, bad
-        d = step(c, 60, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
-        assert d.calibrating, bad
-        d = step(c, 120, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
-        assert not d.calibrating and "calibration_timeout" in d.events, bad
+            saved["calibration_elapsed_s"] = bad
+        c = ctl(saved=saved, calibration_max_hours=2)
+        assert step(c, 0, S, reading(soc=97)).calibrating, bad
+        assert "calibration_started" not in c.snapshot()
+        assert calibrate(c, 0, 2 - 1 / 12).calibrating, bad
+        assert "calibration_timeout" in step(c, 7200, S, reading(soc=97)).events, bad
     # a non-finite last_calibration is treated as unset (re-seeded from the clock)
     for bad in ("nan", "inf"):
         c = ctl(saved={"last_calibration": bad})
@@ -856,49 +916,95 @@ def test_restore_ignores_bad_calibration_started_and_last_calibration():
         assert c.snapshot()["last_calibration"] == repr(WALL), bad
 
 
-def test_calibration_clock_jump_back_restarts_limit():
+@pytest.mark.parametrize("days", [90, -90])
+def test_a_wall_clock_jump_neither_starts_nor_ends_a_calibration(days):
+    # 40 days after the last one, so 90 days more would make it due
+    c = ctl(saved={"last_calibration": repr(WALL - 40 * DAY)})
+    off = reading(soc=58, charge_on=False)
+    d = step(c, 0, S, off, wall=WALL + days * DAY, clock_ok=False)
+    assert not d.calibrating and d.events == ()
+    assert c.snapshot()["last_calibration"] == repr(WALL - 40 * DAY)
+    assert not step(c, 60, S, off, wall=WALL).calibrating
+    # and one that is running goes on, for its 48 hours
     c = _start_calibration()
-    back = WALL - 365 * DAY
-    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=back)
-    assert d.calibrating and "calibration_timeout" not in d.events
-    d = step(c, 240, S, reading(soc=97, charge_on=True), wall=back + 48 * 3600 - 1)
-    assert d.calibrating and "calibration_timeout" not in d.events
-    d = step(c, 300, S, reading(soc=97, charge_on=True), wall=back + 48 * 3600)
-    assert not d.calibrating and "calibration_timeout" in d.events
+    jumped = WALL + CAL + days * DAY
+    assert calibrate(c, 120, 48 - 1 / 12, wall=jumped, clock_ok=False).calibrating
+    d = step(c, 120 + 48 * 3600, S, reading(soc=97), wall=jumped, clock_ok=False)
+    assert "calibration_timeout" in d.events
+
+
+COLD = [{"temp": -1.0}, {"temp": 1.0}, {"temp": None}, {"temp": 200.0}]
+
+
+@pytest.mark.parametrize("charge_on", [False, True])
+@pytest.mark.parametrize("why", COLD)
+def test_no_calibration_starts_while_cold(why, charge_on):
+    c = ctl(saved={"last_calibration": repr(WALL - 121 * DAY), "cold_latched": "1",
+                   "storage_on": "0"})
+    for t in (0, 60, 120):
+        d = step(c, t, S, reading(charge_on=charge_on, **why))
+        assert not d.calibrating and d.command is not Command.CHARGE_ON
+    d = step(c, 180, S, reading(charge_on=False, temp=2.0))
+    assert "calibration_start" in d.events and d.command is Command.CHARGE_ON
+
+
+def test_no_calibration_starts_while_the_limits_are_in_doubt():
+    c = ctl(saved={"last_calibration": repr(WALL - 121 * DAY), "storage_on": "0"})
+    c.doubt_limits()
+    r = reading(charge_on=False, temp=2.0)
+    assert not step(c, 0, S, r).calibrating
+    c.set_limits(LIMITS)
+    assert step(c, 60, S, r).calibrating
+
+
+@pytest.mark.parametrize("why", COLD)
+def test_cold_time_does_not_count_towards_the_limit(why):
+    c = _start_calibration()
+    calibrate(c, 120, 47)
+    cold = 120 + 47 * 3600
+    step(c, cold + 300, S, reading(charge_on=False, temp=-1.0))
+    for t in range(cold + 600, cold + 10 * DAY, 600):
+        d = step(c, t, S, reading(charge_on=False, **why))
+        assert d.calibrating and d.cold_blocked and d.command is Command.NONE
+    warm = cold + 10 * DAY
+    d = step(c, warm, S, reading(soc=97, charge_on=False, temp=2.0))
+    assert d.calibrating and d.command is Command.CHARGE_ON
+    assert calibrate(c, warm, 1 - 1 / 12).calibrating
+    assert "calibration_timeout" in step(c, warm + 3600, S, reading(soc=97)).events
 
 
 def test_calibration_no_limit_when_zero():
     c = _start_calibration(calibration_max_hours=0)
-    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=WALL + 400 * DAY)
+    d = calibrate(c, 120, 100)
     assert d.calibrating and "calibration_timeout" not in d.events
 
 
 def test_calibration_cancelled_on_travel():
     c = _start_calibration()
     before = c.snapshot()["last_calibration"]
-    d = step(c, 180, T, reading(soc=97, charge_on=True), wall=WALL + 30 * DAY + 3600)
+    d = step(c, 180, T, reading(soc=97, charge_on=True), wall=WALL + CAL + 3600)
     assert d.calibrating is False
     assert "calibration_timeout" not in d.events and "calibration_done" not in d.events
     snap = c.snapshot()
-    assert snap["calibrating"] == "0" and "calibration_started" not in snap
+    assert snap["calibrating"] == "0" and "calibration_elapsed_s" not in snap
     assert snap["last_calibration"] == before
 
 
 def test_calibration_skipped_without_shore_power():
     c = ctl(shore_power_in_storage=False)
     step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
-    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 60 * DAY)
+    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 200 * DAY)
     assert not d.calibrating and d.command is Command.NONE
 
 
 def test_calibration_disabled_with_zero_days():
     c = ctl(calibration_days=0)
     step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
-    assert not step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 60 * DAY).calibrating
+    assert not step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 200 * DAY).calibrating
 
 
 def test_calibration_ends_on_over_voltage_flag():
-    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY)})
+    c = ctl(saved={"last_calibration": repr(WALL - 121 * DAY)})
     d = step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
     assert d.calibrating
     d = step(c, 60, S, reading(soc=97, charge_on=False, protections=("cell_overcharge",)),
@@ -909,7 +1015,7 @@ def test_calibration_ends_on_over_voltage_flag():
 
 def test_calibration_not_started_with_unset_clock():
     c = ctl()
-    for i, wall in enumerate((1_000.0, 1_000.0 + 60 * DAY)):
+    for i, wall in enumerate((1_000.0, 1_000.0 + 200 * DAY)):
         d = step(c, i * 60, S, reading(soc=58, charge_on=False), wall=wall)
         assert not d.calibrating
     assert "last_calibration" not in c.snapshot()
@@ -945,7 +1051,7 @@ def test_cold_latch_persists_across_snapshot():
 
 
 def test_snapshot_round_trip_and_mode_change_event():
-    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY)})
+    c = ctl(saved={"last_calibration": repr(WALL - 121 * DAY)})
     step(c, 0, S, reading(soc=58, charge_on=False), wall=WALL)
     snap = c.snapshot()
     assert snap["calibrating"] == "1" and snap["mode"] == "storage"
@@ -1129,38 +1235,63 @@ def test_undelivered_resend_after_write_failed_keeps_backoff_exponent():
     assert sends == [0, 15, 30, 630, 1230, 2430]
 
 
-def test_calibration_ignores_implausible_wall_clock():
+def test_the_limit_does_not_need_the_wall_clock():
     c = _start_calibration()
-    start = WALL + 30 * DAY
-    d = step(c, 180, S, reading(soc=97, charge_on=True), wall=1000.0)  # clock unset
-    assert d.calibrating and "calibration_timeout" not in d.events
-    assert c.snapshot()["calibration_started"] == repr(start)
-    d = step(c, 240, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600 - 1)
-    assert d.calibrating and "calibration_timeout" not in d.events
-    d = step(c, 300, S, reading(soc=97, charge_on=True), wall=start + 48 * 3600)
+    assert calibrate(c, 120, 48 - 1 / 12, wall=1000.0).calibrating  # clock unset
+    d = step(c, 120 + 48 * 3600, S, reading(soc=97), wall=1000.0)
     assert "calibration_timeout" in d.events
 
 
-def test_last_calibration_in_the_future_is_pulled_back_to_now():
-    c = ctl(saved={"last_calibration": repr(WALL + 100 * DAY)})
-    step(c, 0, S, reading(soc=60, charge_on=False), wall=WALL)
+def test_last_calibration_does_not_go_back():
+    # the clock is some days late: the date stays, and the interval counts from it
+    last = WALL + 100 * DAY
+    c = ctl(saved={"last_calibration": repr(last)})
+    off = reading(soc=58, charge_on=False)
+    step(c, 0, S, off, wall=WALL)
+    assert c.snapshot()["last_calibration"] == repr(last)
+    assert not step(c, 60, S, off, wall=last + CAL - 1).calibrating
+    assert step(c, 120, S, off, wall=last + CAL).calibrating
+    # nor when a calibration is done
+    d = step(c, 180, S, reading(soc=100), wall=last - DAY)
+    assert "calibration_done" in d.events
+    assert c.snapshot()["last_calibration"] == repr(last)
+
+
+def test_a_date_far_in_the_future_is_replaced():
+    far = WALL + CAL + 1
+    c = ctl(saved={"last_calibration": repr(far)})
+    off = reading(soc=58, charge_on=False)
+    step(c, 0, S, off, wall=WALL, clock_ok=False)
+    assert c.snapshot()["last_calibration"] == repr(far)
+    step(c, 60, S, off, wall=WALL)
     assert c.snapshot()["last_calibration"] == repr(WALL)
-    d = step(c, 60, S, reading(soc=58, charge_on=False), wall=WALL + 30 * DAY)
-    assert d.calibrating and "calibration_start" in d.events
+    assert step(c, 120, S, off, wall=WALL + CAL).calibrating
 
 
-def test_calibration_done_at_unset_clock_does_not_restart_when_clock_is_set():
+@pytest.mark.parametrize("wall", [1000.0, WALL + 900 * DAY])
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_calibration_done_without_a_trusted_clock_is_dated_later(wall, restart):
     c = _start_calibration()
-    d = step(c, 180, S, reading(soc=100, charge_on=True), wall=1000.0)
+    d = step(c, 180, S, reading(soc=100, charge_on=True), wall=wall, clock_ok=False)
     assert "calibration_done" in d.events and not d.calibrating
     assert "last_calibration" not in c.snapshot()
-    now = WALL + 40 * DAY
-    d = step(c, 240, S, reading(soc=58, charge_on=False), wall=now)
-    assert not d.calibrating
-    d = step(c, 300, S, reading(soc=58, charge_on=False), wall=now + 30 * DAY - 1)
-    assert not d.calibrating
-    d = step(c, 360, S, reading(soc=58, charge_on=False), wall=now + 30 * DAY)
+    if restart:
+        c = ctl(saved=c.snapshot())
+    off = reading(soc=58, charge_on=False)
+    assert not step(c, 200, S, off, wall=wall, clock_ok=False).calibrating
+    now = WALL + CAL + 10 * DAY
+    assert not step(c, 240, S, off, wall=now).calibrating
+    assert c.snapshot()["last_calibration"] == repr(now)
+    assert not step(c, 300, S, off, wall=now + CAL - 1).calibrating
+    d = step(c, 360, S, off, wall=now + CAL)
     assert d.calibrating and "calibration_start" in d.events
+
+
+def test_a_calibration_dated_later_does_not_go_back():
+    c = _start_calibration()
+    step(c, 180, S, reading(soc=100), wall=1000.0, clock_ok=False)
+    step(c, 240, S, reading(soc=58, charge_on=False), wall=WALL - DAY)
+    assert c.snapshot()["last_calibration"] == repr(WALL)
 
 
 def test_rejected_resend_in_write_failed_still_backs_off():
@@ -1252,7 +1383,7 @@ def test_band_follows_the_charge_during_an_override():
 
 
 def test_charging_off_cancels_calibration_and_auto_starts_it_again():
-    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY)})
+    c = ctl(saved={"last_calibration": repr(WALL - 121 * DAY)})
     r = reading(soc=55, charge_on=True)
     assert step(c, 0, S, r).calibrating
     c.set_charging("off")
@@ -1312,7 +1443,7 @@ def test_shutdown_command_ignores_the_override():
 @pytest.mark.parametrize("change", [{"calibration_days": 0}, {"shore_power_in_storage": False}])
 @pytest.mark.parametrize("restart", [False, True])
 def test_calibration_stops_when_it_is_disabled(change, restart):
-    c = ctl(saved={"last_calibration": repr(WALL - 31 * DAY), "storage_on": "0"})
+    c = ctl(saved={"last_calibration": repr(WALL - 121 * DAY), "storage_on": "0"})
     assert step(c, 0, S, reading(soc=55, charge_on=True)).calibrating
     if restart:
         c = ctl(saved=c.snapshot(), **change)
@@ -1554,6 +1685,61 @@ def test_the_wait_of_a_day_survives_a_clock_that_is_wrong():
         c = ctl(saved=c.snapshot())
     step(c, 360, S, reading(ts=360, **r), wall=WALL)
     assert c.low_cell  # a day after the time that the clock went back to
+
+
+def two_low_cell_charges(**clock):
+    """Two of them that ended at full (at 60 s and 180 s), and the same cell low since."""
+    c = ctl()
+    r = {"cells": LOW, "protections": EMPTY_FLAG}
+    for t in (0, 120):
+        assert "low_cell_on" in step(c, t, S, reading(ts=t, charge_on=False, **r), **clock).events
+        full = reading(ts=t + 60, cells=(3.2, 3.5, 3.4, 3.4))
+        d = step(c, t + 60, S, full, **clock)
+    assert "low_cell_stays" in d.events
+    return c
+
+
+# a clock that is never set, and one that is wrong by another amount at each look
+@pytest.mark.parametrize("clock", [{"wall": 1000.0}, {"wall": WALL, "clock_ok": False}])
+@pytest.mark.parametrize("restart", [False, True])
+def test_the_wait_of_a_day_ends_without_a_clock(clock, restart):
+    c, full_at = two_low_cell_charges(**clock), 180
+    if restart:
+        c, full_at = ctl(saved=c.snapshot()), 7  # the service starts at 7 s
+        step(c, 7, S, None, age=None, **clock)
+    low = {"charge_on": False, "cells": LOW, "protections": EMPTY_FLAG}
+    for t in range(full_at + 60, full_at + DAY, 600):
+        assert step(c, t, S, reading(ts=t, **low), **clock).wanted_on is False
+    end = full_at + DAY
+    assert step(c, end - 1, S, reading(ts=end - 1, **low), **clock).wanted_on is False
+    d = step(c, end, S, reading(ts=end, **low), **clock)
+    assert "low_cell_on" in d.events and d.command is Command.CHARGE_ON
+
+
+@pytest.mark.parametrize("why", [*COLD, {"stale": True}])
+def test_the_cold_rule_holds_when_the_wait_ends_without_a_clock(why):
+    why = dict(why)
+    age = 301.0 if why.pop("stale", False) else 5.0
+    c = two_low_cell_charges(wall=1000.0)
+    low = {"charge_on": False, "cells": LOW, "protections": EMPTY_FLAG}
+    step(c, 240, S, reading(ts=240, temp=-1.0, **low), wall=1000.0)  # cold latch
+    for t in range(300, 3 * DAY, 600):
+        d = step(c, t, S, reading(ts=t, **low, **why), age=age, wall=1000.0)
+        assert d.command is Command.NONE
+    assert c.low_cell == (age == 5.0)
+    t = 3 * DAY
+    d = step(c, t, S, reading(ts=t, temp=2.0, **low), wall=1000.0)
+    assert d.command is Command.CHARGE_ON
+
+
+def test_a_clock_jump_does_not_end_the_wait_of_a_day():
+    c = held_ctl()
+    low = {"charge_on": False, "cells": LOW, "protections": EMPTY_FLAG}
+    for i, days in enumerate((90, -90)):
+        t = 240 + 60 * i
+        step(c, t, S, reading(ts=t, **low), wall=WALL + days * DAY, clock_ok=False)
+    step(c, 360, S, reading(ts=360, **low))
+    assert not c.low_cell
 
 
 @pytest.mark.parametrize("bad", ["x", "nan", "-1", ""])

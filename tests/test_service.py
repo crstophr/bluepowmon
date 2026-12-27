@@ -1125,6 +1125,56 @@ async def test_a_low_cell_in_the_cold_sends_nothing(clock, store):
     assert b.writes == []
 
 
+# --- a clock that cannot be trusted --------------------------------------------
+
+def calibrated(store, days_ago):
+    """Saved state of a battery in storage mode whose charging is off."""
+    store.set_state("controller", json.dumps({
+        "mode": "storage", "storage_on": "0",
+        "last_calibration": repr(WALL0 - days_ago * 86400)}))
+
+
+async def test_a_boot_with_a_wrong_clock_starts_no_calibration(clock, store):
+    calibrated(store, days_ago=10)
+    clock.wall_t += 200 * 86400
+    b = FakeBattery([bat(on=False)] * 30)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(2)
+    clock.wall_t -= 200 * 86400  # network time
+    clock.advance(60)
+    await rig.polls(20)
+    assert b.writes == [] and not rig.bat.decision.calibrating
+    saved = json.loads(store.get_state("controller"))
+    assert saved["last_calibration"] == repr(WALL0 - 10 * 86400)
+
+
+@pytest.mark.parametrize("temp, writes", [(20.0, [True]), (-1.0, []), (None, [])])
+async def test_a_due_calibration_starts_once_the_clock_is_trusted(clock, store, temp, writes):
+    calibrated(store, days_ago=121)
+    b = FakeBattery([bat(on=False, temp=temp)] * 7)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(5)
+    assert b.writes == [] and not rig.bat.decision.calibrating
+    clock.advance(60)
+    await rig.polls(1)
+    assert b.writes == writes and rig.bat.decision.calibrating is bool(writes)
+
+
+async def test_the_heartbeat_looks_at_the_clock_too(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([bat()]))
+    stop = asyncio.Event()
+
+    async def sleep(s):
+        clock.advance(s)
+        if len(rig.sleeps) == 10:
+            stop.set()
+        rig.sleeps.append(s)
+
+    rig.svc._sleep = sleep
+    await rig.svc._heartbeat(stop)
+    assert rig.svc._rt.clock.trusted
+
+
 # --- retention ---------------------------------------------------------------
 
 @pytest.mark.parametrize("keep_days, kept", [(0, True), (7, False), (30, True)])

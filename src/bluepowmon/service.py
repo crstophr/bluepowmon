@@ -488,6 +488,7 @@ class Service:
     async def _heartbeat(self, stop: asyncio.Event) -> None:
         ready = False
         while not stop.is_set():
+            self._rt.clock.observe()
             if not ready and all(m.polled for m in self.devices.values()):
                 ready = True
                 sd_notify("READY=1")

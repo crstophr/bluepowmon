@@ -46,9 +46,14 @@ high_soc = 60
 # charge has no time limit of its own. If the cell stays low at full, the next one is a day
 # later. 2.5 to 3.3; 0 turns the voltage part off.
 low_cell_v = 3.10
-# Days between calibration charges; 0 disables.
-calibration_days = 30
-# Give up a calibration charge after this many hours if the battery never reports full; 0 = no limit.
+# Days between calibration charges, in storage mode; 0 disables. On shore power nothing
+# discharges the battery after a full charge, so each calibration leaves it near full for
+# weeks. Every few months is enough to correct the state of charge. None starts while the
+# cells are too cold or in the first minutes after the Pi's clock was set.
+calibration_days = 120
+# Give up a calibration charge after this many hours if the battery never reports full, and try
+# again 3 days later (or calibration_days, if that is less). Time in which it is too cold to
+# charge does not count. 0 = no limit.
 calibration_max_hours = 48
 # Allow shore power to charge in storage mode.
 shore_power_in_storage = true

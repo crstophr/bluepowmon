@@ -548,7 +548,8 @@ _EVENT_TIERS: dict[str, Tier] = {
 }
 _EVENT_MESSAGES: dict[str, str] = {
     "calibration_timeout": (
-        "Calibration charge stopped: battery did not reach full in the time allowed"
+        "Calibration charge stopped: battery did not reach full in the time allowed. It is "
+        "tried again in 3 days, or in calibration_days if that is less"
     ),
     "cold_limit_unread": (
         "Charging waits: the changed charge low-temperature limit could not be read back "

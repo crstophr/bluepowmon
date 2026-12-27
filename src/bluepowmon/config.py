@@ -29,8 +29,8 @@ class ControlConfig:
     low_soc: int = 50
     high_soc: int = 60
     low_cell_v: float = 3.10  # charge until full if a cell stays below this; 0 disables
-    calibration_days: int = 30  # 0 disables
-    calibration_max_hours: int = 48  # calibration charge gives up after this; 0 = no limit
+    calibration_days: int = 120  # 0 disables
+    calibration_max_hours: int = 48  # of time in which it can charge; 0 = no limit
     shore_power_in_storage: bool = True
     discharge_guard_a: float = 5.0
     discharge_guard_hold_s: int = 30

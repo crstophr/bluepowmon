@@ -125,8 +125,9 @@ broken wire therefore reads as travel, which charges. (proposed wiring; fail-tow
 - **Discharge guard:** if discharge exceeds 5 A for 30 s while Charge MOS is off, turn it on (current
   would otherwise flow through the transistors' internal diodes and heat the BMS). Return to normal
   storage logic once discharge has been under 1 A for 10 minutes.
-- **Calibration charge (proposed, configurable, default every 30 days):** let the battery charge to
-  full once so its charge reading does not drift, then resume the 50-60% band.
+- **Calibration charge (proposed, configurable, default every 120 days):** let the battery charge to
+  full once so its charge reading does not drift, then resume the 50-60% band. It starts only when the
+  cells are warm enough and the Pi's clock can be trusted.
 
 **Cold rule (owner, overrides everything else in this section):** the Pi never sends "Charge MOS
 on" while the cell temperature is below the battery's own charge low-temperature limit, or while the

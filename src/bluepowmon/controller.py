@@ -1,7 +1,8 @@
 """Charge controller: decides when to switch the battery's Charge MOS.
 
 Pure logic: no I/O, no clock calls. The caller passes a monotonic time (all
-timers) and a wall-clock time (calibration schedule only), and reports back
+timers), a wall-clock time (only for when the last calibration and the last full
+low-cell charge were) and whether that can be trusted (clock.py), and reports back
 whether each command it sent was acknowledged.
 
 Rules, in priority order (spec section 6):
@@ -34,6 +35,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 
+from bluepowmon.clock import MIN_PLAUSIBLE_WALL
 from bluepowmon.config import ControlConfig
 from bluepowmon.drivers import COLD_TRIP_RANGE_C
 from bluepowmon.readings import (
@@ -44,11 +46,13 @@ from bluepowmon.readings import (
     is_low_voltage,
 )
 
-MIN_PLAUSIBLE_WALL = 1_700_000_000.0  # earlier than this, the clock is not set
 TEMP_RANGE_C = (-40.0, 100.0)  # outside this a cell temperature is nonsense
 LOW_CELL_READINGS = 3  # in a row, to ride out a short load
 FULL_CELL_V = 3.50  # a LiFePO4 cell at this voltage is full
 LOW_CELL_WAIT_S = 86400  # a full charge this recent does not have to be repeated
+CALIBRATION_RETRY_DAYS = 3  # after a timeout, or calibration_days if that is less
+CALIBRATION_STEP_MAX_S = 300  # the most that one step adds to the time of a calibration
+CALIBRATION_SAVE_S = 1800  # that time is saved in steps of this, to write seldom
 GUARD_DOUBLINGS = 3  # of the guard's release time: at most 8 times
 GUARD_OVERSHOOT_SOC = 3  # points the guard may add above the band before it ends sooner
 GUARD_EARLY_ENDS = 2  # of that kind in a chain of guards
@@ -142,16 +146,21 @@ class ChargeController:
         self._cold_latched = False
         self._last_calibration: float | None = None  # wall clock
         self._calibrating = False
-        self._calibration_started: float | None = None  # wall clock
+        self._calibration_elapsed = 0.0  # seconds in which this one could charge
+        self._calibration_retry = False  # the last one timed out
         self._low_cell = False
         self._low_cell_held = False  # full, but a cell stays low: do not start again
         self._low_cell_fulls = 0  # low-cell charges that ended at full, at most 2 count
         self._low_cell_full_at: float | None = None  # wall clock, the last of them
         self._mode: object = _UNSET
         # never persisted
+        self._calibration_undated = False  # one ended, last_calibration is still to be set
         self._low_readings = 0  # in a row with a cell below low_cell_v
         self._low_counted_ts: float | None = None  # ts of the last reading counted
         # monotonic, never persisted
+        self._started: float | None = None  # first step
+        self._calibration_seen: float | None = None  # last step, if it could charge then
+        self._low_cell_full_mono: float | None = None  # as _low_cell_full_at; None = before start
         self._guard_active = False
         self._guard_since: float | None = None
         self._last_load = -math.inf  # last reading at or beyond discharge_guard_a
@@ -187,17 +196,20 @@ class ChargeController:
         snap = {
             "cold_latched": "1" if self._cold_latched else "0",
             "calibrating": "1" if self._calibrating else "0",
+            "calibration_retry": "1" if self._calibration_retry else "0",
             "low_cell": "1" if self._low_cell else "0",
             "low_cell_held": "1" if self._low_cell_held else "0",
             "low_cell_fulls": str(self._low_cell_fulls),
         }
         if self._low_cell_full_at is not None:
             snap["low_cell_full_at"] = repr(self._low_cell_full_at)
-        if self._calibration_started is not None:
-            snap["calibration_started"] = repr(self._calibration_started)
+        if self._calibrating:
+            steps = int(self._calibration_elapsed // CALIBRATION_SAVE_S)
+            snap["calibration_elapsed_s"] = str(steps * CALIBRATION_SAVE_S)
         if self._storage_on is not None:
             snap["storage_on"] = "1" if self._storage_on else "0"
-        if self._last_calibration is not None:
+        # left out while undated: then it is dated after a restart as well
+        if self._last_calibration is not None and not self._calibration_undated:
             snap["last_calibration"] = repr(self._last_calibration)
         if self._mode is not _UNSET:
             snap["mode"] = self._mode.value if isinstance(self._mode, Mode) else ""
@@ -228,7 +240,9 @@ class ChargeController:
             self._low_cell_fulls = int(saved["low_cell_fulls"])
         self._low_cell_full_at = self._finite(saved, "low_cell_full_at")
         self._last_calibration = self._finite(saved, "last_calibration")
-        self._calibration_started = self._finite(saved, "calibration_started")
+        self._calibration_elapsed = max(0.0, self._finite(saved, "calibration_elapsed_s") or 0.0)
+        if saved.get("calibration_retry") in flags:
+            self._calibration_retry = flags[saved["calibration_retry"]]
         mode = saved.get("mode")
         if mode == "":
             self._mode = None
@@ -352,9 +366,16 @@ class ChargeController:
         return self._cfg.discharge_release_s * 2**recent
 
     def _update_calibration(
-        self, wall: float, mode: Mode | None, r: BatteryReading, events: list[str]
+        self, mono: float, wall: float, clock_ok: bool, mode: Mode | None, r: BatteryReading,
+        events: list[str],
     ) -> None:
+        """Start or end the periodic charge to full, which corrects the state of charge.
+
+        The wall clock says when one is due, and only while it can be trusted. The time
+        limit does not use it. It counts only time in which the battery could charge, so
+        cold does not use it up."""
         cfg = self._cfg
+        cold = self._cold_blocks(r)
         # otherwise none starts, and a running one is cancelled
         possible = (
             mode is Mode.STORAGE
@@ -363,42 +384,54 @@ class ChargeController:
             and cfg.shore_power_in_storage
         )
         if self._calibrating:
+            if self._calibration_seen is not None and not cold:
+                self._calibration_elapsed += min(
+                    mono - self._calibration_seen, CALIBRATION_STEP_MAX_S)
+            self._calibration_seen = None if cold else mono
+            limit_s = cfg.calibration_max_hours * 3600
             if r.soc >= 100 or any(classify_flag(p) == "over_voltage" for p in r.protections):
-                self._calibrating = False
-                self._calibration_started = None
-                self._last_calibration = wall if wall >= MIN_PLAUSIBLE_WALL else None
+                self._calibrating = self._calibration_retry = False
+                self._calibration_undated = True
                 events.append("calibration_done")
-                return
-            if not possible:
+            elif not possible:
                 self._calibrating = False  # cancelled: not a completed calibration
-                self._calibration_started = None
-                return
-            if wall < MIN_PLAUSIBLE_WALL:
-                return  # clock not set: neither reset the start nor judge the limit
-            # The wall clock may jump either way: an unknown start, or a start in
-            # the future, is replaced by now so the limit counts from here.
-            if self._calibration_started is None or wall < self._calibration_started:
-                self._calibration_started = wall
-            if (
-                cfg.calibration_max_hours > 0
-                and wall - self._calibration_started >= cfg.calibration_max_hours * 3600
-            ):
+            elif 0 < limit_s <= self._calibration_elapsed:
                 self._calibrating = False
-                self._calibration_started = None
-                self._last_calibration = wall
+                self._calibration_undated = self._calibration_retry = True
                 events.append("calibration_timeout")
+        if not clock_ok:
             return
-        if wall < MIN_PLAUSIBLE_WALL:
-            return
-        if self._last_calibration is None or self._last_calibration > wall:
-            self._last_calibration = wall  # unset, or the clock went back
-        if possible and wall - self._last_calibration >= cfg.calibration_days * 86400:
+        self._date_calibration(wall)
+        days = cfg.calibration_days
+        if self._calibration_retry:
+            days = min(days, CALIBRATION_RETRY_DAYS)
+        if (
+            possible
+            and not self._calibrating
+            and not cold
+            and wall - self._last_calibration >= days * 86400
+        ):
             self._calibrating = True
-            self._calibration_started = wall
+            self._calibration_elapsed = 0.0
+            self._calibration_seen = mono
             events.append("calibration_start")
 
+    def _date_calibration(self, wall: float) -> None:
+        """With a trusted clock: date a calibration that has ended, or count from now if
+        there is no date. The date does not go back, unless it is so far ahead that it
+        must come from a wrong clock: that would put calibration off for years."""
+        last, days = self._last_calibration, self._cfg.calibration_days
+        if (
+            last is None
+            or (self._calibration_undated and wall > last)
+            or (days > 0 and last - wall > days * 86400)
+        ):
+            self._last_calibration = wall
+        self._calibration_undated = False
+
     def _update_low_cell(
-        self, wall: float, wanted: bool, r: BatteryReading, events: list[str]
+        self, mono: float, wall: float, clock_ok: bool, wanted: bool, r: BatteryReading,
+        events: list[str],
     ) -> None:
         """Start or end the charge for a low cell. wanted: what the other rules want.
 
@@ -422,7 +455,7 @@ class ChargeController:
         full = any(classify_flag(p) == "over_voltage" for p in r.protections) or (
             bool(r.cell_voltages) and max(r.cell_voltages) >= FULL_CELL_V
         )
-        self._update_low_cell_wait(wall)
+        self._update_low_cell_wait(mono, wall, clock_ok)
         if self._low_cell_held and self._low_cell_fulls < 2 and r.cell_voltages and not low:
             self._low_cell_held = False
         if self._low_cell:
@@ -430,7 +463,8 @@ class ChargeController:
             if full or (r.soc >= 100 and not low):
                 self._low_cell = False
                 self._low_cell_fulls = min(self._low_cell_fulls + 1, 2)
-                self._low_cell_full_at = wall if wall >= MIN_PLAUSIBLE_WALL else None
+                self._low_cell_full_at = wall if clock_ok else None
+                self._low_cell_full_mono = mono
                 self._low_cell_held = low or self._low_cell_fulls == 2
                 events.append("low_cell_stays" if self._low_cell_held else "low_cell_off")
         elif (
@@ -442,20 +476,25 @@ class ChargeController:
             self._low_cell = True
             events.append("low_cell_on")
 
-    def _update_low_cell_wait(self, wall: float) -> None:
-        """Forget the full charges LOW_CELL_WAIT_S after the last one. The wall clock is
-        treated as for the calibration limit."""
-        if not (self._low_cell_held or self._low_cell_fulls) or wall < MIN_PLAUSIBLE_WALL:
+    def _update_low_cell_wait(self, mono: float, wall: float, clock_ok: bool) -> None:
+        """Forget the full charges LOW_CELL_WAIT_S after the last one. The wall clock
+        counts the time across restarts. Without a trusted one, the time since the last
+        full charge or the start of the service, if that is later, ends the wait."""
+        if not (self._low_cell_held or self._low_cell_fulls):
             return
-        if self._low_cell_full_at is None or wall < self._low_cell_full_at:
-            self._low_cell_full_at = wall
-        if wall - self._low_cell_full_at >= LOW_CELL_WAIT_S:
+        full_mono = self._started if self._low_cell_full_mono is None else self._low_cell_full_mono
+        waited = mono - full_mono
+        if clock_ok:
+            if self._low_cell_full_at is None or wall < self._low_cell_full_at:
+                self._low_cell_full_at = wall  # not dated yet, or the clock went back
+            waited = max(waited, wall - self._low_cell_full_at)
+        if waited >= LOW_CELL_WAIT_S:
             self._end_low_cell_wait()
 
     def _end_low_cell_wait(self) -> None:
         self._low_cell_held = False
         self._low_cell_fulls = 0
-        self._low_cell_full_at = None
+        self._low_cell_full_at = self._low_cell_full_mono = None
 
     def _update_guard_above(self, mode: Mode | None, r: BatteryReading) -> None:
         """Whether to report that loads have kept charging on well above the band: from
@@ -474,14 +513,15 @@ class ChargeController:
             self._above = self._above_reported = True
 
     def _wanted(
-        self, wall: float, mode: Mode | None, r: BatteryReading, events: list[str]
+        self, mono: float, wall: float, clock_ok: bool, mode: Mode | None, r: BatteryReading,
+        events: list[str],
     ) -> bool:
         wanted = self._wanted_auto(mode, r)  # always run: it keeps the band memory going
         if self._charging == "off":
             wanted = self._guard_active
         elif self._charging == "on":
             wanted = True
-        self._update_low_cell(wall, wanted, r, events)
+        self._update_low_cell(mono, wall, clock_ok, wanted, r, events)
         return wanted or self._low_cell
 
     def _wanted_auto(self, mode: Mode | None, r: BatteryReading) -> bool:
@@ -512,7 +552,12 @@ class ChargeController:
         mode: Mode | None,
         reading: BatteryReading | None,
         reading_age_s: float | None,
+        clock_ok: bool = True,
     ) -> Decision:
+        """clock_ok: whether the wall clock can be trusted. If not, wall is not used."""
+        clock_ok = clock_ok and wall >= MIN_PLAUSIBLE_WALL
+        if self._started is None:
+            self._started = mono
         # Rule 1: no usable data -> no opinion, nothing advances.
         if not self._fresh(reading, reading_age_s):
             return self._decision(Command.NONE, None, events=[])
@@ -535,10 +580,10 @@ class ChargeController:
 
         self._update_cold_latch(r)
         self._update_guard(mono, r, events)
-        self._update_calibration(wall, mode, r, events)
+        self._update_calibration(mono, wall, clock_ok, mode, r, events)
 
         # Rule 2: wanted state.
-        wanted = self._wanted(wall, mode, r, events)
+        wanted = self._wanted(mono, wall, clock_ok, mode, r, events)
         self._update_guard_above(mode, r)
         if (mode, wanted) != self._attempt_key:
             self._attempt_key = (mode, wanted)

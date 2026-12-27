@@ -647,7 +647,9 @@ def test_calibration_timeout_event_is_a_warning_note():
     assert len(events) == 1
     e = events[0]
     assert e.key == "calibration_timeout" and e.tier is Tier.WARNING and e.kind == "note"
-    assert e.message == "Calibration charge stopped: battery did not reach full in the time allowed"
+    assert e.message == (
+        "Calibration charge stopped: battery did not reach full in the time allowed. It is tried "
+        "again in 3 days, or in calibration_days if that is less")
 
 
 def test_message_includes_value():

@@ -28,6 +28,7 @@ from bluepowmon.alerts import (
     is_charger_threshold,
     rules_for,
 )
+from bluepowmon.clock import ClockWatch
 from bluepowmon.config import Device, PollConfig
 from bluepowmon.controller import TEMP_RANGE_C, ChargeController, Command, Decision, Mode
 from bluepowmon.drivers import (
@@ -149,6 +150,10 @@ class Runtime:
     save_options: Callable[[], None] = lambda: None  # write all present overrides
     # set when the service is stopping: no operation starts any more
     stop: asyncio.Event = field(default_factory=asyncio.Event)
+    clock: ClockWatch = field(init=False)  # whether ``wall`` can be trusted
+
+    def __post_init__(self) -> None:
+        self.clock = ClockWatch(self.mono, self.wall)
 
     @property
     def operation_s(self) -> float:
@@ -777,9 +782,12 @@ class BatteryMonitor(DeviceMonitor):
         return replace(self.decision, command=Command.NONE, events=())
 
     async def _control(self, mono: float, wall: float) -> Decision:
+        # after ``wall`` was taken, so a jump before that is seen
+        clock_ok = self._rt.clock.observe()
         if self.controller is None or self._pre_command:
             return self._held_decision()
-        d = self.controller.step(mono, wall, self.mode, self.reading, self.age(mono))
+        d = self.controller.step(mono, wall, self.mode, self.reading, self.age(mono),
+                                 clock_ok=clock_ok)
         self.decision = d
         if (
             d.write_failed
