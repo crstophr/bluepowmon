@@ -85,10 +85,10 @@ You do not need to know these to use the server.
 
 | Tool | Does |
 |---|---|
-| `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed |
+| `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed. An alert that [keeps coming back](../README.md#configuration) stays active until it has been away for 6 hours; its message says so, and "cleared for now" while its cause is away |
 | `refresh` | Reads one device now, then returns the status. Can take a minute or more. A reading less than 10 s old is not repeated |
 | `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. After `keep_days` only some values are left, one point an hour |
-| `get_events` | Past alerts and notes. They are kept for `keep_days` |
+| `get_events` | Past alerts and notes. They are kept for `keep_days`. The returns of an alert that keeps coming back are not in it |
 | `get_device_settings` | The settings of one device, from the last daily copy or read now. What was read less than 10 s ago is not read again |
 | `get_options` | The options of the service, their values, and where each value comes from |
 | `propose_change` | Step 1 of a change |

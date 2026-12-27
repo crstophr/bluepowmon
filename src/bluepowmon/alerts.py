@@ -8,6 +8,10 @@ the name of its hold time), and a clear condition. A condition returns True,
 False, or None when its input data is missing; None holds the rule's state and
 pauses its pending hold timer (the time without data does not count towards the
 hold; False resets it). One loop in AlertEngine.evaluate runs them all.
+
+An alert that keeps coming back is reported once. Its FLAP_COUNT-th raise within
+FLAP_WINDOW_S makes it recurring: from then on it stays active, and its returns and
+clears are not sent, until it has stayed away for FLAP_WINDOW_S.
 """
 
 from __future__ import annotations
@@ -27,8 +31,13 @@ from bluepowmon.readings import (
     classify_flag,
 )
 
+FLAP_COUNT = 3  # raises...
+FLAP_WINDOW_S = 6 * 3600  # ...within this time make an alert recurring
+_RECURRING_TEXT = ("This keeps coming back, so it is reported as one alert until it has stayed "
+                   f"away for {FLAP_WINDOW_S // 3600} hours")
 
-class Tier(Enum):
+
+class Tier(Enum):  # the most severe first
     URGENT = "urgent"
     WARNING = "warning"
     INFO = "info"
@@ -602,6 +611,7 @@ _EVENT_MESSAGES: dict[str, str] = {
     ),
 }
 _NOTE_KEYS = ("expected_cold_charge", "expected_over_voltage")
+_AWAY = -1  # in place of a trigger's number: the timer of a recurring alert that is away
 
 
 class AlertEngine:
@@ -616,6 +626,12 @@ class AlertEngine:
         self._noted: set[str] = set()
         # flags reported since the alert was raised; no entry = not known
         self._members: dict[str, set[str]] = {}
+        self._recurring: set[str] = set()  # these are in _active too
+        # (monotonic, wall) times of the raises that may count towards recurring. The
+        # wall time is what is persisted; the monotonic one is None after a restart
+        self._raises: dict[str, list[tuple[float | None, float]]] = {}
+        # recurring alerts whose condition has cleared. Not persisted: it is seen again
+        self._away: set[str] = set()
         # monotonic, never persisted
         self._pending: dict[tuple[str, int], float] = {}
         self._paused: dict[tuple[str, int], float] = {}  # when each hold timer was paused
@@ -636,14 +652,20 @@ class AlertEngine:
         self._repeat_s = urgent_repeat_s
 
     def active(self) -> list[dict[str, str]]:
-        """The active alerts. The message has the values of the last reading, or the
-        present length of a silence. After a restart the title stands in until there
-        is a reading."""
+        """The active alerts, with the recurring ones that are away at the moment. The
+        message has the values of the last reading, or the present length of a silence.
+        After a restart the title stands in until there is a reading."""
         return [
             {"key": r.key, "tier": self._active[r.key].value, "title": r.title,
-             "message": self._messages.get(r.key, r.title)}
+             "message": self._text(r)}
             for r in self._rules if r.key in self._active
         ]
+
+    def _text(self, rule: Rule) -> str:
+        """The message of an active alert, as it is shown and sent."""
+        text = (f"{rule.title}: cleared for now" if rule.key in self._away
+                else self._messages.get(rule.key, rule.title))
+        return f"{text}. {_RECURRING_TEXT}" if rule.key in self._recurring else text
 
     # --- persistence ---------------------------------------------------------
 
@@ -652,6 +674,8 @@ class AlertEngine:
             "active": {key: tier.value for key, tier in self._active.items()},
             "notes": sorted(self._noted),
             "members": {key: sorted(flags) for key, flags in self._members.items()},
+            "recurring": sorted(self._recurring),
+            "raises": {key: [wall for _, wall in times] for key, times in self._raises.items()},
         }
 
     def _restore(self, saved: dict) -> None:
@@ -673,6 +697,17 @@ class AlertEngine:
                     known = {f for f in flags if isinstance(f, str)}
                     if known:
                         self._members[key] = known
+        recurring = saved.get("recurring")
+        if isinstance(recurring, list):
+            self._recurring = {k for k in recurring if isinstance(k, str) and k in self._active}
+        raises = saved.get("raises")
+        if isinstance(raises, dict):
+            for key, walls in raises.items():
+                if key in keys and isinstance(walls, list):
+                    times = [(None, w) for w in walls
+                             if type(w) in (int, float) and math.isfinite(w)]
+                    if times:
+                        self._raises[key] = times
 
     # --- evaluation ----------------------------------------------------------
 
@@ -691,43 +726,75 @@ class AlertEngine:
         return events
 
     def _step(self, rule: Rule, v: _View) -> AlertEvent | None:
-        key, mono, wall = rule.key, v.ctx.mono, v.ctx.wall
-        if key in self._active:
-            tier = self._active[key]
-            if rule.clear(v):
-                del self._active[key]
-                self._last_repeat.pop(key, None)
-                self._messages.pop(key, None)
-                self._members.pop(key, None)
-                return AlertEvent(wall, key, tier, "cleared", f"Cleared: {rule.title}")
-            if self._update(rule, v):
-                self._last_repeat[key] = mono
-                return AlertEvent(wall, key, tier, "raised", self._messages[key])
-            if tier is Tier.URGENT:
-                last = self._last_repeat.get(key)
-                if last is None:
-                    self._last_repeat[key] = mono
-                elif mono - last >= self._repeat_s:
-                    self._last_repeat[key] = mono
-                    message = self._messages.get(key, rule.title)
-                    return AlertEvent(wall, key, tier, "repeat", f"Still active: {message}")
+        key, mono = rule.key, v.ctx.mono
+        if key in self._active and key not in self._away:
+            if not rule.clear(v):
+                return self._still_active(rule, v)
+            if key not in self._recurring:
+                return self._clear(rule, v)
+            self._away.add(key)
+            self._held_s((key, _AWAY), True, mono)
             return None
+        opinion = None
         for i, trigger in enumerate(rule.triggers):
-            k = (key, i)
             result = trigger.cond(v)
-            if result is None:  # missing data: pause the hold timer
-                self._paused.setdefault(k, mono)
-                continue
-            if not result:  # false: reset the hold
-                self._pending.pop(k, None)
-                self._paused.pop(k, None)
-                continue
-            paused_at = self._paused.pop(k, None)
-            if paused_at is not None and k in self._pending:
-                self._pending[k] += mono - paused_at  # the gap is not evidence
-            since = self._pending.setdefault(k, mono)
-            if mono - since >= v.th[trigger.hold]:
+            held = self._held_s((key, i), result, mono)
+            if held is not None and held >= v.th[trigger.hold]:
                 return self._raise(rule, v)
+            if result is not None:
+                opinion = True
+        if key in self._away:
+            away = self._held_s((key, _AWAY), opinion, mono)
+            if away is not None and away >= FLAP_WINDOW_S:
+                return self._clear(rule, v)
+        return None
+
+    def _held_s(self, k: tuple[str, int], result: bool | None, mono: float) -> float | None:
+        """How long the condition with this timer has been true, None if it is not now."""
+        if result is None:  # missing data: pause the hold timer
+            self._paused.setdefault(k, mono)
+            return None
+        if not result:  # false: reset the hold
+            self._pending.pop(k, None)
+            self._paused.pop(k, None)
+            return None
+        paused_at = self._paused.pop(k, None)
+        if paused_at is not None and k in self._pending:
+            self._pending[k] += mono - paused_at  # the gap is not evidence
+        return mono - self._pending.setdefault(k, mono)
+
+    def _clear(self, rule: Rule, v: _View) -> AlertEvent:
+        key = rule.key
+        tier = self._active.pop(key)
+        self._last_repeat.pop(key, None)
+        self._messages.pop(key, None)
+        self._members.pop(key, None)
+        self._recurring.discard(key)
+        self._away.discard(key)
+        self._stop_timers(rule)
+        return AlertEvent(v.ctx.wall, key, tier, "cleared", f"Cleared: {rule.title}")
+
+    def _stop_timers(self, rule: Rule) -> None:
+        for i in (_AWAY, *range(len(rule.triggers))):
+            self._pending.pop((rule.key, i), None)
+            self._paused.pop((rule.key, i), None)
+
+    def _still_active(self, rule: Rule, v: _View, worse: bool = False) -> AlertEvent | None:
+        """Follow an alert whose condition is present. It is sent again if its tier is
+        worse now or a new flag joined it, and repeated if it is urgent."""
+        key, mono, wall = rule.key, v.ctx.mono, v.ctx.wall
+        tier = self._active[key]
+        if self._update(rule, v) or worse:
+            self._last_repeat[key] = mono
+            return AlertEvent(wall, key, tier, "raised", self._text(rule))
+        if tier is Tier.URGENT:
+            last = self._last_repeat.get(key)
+            if last is None:
+                self._last_repeat[key] = mono
+            elif mono - last >= self._repeat_s:
+                self._last_repeat[key] = mono
+                return AlertEvent(wall, key, tier, "repeat",
+                                  f"Still active: {self._text(rule)}")
         return None
 
     def _update(self, rule: Rule, v: _View) -> bool:
@@ -753,17 +820,36 @@ class AlertEngine:
         known |= flags
         return joined
 
-    def _raise(self, rule: Rule, v: _View) -> AlertEvent:
+    def _raise(self, rule: Rule, v: _View) -> AlertEvent | None:
+        key = rule.key
         tier = rule.tier(v.ctx) if callable(rule.tier) else rule.tier
-        for i in range(len(rule.triggers)):
-            self._pending.pop((rule.key, i), None)
-            self._paused.pop((rule.key, i), None)
-        self._active[rule.key] = tier
-        self._last_repeat[rule.key] = v.ctx.mono
+        self._stop_timers(rule)
+        if key in self._recurring:  # it was away and is back
+            self._away.discard(key)
+            tiers = list(Tier)
+            worse = tiers.index(tier) < tiers.index(self._active[key])
+            if worse:
+                self._active[key] = tier
+            return self._still_active(rule, v, worse)
+        self._active[key] = tier
+        self._last_repeat[key] = v.ctx.mono
         if rule.members is not None:
-            self._members[rule.key] = set(rule.members(v) or ())
-        message = self._messages[rule.key] = rule.message(v)
-        return AlertEvent(v.ctx.wall, rule.key, tier, "raised", message)
+            self._members[key] = set(rule.members(v) or ())
+        self._messages[key] = rule.message(v)
+        self._count_raise(key, v.ctx)
+        return AlertEvent(v.ctx.wall, key, tier, "raised", self._text(rule))
+
+    def _count_raise(self, key: str, ctx: Context) -> None:
+        """Note the raise. The alert is recurring if there were enough of them lately."""
+        recent = [
+            (mono, wall) for mono, wall in self._raises.pop(key, ())
+            # abs: after a restart the clock may be a little behind
+            if (abs(ctx.wall - wall) if mono is None else ctx.mono - mono) <= FLAP_WINDOW_S]
+        recent.append((ctx.mono, ctx.wall))
+        if len(recent) >= FLAP_COUNT:
+            self._recurring.add(key)
+        else:
+            self._raises[key] = recent
 
     def _expected_states(self, ctx: Context, events: list[AlertEvent]) -> tuple[str, ...] | None:
         """Split the battery's protection flags into expected states (INFO notes,

@@ -1033,6 +1033,34 @@ async def test_a_cycling_load_on_weak_solar_gives_few_messages_a_day(clock, stor
     assert len(rig.rec.events) <= 36, len(rig.rec.events)  # with the notes
 
 
+async def test_weak_solar_below_the_band_reports_no_charge_current_as_one_alert(clock, store):
+    """At or below low_soc charging is wanted, so there is no discharge guard: each load
+    of 12 minutes raises no_charge_current and each sunny pause of 15 minutes clears it."""
+    spy = SpyStore(store)
+    b = FakeBattery([
+        replace(bat(45, current=-6.0 if n % 27 < 12 else 2.0), ts=WALL0 + 60 * n)
+        for n in range(24 * 60)])
+    rig = Rig(clock, spy, config(), b)
+    seen = {}
+    for n in range(24 * 60):
+        await rig.polls(1)
+        seen[n] = {a["key"]: a["message"] for a in rig.svc.devices["battery"].status()["alerts"]}
+        clock.advance(60)
+    key = "no_charge_current"
+    # all alert keys: two normal raises and clears, and the third raise
+    assert [(e.key, e.kind) for e in rig.rec.events if e.tier is not Tier.INFO] == [
+        (key, "raised"), (key, "cleared"), (key, "raised"), (key, "cleared"), (key, "raised")]
+    again = (". This keeps coming back, so it is reported as one alert until it has stayed "
+             "away for 6 hours")
+    for n in range(3 * 27, 24 * 60):
+        if n % 27 >= 12:
+            assert seen[n] == {key: "No charge current: cleared for now" + again}, n
+        elif n % 27 >= 10:
+            assert seen[n] == {key: "Charging wanted but current is -6.0 A" + again}, n
+    # the alert state is written once at the start and with each of the five
+    assert len([c for c in spy.calls if c == ("set_state", "alerts")]) == 6
+
+
 class CyclingBattery(FakeBattery):
     """Read once a minute. The state of charge follows the current, and there is
     no charge current while the Charge MOS is off."""

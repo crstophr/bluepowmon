@@ -22,6 +22,8 @@ If a token is set, the page asks for it: it is the `token` under `[server]` in t
 | Events | Alerts, notes and changes, newest first. On a narrow screen it is not in the menu: tap an alert, or open a device's Events and follow "Events of everything" |
 | Settings | Options of the service, a link to the settings of each device, the unit for temperatures and the remembered token |
 
+An alert that [keeps coming back](../README.md#configuration) stays among the active alerts until it has been away for 6 hours. Its text says so, and "cleared for now" while its cause is away. Its later returns are not in Events.
+
 The page asks for the latest state every 5 seconds while it is visible. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
 Where older readings have been reduced to hourly summaries (`keep_days`), some values are missing before that time and the chart says so. A long time range can take a while to load on a Pi.
