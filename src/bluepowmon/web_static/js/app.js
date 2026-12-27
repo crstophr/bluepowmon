@@ -5,6 +5,7 @@ import {
 import { connect } from "./api.js";
 import { Devices } from "./device.js";
 import { localTime } from "./format.js";
+import { History } from "./history.js";
 import { Overview } from "./overview.js";
 
 const Later = () => html`<p class="notice">This screen is coming in a later step.</p>`;
@@ -15,7 +16,7 @@ const Later = () => html`<p class="notice">This screen is coming in a later step
 const SCREENS = [
   { id: "overview", title: "Overview", view: Overview, icon: "M4 13h6V4H4zM14 9h6V4h-6zM4 20h6v-3H4zM14 20h6v-7h-6z" },
   { id: "devices", title: "Devices", view: Devices, icon: "M3 7h16v10H3zM22 10v4M7 10v4M11 10v4" },
-  { id: "history", title: "History", view: Later, icon: "M3 3v18h18M7 15l4-5 4 3 5-7" },
+  { id: "history", title: "History", view: History, icon: "M3 3v18h18M7 15l4-5 4 3 5-7" },
   { id: "events", title: "Events", view: Later, wide: true, icon: "M6 17V11a6 6 0 0 1 12 0v6l2 1H4zM10 21h4" },
   { id: "settings", title: "Settings", view: Later, icon: "M4 7h9M19 7h1M4 17h1M11 17h9M13 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M5 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0" },
 ];
@@ -35,6 +36,7 @@ function App() {
       setRoute(route());
       scrollTo(0, 0);
     });
+    addEventListener("hashreplaced", () => setRoute(route())); // replaceHash in hash.js
   }, []);
   useEffect(() => { document.title = `${screen.title} · bluepowmon`; }, [screen]);
   if (state?.token) {
@@ -69,7 +71,7 @@ function Menu({ current, version }) {
 function Lost({ state }) {
   return html`
     <p class="lost"><strong>No connection to the Pi.</strong> ${state.lost}. Trying again.
-      ${state.status && ` The values below are from ${localTime(state.askedAt)}.`}</p>`;
+      ${state.status && ` The values below are from ${localTime(state.askedAt.wall)}.`}</p>`;
 }
 
 /** A fault in one screen leaves the menu usable. */

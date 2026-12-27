@@ -1,7 +1,8 @@
 // The first screen: active alerts, and a card for every battery with its chargers.
 import { html, useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
-import { freshness, history } from "./api.js";
+import { freshness, history, moment, since } from "./api.js";
 import { age, estimate, fieldParts, parts, show, sign } from "./format.js";
+import { deviceLink } from "./hash.js";
 import { paths, pointsOf } from "./spark.js";
 
 const TIERS = ["urgent", "warning", "info"];
@@ -9,11 +10,6 @@ const LINE_HOURS = 24;
 const LINE_POINTS = 96;
 const LINE_EVERY_MS = 300000;
 const LINE_RETRY_MS = 30000;
-
-/** The hash of a part of a device, and there of something in it. */
-export function deviceLink(name, ...path) {
-  return `#/devices/${[name, ...path].map(encodeURIComponent).join("/")}`;
-}
 
 /** The devices with their latest state, going by the state of connect(): `batteries`
  *  each with its linked `chargers`, and the `others`. `devices` is all of them. */
@@ -125,16 +121,16 @@ function Mode({ device }) {
 function DayLine({ device, field, time }) {
   const [found, setFound] = useState(null);
   const [failed, setFailed] = useState(false);
-  const due = useRef(0);
+  const asked = useRef(null); // {at, wait}: not again before that has passed
   useEffect(() => { // runs with every status, so only while the page is visible
-    if (Date.now() < due.current) return;
-    due.current = Infinity; // while this one is running
+    if (asked.current && since(asked.current.at) < asked.current.wait) return;
+    asked.current = { at: moment(), wait: Infinity }; // while this one is running
     history(device, [field.key], LINE_HOURS, LINE_POINTS).then((answer) => {
       setFound(answer);
-      due.current = Date.now() + LINE_EVERY_MS;
+      asked.current = { at: moment(), wait: LINE_EVERY_MS };
     }).catch(() => {
       setFailed(true);
-      due.current = Date.now() + LINE_RETRY_MS;
+      asked.current = { at: moment(), wait: LINE_RETRY_MS };
     });
   }, [time]);
   const points = pointsOf(found, field.key);

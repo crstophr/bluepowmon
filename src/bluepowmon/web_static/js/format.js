@@ -16,10 +16,7 @@ export function parts(value, unit = "", fine = false) {
   if (value === null || value === undefined) return ["–", ""];
   if (typeof value === "boolean") return [value ? "on" : "off", ""];
   if (typeof value !== "number") return [String(value), unit];
-  if (unit === "C") {
-    const fahrenheit = recall("temperature") === "F";
-    return [number(fahrenheit ? value * 1.8 + 32 : value, 1), fahrenheit ? "°F" : "°C"];
-  }
+  if (unit === "C") return [number(inShownUnit(value, unit), 1), shownUnit(unit)];
   const decimals = fine && unit === "V" ? 3 : DECIMALS[unit] ?? 3;
   const text = number(value, decimals, unit in DECIMALS && unit !== "Ah");
   return [SIGNED.has(unit) && sign(value, unit) > 0 ? `+${text}` : text, unit];
@@ -27,6 +24,26 @@ export function parts(value, unit = "", fine = false) {
 
 export function show(value, unit, fine) {
   return parts(value, unit, fine).join(" ").trim();
+}
+
+const inFahrenheit = (unit) => unit === "C" && recall("temperature") === "F";
+
+/** The unit that values in `unit` are shown in. */
+export function shownUnit(unit) {
+  if (unit !== "C") return unit;
+  return inFahrenheit(unit) ? "°F" : "°C";
+}
+
+/** A number in the unit it is shown in, for an axis; true and false are 1 and 0. */
+export function inShownUnit(value, unit) {
+  if (typeof value === "boolean") return Number(value);
+  if (typeof value !== "number") return null;
+  return inFahrenheit(unit) ? value * 1.8 + 32 : value;
+}
+
+/** A number at an axis whose numbers are `step` apart. */
+export function tick(value, step) {
+  return number(value, String(Number(step.toPrecision(6))).split(".")[1]?.length ?? 0, true);
 }
 
 /** How far apart two values are. Not the same as showing a value: 1 °C more is 1.8 °F
@@ -75,4 +92,35 @@ export function localTime(time) {
   return new Date(time).toLocaleString(undefined, {
     weekday: "short", hour: "2-digit", minute: "2-digit",
   });
+}
+
+const DAY = { day: "numeric", month: "short" };
+const CLOCK = { hour: "2-digit", minute: "2-digit" };
+const KINDS = { time: CLOCK, day: DAY, month: { month: "short", year: "numeric" } };
+
+/** Seconds as a short local time for an axis: its "time", "day" or "month". */
+export function shortTime(seconds, kind) {
+  return new Date(seconds * 1000).toLocaleString(undefined, KINDS[kind]);
+}
+
+/** Seconds as a local time that is clear years later, too. */
+export function fullTime(seconds) {
+  const time = new Date(seconds * 1000);
+  const year = time.getFullYear() !== new Date().getFullYear() && { year: "numeric" };
+  return time.toLocaleString(undefined, { weekday: "short", ...DAY, ...year, ...CLOCK });
+}
+
+/** From one time to another, in seconds; without `to`, until now. */
+export function timeRange(from, to) {
+  const [day, last] = [from, to].map((time) => time && shortTime(time, "day"));
+  const end = to ? `${last === day ? "" : `${last}, `}${shortTime(to, "time")}` : "now";
+  return `${day}, ${shortTime(from, "time")} to ${end}`;
+}
+
+/** How long something takes, exactly enough for a chart: "12 s", "29 min", "1.5 days". */
+export function duration(seconds) {
+  if (seconds < 90) return `${Math.round(seconds)} s`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min`;
+  if (seconds < 129600) return `${number(seconds / 3600, 1)} h`;
+  return `${number(seconds / 86400, 1)} days`;
 }

@@ -18,13 +18,16 @@ export class RequestError extends Error {
   }
 }
 
-async function send(path, { method = "GET", body, timeout = TIMEOUT_MS } = {}) {
+async function send(path, { method = "GET", body, timeout = TIMEOUT_MS, signal } = {}) {
   const token = recall("token");
   const headers = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (method === "POST") headers["Content-Type"] = "application/json";
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeout);
+  const stop = () => abort.abort();
+  signal?.addEventListener("abort", stop);
+  if (signal?.aborted) stop(); // while it waited for its turn
   let response, text;
   try {
     response = await fetch(path, {
@@ -36,6 +39,7 @@ async function send(path, { method = "GET", body, timeout = TIMEOUT_MS } = {}) {
     throw new RequestError(0, "No answer");
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
   let answer = null;
   try {
@@ -53,7 +57,8 @@ async function send(path, { method = "GET", body, timeout = TIMEOUT_MS } = {}) {
 let running = 0;
 const waiting = [];
 
-/** The JSON answer to a request under /api, or a RequestError. */
+/** The JSON answer to a request under /api, or a RequestError. An aborted `signal` ends
+ *  it; the service then stops looking, too. */
 export async function request(path, options) {
   while (running >= MAX_OTHERS) await new Promise((resolve) => waiting.push(resolve));
   running += 1;
@@ -65,9 +70,33 @@ export async function request(path, options) {
   }
 }
 
-export function history(device, fields, hours, points) {
-  const query = new URLSearchParams({ fields: fields.join(","), hours, points });
-  return request(`/api/devices/${encodeURIComponent(device)}/history?${query}`);
+export function history(device, fields, hours, points, { endHoursAgo = 0, signal } = {}) {
+  const query = new URLSearchParams(
+    { fields: fields.join(","), hours, points, end_hours_ago: endHoursAgo });
+  return request(`/api/devices/${encodeURIComponent(device)}/history?${query}`, { signal });
+}
+
+/** The events of a device, newest first. */
+export function events(device, hours, limit, signal) {
+  return request(`/api/events?${new URLSearchParams({ device, hours, limit })}`, { signal });
+}
+
+/** This moment, for since(). */
+export function moment() {
+  return { wall: Date.now(), mono: performance.now() };
+}
+
+/** Milliseconds since a moment(). The larger of two clocks: the wall clock can be set
+ *  back, and the other one may stand still while the device sleeps. */
+export function since({ wall, mono }) {
+  return Math.max(0, Date.now() - wall, performance.now() - mono);
+}
+
+let service = null; // the time of the service, and the moment that was asked for
+
+/** The time by the clock of the service, in seconds; this browser's may be wrong. */
+export function serviceNow() {
+  return (service.time + since(service.at)) / 1000;
 }
 
 function covers(catalogue, status) {
@@ -82,7 +111,7 @@ function covers(catalogue, status) {
  */
 export function freshness({ status, askedAt, lost }, name) {
   const { age_s, stale } = status.devices[name];
-  const age = age_s === null ? null : age_s + Math.max(0, Date.now() - askedAt) / 1000;
+  const age = age_s === null ? null : age_s + since(askedAt) / 1000;
   const past = stale || age === null || age > status.stale_after_s;
   return { age, stale: past, old: past || lost !== null };
 }
@@ -91,14 +120,14 @@ export function freshness({ status, askedAt, lost }, name) {
  * Asks for the status every few seconds while the page is visible, and tells
  * `changed` the state of the connection each time, also when only time has passed:
  *   catalogue, status   the last ones received, or null
- *   askedAt             when that status was asked for (Date.now). Not when it came: a
+ *   askedAt             the moment() that status was asked for. Not when it came: a
  *                       page that was asleep can get the answer long after
  *   lost                null, or why there has been no answer for some time
  *   token               null, or "missing" or "refused": nothing is asked until
  *                       useToken gives another one
  */
 export function connect(changed) {
-  let state = { catalogue: null, status: null, askedAt: 0, lost: null, token: null };
+  let state = { catalogue: null, status: null, askedAt: null, lost: null, token: null };
   let timer, failures = 0, busy = false;
   // Status requests in the order they were made. Not by the clock: it can be set back
   let asked = 0, applied = 0;
@@ -108,7 +137,10 @@ export function connect(changed) {
   /** Takes the answer of status request `turn`, unless a later one is there already. */
   function apply(turn, askedAt, status, change = {}) {
     const later = turn > applied;
-    if (later) applied = turn;
+    if (later) {
+      applied = turn;
+      service = { time: Date.parse(status.time), at: askedAt };
+    }
     set({ ...change, ...(later && { status, askedAt }), lost: null });
   }
 
@@ -118,7 +150,7 @@ export function connect(changed) {
     set({}); // the page may have been hidden or asleep: its values have aged
     if (busy) return;
     busy = true;
-    const turn = ++asked, askedAt = Date.now(), began = performance.now();
+    const turn = ++asked, askedAt = moment();
     const options = { timeout: POLL_TIMEOUT_MS };
     try {
       const status = await send("/api/status", options);
@@ -136,7 +168,7 @@ export function connect(changed) {
       }
     } finally {
       busy = false;
-      timer = setTimeout(poll, Math.max(1000, POLL_MS - (performance.now() - began)));
+      timer = setTimeout(poll, Math.max(1000, POLL_MS - (performance.now() - askedAt.mono)));
     }
   }
 
@@ -150,7 +182,7 @@ export function connect(changed) {
       await request(`/api/devices/${encodeURIComponent(device)}/refresh`,
         { method: "POST", timeout: REFRESH_TIMEOUT_MS });
       // That answer has the status too, but its age is unknown if the page slept
-      const turn = ++asked, askedAt = Date.now();
+      const turn = ++asked, askedAt = moment();
       try {
         apply(turn, askedAt, await request("/api/status", { timeout: POLL_TIMEOUT_MS }));
       } catch { /* the device was read; the poll brings it, or says what is wrong */ }

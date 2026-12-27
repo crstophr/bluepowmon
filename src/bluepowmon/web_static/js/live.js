@@ -2,7 +2,8 @@
 import { html, useEffect, useState } from "../vendor/htm-preact.module.js";
 import { history } from "./api.js";
 import { difference, fieldParts, parts, show } from "./format.js";
-import { Alerts, deviceLink } from "./overview.js";
+import { deviceLink } from "./hash.js";
+import { Alerts } from "./overview.js";
 import { Spark } from "./spark.js";
 
 const LINE_HOURS = 6;

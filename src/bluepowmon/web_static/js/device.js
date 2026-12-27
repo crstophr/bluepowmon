@@ -1,26 +1,20 @@
 // The Devices tab: the list of devices, and the frame around the parts of one device.
 import { html } from "../vendor/htm-preact.module.js";
-import { deviceLink, devicesNow, Heading } from "./overview.js";
+import { decoded, deviceLink } from "./hash.js";
+import { DeviceCharts } from "./history.js";
 import { Live } from "./live.js";
+import { devicesNow, Heading } from "./overview.js";
 
 const Later = () => html`<p class="notice">This part is coming in a later step.</p>`;
 
 // The parts of a device: the hash is #/devices/<name>/<id>, and what follows is the
-// part's `path`. In Charts that is the key of the field to show.
+// part's `path`. In Charts that is the keys of the fields to show, and the time.
 const PARTS = [
   { id: "live", title: "Live", view: Live },
-  { id: "charts", title: "Charts", view: Later },
+  { id: "charts", title: "Charts", view: DeviceCharts },
   { id: "settings", title: "Settings", view: Later },
   { id: "events", title: "Events", view: Later },
 ];
-
-function decoded(text) {
-  try {
-    return decodeURIComponent(text);
-  } catch {
-    return text; // a hash typed by hand
-  }
-}
 
 export function Devices({ path: [name, part, ...path], ...state }) {
   if (!name) return html`<${List} ...${devicesNow(state)} />`;
