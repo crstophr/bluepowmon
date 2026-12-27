@@ -582,6 +582,7 @@ class BatteryMonitor(DeviceMonitor):
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
+        self._latch_synced = False  # its cold latch is set, and that is on the disk
         self._new = False  # the latest reading was obtained in this poll
         # cell temperatures with their times: the last one, and as far back as one
         # that is TEMP_RISE_WINDOW_S[0] older
@@ -728,13 +729,33 @@ class BatteryMonitor(DeviceMonitor):
     # --- what the cold rule must not forget -------------------------------------
 
     def _save_controller(self) -> None:
-        """Save the state of the controller or, while there is none, how cold it was."""
+        """Save the state of the controller or, while there is none, how cold it was.
+        A cold latch is synced to the disk when it is set (and once in a run that starts
+        with it), so that a power cut cannot lose it. "On" stays blocked in this poll, so
+        none goes out before that. Losing a cleared one is the safe side."""
         with self.stages.stage("persist controller"):
             if self.controller is None:
                 self._save_cold_seen()
             else:
-                self._save_state(self._state_key("controller"),
-                                 json.dumps(self.controller.snapshot()))
+                snapshot = self.controller.snapshot()
+                latched = snapshot["cold_latched"] == "1"
+                self._save_state(self._state_key("controller"), json.dumps(snapshot),
+                                 durable=latched and not self._latch_synced)
+                self._latch_synced = latched
+
+    def _load_controller(self) -> tuple[dict[str, str] | None, bool]:
+        """The saved state of the controller, None if there is none, and whether it was
+        readable: if not, a cold latch may have been in it. Values that are not text are
+        left out, so the controller uses its defaults for them."""
+        try:
+            text = self._rt.store.get_state(self._state_key("controller"))
+            if text is None:
+                return None, True
+            saved = {k: v for k, v in json.loads(text).items() if isinstance(v, str)}
+        except Exception as exc:  # the database, or nonsense in it
+            log.debug("%s: controller state: %r", self.name, exc)
+            return None, False
+        return saved, saved.get("cold_latched") in ("0", "1")
 
     def _load_cold_seen(self) -> float:
         """What _save_cold_seen saved in an earlier run; inf if nothing. A value that makes
@@ -829,11 +850,16 @@ class BatteryMonitor(DeviceMonitor):
         self._save_limits()  # at once: a restart must not forget it
 
     def _start_control(self, limits: ColdLimits, limits_saved: bool) -> None:
+        saved, readable = self._load_controller()
         controller = ChargeController(
-            self.control, limits, saved=self._load_state(self._state_key("controller")),
-            limits_saved=limits_saved)
+            self.control, limits, saved=saved, limits_saved=limits_saved)
         controller.set_charging(self.charging)  # before its first step
         controller.note_cold(self._coldest_before)
+        if not readable:
+            controller.note_cold(-math.inf)  # sets the cold latch
+            log.warning("%s: the saved controller state could not be read; charging is held "
+                        "until the battery is seen warm (%.1f C or more)", self.name,
+                        limits.recover_c)
         self.limits, self.controller = limits, controller
 
     def _saved_limits(self) -> ColdLimits | None:
