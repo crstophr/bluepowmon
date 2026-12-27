@@ -80,7 +80,7 @@ class Decision:
     write_failed: bool  # attempts exhausted with no protection active
     write_undelivered: bool  # sends have not reached the battery for write_undelivered_s
     events: tuple[str, ...]
-    # high_soc, while loads have kept charging on well above it; else None
+    # high_soc, once loads have kept charging on well above it in this chain; else None
     guard_above_soc: int | None = None
     guard_chain: bool = False  # the guard is on, or was in the last discharge_guard_linger_s
 
@@ -172,9 +172,9 @@ class ChargeController:
         # discharge_guard_linger_s, or the mode changes. None = no chain.
         self._chain_soc: int | None = None  # state of charge at its start
         self._guard_off_at = -math.inf
-        self._early_ends = 0  # in this chain: ends by a charger on an overshoot
-        self._above_reported = False  # in this chain
-        self._above = False  # see _update_guard_above
+        # in this chain: ends by a charger on an overshoot that switched charging off
+        self._early_ends = 0
+        self._above = False  # in this chain, see _update_guard_above
         self._attempts = 0
         self._last_send: float | None = None
         self._write_failed = False
@@ -273,7 +273,7 @@ class ChargeController:
         elif t >= self._limits.recover_c:
             self._cold_latched = False
 
-    def _update_guard(self, mono: float, r: BatteryReading, events: list[str]) -> None:
+    def _update_guard(self, mono: float, r: BatteryReading, events: list[str]) -> bool:
         """The discharge guard: with Charge MOS off, a load's current runs through the
         body diode of that MOSFET and heats it, so a load switches charging on.
 
@@ -285,12 +285,14 @@ class ChargeController:
           discharge, for the release time (see _charger_release_s). After
           GUARD_EARLY_ENDS of these on an overshoot, loads plainly keep coming with a
           strong charger there, and this no longer ends the guard in this chain: the
-          battery charges until the loads stop; or
+          battery charges until the loads stop. (One that switches nothing off, because
+          something else wants charging, does not count); or
         - the loads have gone: the last reading at discharge_guard_a or more is
           discharge_guard_linger_s old, and the discharge has been below
           discharge_release_a for discharge_release_s.
 
-        Until then charging stays allowed. Without a charger that changes nothing."""
+        Until then charging stays allowed. Without a charger that changes nothing.
+        Returns whether a charger has just ended the guard on an overshoot."""
         cfg = self._cfg
         load = r.current <= -cfg.discharge_guard_a
         if not self._guard_active:
@@ -298,7 +300,7 @@ class ChargeController:
                 self._end_guard_chain()
             if r.charge_mos_on or not load:
                 self._guard_since = None
-                return
+                return False
             if self._guard_since is None:
                 self._guard_since = mono
             if mono - self._guard_since >= cfg.discharge_guard_hold_s:
@@ -309,7 +311,7 @@ class ChargeController:
                 if self._chain_soc is None:
                     self._chain_soc = r.soc
                 events.append("guard_on")
-            return
+            return False
         if load:
             self._last_load = mono
         if r.current <= -cfg.discharge_release_a:
@@ -332,16 +334,16 @@ class ChargeController:
         )
         if charger:
             self._charger_releases.append(mono)
-            self._early_ends += self._overshoot(r)
         if charger or loads_gone:
             self._guard_active = False
             self._guard_off_at = mono
             events.append("guard_off")
+        return charger and self._overshoot(r)
 
     def _end_guard_chain(self) -> None:
         self._chain_soc = None
         self._early_ends = 0
-        self._above_reported = self._above = False
+        self._above = False
 
     def _overshoot(self, r: BatteryReading) -> bool:
         """The state of charge is above the band, and well above the one this chain of
@@ -498,19 +500,18 @@ class ChargeController:
 
     def _update_guard_above(self, mode: Mode | None, r: BatteryReading) -> None:
         """Whether to report that loads have kept charging on well above the band: from
-        the first overshoot of a chain, until the chain ends or the state of charge is
-        back in the band."""
-        if mode is not Mode.STORAGE or r.soc < self._cfg.high_soc:
-            self._above = False
-        elif (
-            self._guard_active
+        the first overshoot of a chain until the chain ends (_end_guard_chain). Not only
+        until the state of charge is back in the band: with sun by day and loads all the
+        time, one chain goes on for days and rises above the band on each of them."""
+        if (
+            mode is Mode.STORAGE
+            and self._guard_active
             and r.charge_mos_on
             and self._overshoot(r)
-            and not self._above_reported
             # nothing else wants charging
             and not (self._charging == "on" or self._calibrating or self._low_cell)
         ):
-            self._above = self._above_reported = True
+            self._above = True
 
     def _wanted(
         self, mono: float, wall: float, clock_ok: bool, mode: Mode | None, r: BatteryReading,
@@ -579,11 +580,13 @@ class ChargeController:
                 events.append("low_cell_off")
 
         self._update_cold_latch(r)
-        self._update_guard(mono, r, events)
+        early_end = self._update_guard(mono, r, events)
         self._update_calibration(mono, wall, clock_ok, mode, r, events)
 
         # Rule 2: wanted state.
         wanted = self._wanted(mono, wall, clock_ok, mode, r, events)
+        if early_end and not wanted:
+            self._early_ends += 1
         self._update_guard_above(mode, r)
         if (mode, wanted) != self._attempt_key:
             self._attempt_key = (mode, wanted)

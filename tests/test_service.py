@@ -1078,6 +1078,29 @@ async def test_messages_and_writes_of_a_day_with_loads(
     assert sent.count(("discharge_guard", "raised")) == 1
 
 
+async def test_loads_above_the_band_stay_reported_for_days(clock, store):
+    # 8 hours of sun a day, and a load all day and night: each night the battery comes
+    # back into the band, and each day it charges far above it
+    def current(m):
+        return -10.0 if m % 30 < 12 else 30.0 if m % 1440 < 480 else -2.0
+
+    b = CyclingBattery(58, current, 200)
+    rig = Rig(clock, store, config(), b)
+    days_above, back_in_band = set(), False
+    for minute in range(3 * 1440):
+        clock.advance(60)
+        await rig.polls(1)
+        shown = [a["message"] for a in rig.bat.engine.active() if a["key"] == "guard_above_band"]
+        if b.soc >= 65:
+            days_above.add(minute // 1440)
+            assert shown, (minute, b.soc)
+        elif days_above and b.soc < 60:
+            back_in_band = True
+            assert f"State of charge now {int(b.soc)}%" in shown[0]
+    assert days_above == {0, 1, 2} and back_in_band
+    assert [e.kind for e in rig.rec.events if e.key == "guard_above_band"] == ["raised"]
+
+
 # --- a low cell --------------------------------------------------------------
 
 def low_cell(n, **kw):

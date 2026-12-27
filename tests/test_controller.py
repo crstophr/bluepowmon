@@ -526,9 +526,10 @@ def test_loads_above_the_band_are_reported_once_in_a_chain():
 
     assert above(60, 63) is None
     assert above(120, 64) == 60
-    assert above(180, 60) == 60  # not yet back in the band
-    assert above(240, 59) is None
-    assert above(300, 70) is None  # once in a chain
+    # until the chain ends, also in the band and below it: the loads can go on for days
+    assert above(180, 59) == 60
+    assert above(240, 45) == 60
+    assert above(300, 70) == 60
 
 
 def test_the_report_of_loads_above_the_band_ends_with_the_chain_or_the_mode():
@@ -619,6 +620,31 @@ def test_after_two_early_ends_only_the_end_of_the_loads_ends_the_guard():
         assert d.guard_active and d.wanted_on and d.command is Command.NONE
     d = step(c, 3060 + 21600, S, on(20.0, soc=90))
     assert "guard_off" in d.events and d.command is Command.CHARGE_OFF
+
+
+@pytest.mark.parametrize("why", ["on", "calibration", "low cell"])
+def test_an_early_end_that_does_not_switch_charging_off_is_not_counted(why):
+    c = low_cell_ctl() if why == "low cell" else ctl()
+    charger_release_s(c, 0)  # the chain begins at 61 %
+    if why == "on":
+        c.set_charging("on")
+    c._calibrating = why == "calibration"
+    c._low_cell = why == "low cell"
+    for t in (1000, 2000, 3000):
+        assert early_end(c, t)
+        assert step(c, t + 780, S, on(20.0, soc=70)).wanted_on  # for the other reason
+    c.set_charging("auto")
+    c._calibrating = c._low_cell = False
+    assert early_end(c, 4000) and early_end(c, 5000)  # both are still there
+    assert not early_end(c, 6000)
+
+
+def test_an_early_end_counts_with_the_option_off():
+    c = ctl()
+    c.set_charging("off")
+    charger_release_s(c, 0)
+    assert early_end(c, 1000) and early_end(c, 2000)
+    assert not early_end(c, 3000)
 
 
 def test_a_new_chain_has_its_early_ends_again():

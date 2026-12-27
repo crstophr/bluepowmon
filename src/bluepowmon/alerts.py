@@ -482,11 +482,13 @@ RULES: list[Rule] = [
           lambda v: "Discharge guard: a load drew a large current while charging was off. To "
                     "protect the battery's charge switch, charging is allowed when such a "
                     "load comes and for some time after it"),
-    _rule("guard_above_band", "Loads keep charging on above the storage band", W,
+    # active until that chain ends, so the text must be true below the band, too
+    _rule("guard_above_band", "Loads override the storage band", W,
           _when_battery(lambda r, v: _guard_above(v)), _not(_guard_above),
-          lambda v: "Loads keep overriding the storage band. If they go on, the battery "
-                    f"charges until some hours after they stop: state of charge {SOC(v)}% "
-                    f"(limit {v.ctx.decision.guard_above_soc}%)"),
+          lambda v: "Loads have been overriding the storage band. If they go on, a charger "
+                    "can charge the battery up to full, until some hours after they stop. "
+                    f"State of charge now {SOC(v)}% "
+                    f"(the band ends at {v.ctx.decision.guard_above_soc}%)"),
     _rule("mos_warm_charge_off", "MOS warm with charge off", W,
           _when_battery(_mos_warm_charge_off), _cmp(MOS_T, le, "mos_warm_charge_off_clear"),
           lambda v: f"MOS temperature {MOS_T(v):.1f} C "

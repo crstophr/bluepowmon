@@ -438,14 +438,18 @@ def test_loads_above_the_band_show_the_present_state_of_charge():
     assert kinds(run(eng, [0], battery=None, **above), "guard_above_band") == []
     [ev] = [e for e in run(eng, [60], battery=bat(soc=64), **above)
             if e.key == "guard_above_band"]
-    text = ("Loads keep overriding the storage band. If they go on, the battery charges until "
-            "some hours after they stop: state of charge {}% (limit 60%)")
+    text = ("Loads have been overriding the storage band. If they go on, a charger can charge "
+            "the battery up to full, until some hours after they stop. State of charge now {}% "
+            "(the band ends at 60%)")
     assert ev.kind == "raised" and ev.message == text.format(64)
     assert kinds(run(eng, [120], battery=bat(soc=71), **above), "guard_above_band") == []
     assert shown() == [text.format(71)]
     run(eng, [180], battery=None, **above)
     assert shown() == [text.format(71)]
-    assert kinds(run(eng, [240], mode=S, battery=bat(soc=59)), "guard_above_band") == ["cleared"]
+    # at night the battery is back below the band, and the loads go on
+    assert kinds(run(eng, [240], battery=bat(soc=48), **above), "guard_above_band") == []
+    assert shown() == [text.format(48)]
+    assert kinds(run(eng, [300], mode=S, battery=bat(soc=71)), "guard_above_band") == ["cleared"]
 
 
 def test_the_discharge_guard_is_one_alert_while_it_goes_off_and_on():
