@@ -97,7 +97,10 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "mos_warm_charge_off": 60.0, "mos_warm_charge_off_clear": 55.0,
     "mos_warm_charge_off_hold_s": 60,
     "capacity_drop": 0.95, "capacity_drop_clear": 0.96, "capacity_drop_hold_s": 0,
-    "cold_blocked_long_s": 86400, "cold_blocked_long_soc": 40, "cold_blocked_long_hold_s": 0,
+    "cold_blocked_long_s": 86400,
+    "cold_blocked_long_soc": 40,  # the limit of cold_blocked_low; config files have this name
+    "cold_blocked_long_hold_s": 0,  # no longer read; config files and options may have it
+    "cold_blocked_low_hold_s": 0,
     "above_band": 65, "above_band_clear": 65, "above_band_hold_s": 604800,
     "charger_fault_hold_s": 60,
     "charger_hot": 60, "charger_hot_clear": 55, "charger_hot_hold_s": 60,
@@ -140,11 +143,15 @@ class Trigger:
 @dataclass(frozen=True)
 class Rule:
     key: str
-    title: str  # used for cleared and restored-repeat messages
+    title: str  # used for cleared messages, and while no message is known
     tier: Tier | Callable[[Context], Tier]
     triggers: tuple[Trigger, ...]
     clear: Cond
-    message: Callable[[_View], str]  # called only when the rule raises
+    # called when the rule raises, and while it is active: then a value may be missing
+    message: Callable[[_View], str]
+    # the flags behind the alert, None when the data is missing: one that joins an
+    # active alert raises it again
+    members: Callable[[_View], frozenset[str] | None] | None = None
 
 
 # --- getters: return None when their input data is missing ------------------
@@ -304,6 +311,15 @@ def _unexpected_warnings(r: BatteryReading, v: _View) -> tuple[str, ...]:
                  if not (at_full and classify_flag(f) == "over_voltage"))
 
 
+def _protection_flags(v: _View) -> frozenset[str] | None:
+    return None if v.unexpected is None else frozenset(v.unexpected)
+
+
+def _warning_flags(v: _View) -> frozenset[str] | None:
+    r = v.ctx.battery
+    return None if r is None else frozenset(_unexpected_warnings(r, v))
+
+
 def _cell_spread(r: BatteryReading, v: _View) -> bool | None:
     spread = SPREAD(v)
     if spread is None:
@@ -360,9 +376,11 @@ def _no_charge_tier(ctx: Context) -> Tier:
 
 # --- the rules ---------------------------------------------------------------
 
-def _rule(key: str, title: str, tier, raise_: Cond, clear: Cond, message) -> Rule:
+def _rule(key: str, title: str, tier, raise_: Cond, clear: Cond, message,
+          members=None) -> Rule:
     """A rule with one trigger whose hold time is <key>_hold_s."""
-    return Rule(key, title, tier, (Trigger(raise_, f"{key}_hold_s"),), clear, message)
+    return Rule(key, title, tier, (Trigger(raise_, f"{key}_hold_s"),), clear, message,
+                members)
 
 
 def _band(key: str, title: str, tier: Tier, get: Get, low: bool, message) -> Rule:
@@ -377,7 +395,8 @@ U, W = Tier.URGENT, Tier.WARNING
 RULES: list[Rule] = [
     # urgent
     _rule("protection", "Battery protection", U, _protection, _not(_protection),
-          lambda v: f"Battery protection or fault: {', '.join(v.unexpected or ())}"),
+          lambda v: f"Battery protection or fault: {', '.join(v.unexpected or ())}",
+          _protection_flags),
     _band("soc_urgent", "Very low state of charge", U, SOC, True,
           lambda v: f"State of charge {SOC(v)}% (below {v.th['soc_urgent']:g}%)"),
     _band("cell_low", "Low cell voltage", U, MIN_CELL, True,
@@ -409,7 +428,8 @@ RULES: list[Rule] = [
           _when_battery(lambda r, v: bool(_unexpected_warnings(r, v))),
           _when_battery(lambda r, v: not _unexpected_warnings(r, v)),
           lambda v: "Battery warning: "
-                    + ", ".join(_unexpected_warnings(v.ctx.battery, v))),
+                    + ", ".join(_unexpected_warnings(v.ctx.battery, v)),
+          _warning_flags),
     _rule("battery_silent", "Battery silent", W,
           _silent(lambda c: c.battery_age_s, "battery_silent"),
           _battery_back,
@@ -447,11 +467,14 @@ RULES: list[Rule] = [
           lambda v: f"Full capacity {v.ctx.battery.full_ah:.1f} Ah, "
                     f"{FULL_RATIO(v) * 100:.0f}% of the best seen ({v.ctx.max_full_ah:.1f} Ah)"),
     Rule("cold_blocked_long", "Charging blocked by cold", W,
-         (Trigger(_cold_blocked, "cold_blocked_long_s"),
-          Trigger(_cold_blocked_low_soc, "cold_blocked_long_hold_s")),
+         (Trigger(_cold_blocked, "cold_blocked_long_s"),),
          _not(_cold_blocked),
          lambda v: "Charging blocked by cold" + (
              "" if SOC(v) is None else f", state of charge {SOC(v)}%")),
+    _rule("cold_blocked_low", "Charging blocked by cold and the charge is low", W,
+          _cold_blocked_low_soc, _not(_cold_blocked),
+          lambda v: f"Charging blocked by cold and the charge is low: {SOC(v)}% "
+                    f"(limit {v.th['cold_blocked_long_soc']:g}%)"),
     _rule("above_band", "Above storage band", W, _when_battery(_above_band),
           _or_not_storage(_cmp(SOC, le, "above_band_clear")),
           lambda v: f"State of charge {SOC(v)}% in storage for a week; consider a discharge"),
@@ -516,6 +539,8 @@ class AlertEngine:
         # persisted (see snapshot)
         self._active: dict[str, Tier] = {}
         self._noted: set[str] = set()
+        # flags reported since the alert was raised; no entry = not known
+        self._members: dict[str, set[str]] = {}
         # monotonic, never persisted
         self._pending: dict[tuple[str, int], float] = {}
         self._paused: dict[tuple[str, int], float] = {}  # when each hold timer was paused
@@ -536,8 +561,8 @@ class AlertEngine:
         self._repeat_s = urgent_repeat_s
 
     def active(self) -> list[dict[str, str]]:
-        """The active alerts. The message is the one from when it was raised; after
-        a restart that is not known and the title stands in."""
+        """The active alerts. The message has the values of the last reading; after
+        a restart the title stands in until there is one."""
         return [
             {"key": r.key, "tier": self._active[r.key].value, "title": r.title,
              "message": self._messages.get(r.key, r.title)}
@@ -550,6 +575,7 @@ class AlertEngine:
         return {
             "active": {key: tier.value for key, tier in self._active.items()},
             "notes": sorted(self._noted),
+            "members": {key: sorted(flags) for key, flags in self._members.items()},
         }
 
     def _restore(self, saved: dict) -> None:
@@ -564,6 +590,13 @@ class AlertEngine:
         notes = saved.get("notes")
         if isinstance(notes, list):
             self._noted = {n for n in notes if n in _NOTE_KEYS}
+        members = saved.get("members")
+        if isinstance(members, dict):
+            for key, flags in members.items():
+                if key in self._active and isinstance(flags, list):
+                    known = {f for f in flags if isinstance(f, str)}
+                    if known:
+                        self._members[key] = known
 
     # --- evaluation ----------------------------------------------------------
 
@@ -589,7 +622,11 @@ class AlertEngine:
                 del self._active[key]
                 self._last_repeat.pop(key, None)
                 self._messages.pop(key, None)
+                self._members.pop(key, None)
                 return AlertEvent(wall, key, tier, "cleared", f"Cleared: {rule.title}")
+            if self._update(rule, v):
+                self._last_repeat[key] = mono
+                return AlertEvent(wall, key, tier, "raised", self._messages[key])
             if tier is Tier.URGENT:
                 last = self._last_repeat.get(key)
                 if last is None:
@@ -617,6 +654,26 @@ class AlertEngine:
                 return self._raise(rule, v)
         return None
 
+    def _update(self, rule: Rule, v: _View) -> bool:
+        """Bring the message of an active alert up to date, if there is data for it.
+        True if a flag that was not reported yet has joined it."""
+        key = rule.key
+        if (v.ctx.charger if key in _CHARGER_KEYS else v.ctx.battery) is None:
+            return False
+        flags = None if rule.members is None else rule.members(v)
+        if rule.members is not None and not flags:
+            return False
+        try:
+            self._messages[key] = rule.message(v)
+        except (TypeError, ValueError, AttributeError):
+            pass  # a value is missing: the last message stays
+        if not flags:
+            return False
+        known = self._members.setdefault(key, set(flags))
+        joined = not flags <= known
+        known |= flags
+        return joined
+
     def _raise(self, rule: Rule, v: _View) -> AlertEvent:
         tier = rule.tier(v.ctx) if callable(rule.tier) else rule.tier
         for i in range(len(rule.triggers)):
@@ -624,6 +681,8 @@ class AlertEngine:
             self._paused.pop((rule.key, i), None)
         self._active[rule.key] = tier
         self._last_repeat[rule.key] = v.ctx.mono
+        if rule.members is not None:
+            self._members[rule.key] = set(rule.members(v) or ())
         message = self._messages[rule.key] = rule.message(v)
         return AlertEvent(v.ctx.wall, rule.key, tier, "raised", message)
 

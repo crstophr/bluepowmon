@@ -127,6 +127,10 @@ ROWS = [
      {"battery": bat(soc=30, charge_mos_on=False, cell_temp_c=-5.0),
           "decision": dec(cold_blocked=True)},
      {"battery": bat(soc=30, charge_mos_on=False, cell_temp_c=-5.0)}),
+    ("cold_blocked_low", Tier.WARNING,
+     {"battery": bat(soc=39, charge_mos_on=False, cell_temp_c=-5.0),
+          "decision": dec(cold_blocked=True)},
+     {"battery": bat(soc=39, charge_mos_on=False, cell_temp_c=-5.0)}),
     ("above_band", Tier.WARNING,
      {"mode": S, "battery": bat(soc=70, charge_mos_on=False), "decision": dec(wanted_on=False)},
      {"mode": S, "battery": bat(soc=65, charge_mos_on=False), "decision": dec(wanted_on=False)}),
@@ -439,6 +443,32 @@ def test_cold_blocked_long_after_a_day():
     assert kinds(run(eng, [86400], **blocked), "cold_blocked_long") == ["raised"]
 
 
+def test_low_charge_while_cold_blocked_is_its_own_alert():
+    eng = engine()
+
+    def blocked(soc):
+        return {"battery": bat(soc=soc, charge_mos_on=False, cell_temp_c=-5.0),
+                "decision": dec(cold_blocked=True)}
+    events = run(eng, [0, 86400], **blocked(60))
+    assert kinds(events, "cold_blocked_long") == ["raised"]
+    assert kinds(events, "cold_blocked_low") == []
+    [ev] = run(eng, [86460], **blocked(39))
+    assert (ev.key, ev.kind, ev.tier) == ("cold_blocked_low", "raised", Tier.WARNING)
+    assert "39%" in ev.message
+    assert run(eng, [86520], **blocked(38)) == []
+    # both end when the cold no longer blocks, whatever the charge
+    events = run(eng, [86580], battery=bat(soc=38, charge_mos_on=False))
+    assert [(e.key, e.kind) for e in events] == [
+        ("cold_blocked_long", "cleared"), ("cold_blocked_low", "cleared")]
+
+
+def test_low_charge_while_cold_blocked_does_not_raise_the_day_long_alert():
+    events = run(engine(), [0, 86399], decision=dec(cold_blocked=True),
+                 battery=bat(soc=39, charge_mos_on=False, cell_temp_c=-5.0))
+    assert kinds(events, "cold_blocked_low") == ["raised"]
+    assert kinds(events, "cold_blocked_long") == []
+
+
 def test_wall_clock_jump_does_not_fire_holds_or_repeats():
     eng = engine(repeat=1800)
     low = {"battery": bat(soc=14)}
@@ -587,7 +617,7 @@ def test_above_band_and_soc_falling_clear_on_leaving_storage():
 def test_cold_blocked_long_message_without_soc():
     eng = engine()
     blocked = {"battery": None, "decision": dec(cold_blocked=True)}
-    # no battery reading: the unknown-SOC trigger is paused, the plain one still raises
+    # no battery reading: the alert for a low charge waits, this one still raises
     [ev] = [e for e in run(eng, [0, 86400], **blocked) if e.key == "cold_blocked_long"]
     assert ev.message == "Charging blocked by cold"
     assert "None" not in ev.message
@@ -731,8 +761,13 @@ def test_active_lists_the_alerts():
     assert eng.active() == [{
         "key": "soc_low", "tier": "warning", "title": "Low state of charge",
         "message": "State of charge 24% (below 25%)"}]
-    # after a restart the message is not known any more: the title stands in
-    assert engine(saved=eng.snapshot()).active()[0]["message"] == "Low state of charge"
+    # after a restart the title stands in until there is a reading
+    restored = engine(saved=eng.snapshot())
+    assert restored.active()[0]["message"] == "Low state of charge"
+    run(restored, [0], battery=None)
+    assert restored.active()[0]["message"] == "Low state of charge"
+    run(restored, [60], battery=bat(soc=23))
+    assert restored.active()[0]["message"] == "State of charge 23% (below 25%)"
     run(eng, [60], battery=bat(soc=55))
     assert eng.active() == []
 
@@ -756,3 +791,115 @@ def test_requested_discharge_off_clears_the_alert_already_raised():
     run(eng, [0, 200], **off)
     events = run(eng, [260], **off, discharge_off_requested=True)
     assert kinds(events, "unrequested_mos_off") == ["cleared"]
+
+
+# --- the present value, and flags that join an active alert --------------------
+
+def test_a_repeat_has_the_present_value():
+    eng = engine(repeat=1800, soc_urgent_hold_s=0)
+    run(eng, [0], battery=bat(soc=14))
+    [ev] = [e for e in run(eng, [1800], battery=bat(soc=9)) if e.key == "soc_urgent"]
+    assert (ev.kind, ev.message) == ("repeat", "Still active: State of charge 9% (below 15%)")
+
+
+def test_active_shows_the_present_value():
+    eng = engine(soc_low_hold_s=0)
+    run(eng, [0], battery=bat(soc=24))
+    run(eng, [60], battery=bat(soc=20))
+    assert [a["message"] for a in eng.active()] == ["State of charge 20% (below 25%)"]
+
+
+def test_active_shows_the_present_value_of_a_charger():
+    eng = engine(charger_hot_hold_s=0)
+    run(eng, [0], charger=chg(controller_temp_c=61), battery=None)
+    run(eng, [60], charger=chg(controller_temp_c=70), battery=None)
+    assert [a["message"] for a in eng.active()] == ["Charger temperature 70 C (above 60 C)"]
+
+
+def test_a_repeat_without_data_keeps_the_last_text():
+    eng = engine(repeat=1800, soc_urgent_hold_s=0)
+    run(eng, [0], battery=bat(soc=14))
+    run(eng, [60], battery=bat(soc=12))
+    [ev] = [e for e in run(eng, [1800], battery=None) if e.key == "soc_urgent"]
+    assert (ev.kind, ev.message) == ("repeat", "Still active: State of charge 12% (below 15%)")
+
+
+@pytest.mark.parametrize("key,raising,missing", [
+    ("cell_low", {"battery": cells(2.9, 3.3, 3.3, 3.3)}, {"battery": cells()}),
+    ("cell_temp_high", {"battery": bat(cell_temp_c=51.0)}, {"battery": bat(cell_temp_c=None)}),
+    ("temp_rising", {"cell_temp_rise_per_min": 1.5}, {}),
+    ("capacity_drop", {"max_full_ah": 120.0}, {}),
+    ("charger_hot", {"charger": chg(controller_temp_c=61)},
+     {"charger": chg(controller_temp_c=None)}),
+    ("voltage_mismatch", {"charger": chg(battery_voltage=13.6)}, {"battery": None}),
+])
+def test_a_missing_value_keeps_the_last_text(key, raising, missing):
+    eng = engine()
+
+    def message():
+        return {a["key"]: a["message"] for a in eng.active()}[key]
+    run(eng, [0, LONG], **raising)
+    before = message()
+    assert kinds(run(eng, [LONG + 60], **missing), key) == []
+    assert message() == before
+
+
+ONE = {"battery": bat(protections=("discharge_overcurrent",))}
+TWO = {"battery": bat(protections=("discharge_overcurrent", "short_circuit"))}
+ONE_TEXT = "Battery protection or fault: discharge_overcurrent"
+TWO_TEXT = "Battery protection or fault: discharge_overcurrent, short_circuit"
+
+
+def test_a_second_protection_flag_raises_again_once():
+    eng = engine(repeat=1800)
+    assert kinds(run(eng, [0], **ONE), "protection") == ["raised"]
+    [ev] = run(eng, [1000], **TWO)
+    assert (ev.key, ev.kind, ev.tier, ev.message) == (
+        "protection", "raised", Tier.URGENT, TWO_TEXT)
+    # the repeat timer starts again, and a flag that goes and comes back is known
+    assert run(eng, [1800], **TWO) == []
+    assert run(eng, [1860], **ONE) == []
+    assert eng.active()[0]["message"] == ONE_TEXT
+    assert run(eng, [1920], battery=None) == []
+    assert run(eng, [1980, 2799], **TWO) == []
+    assert kinds(run(eng, [2800], **TWO), "protection") == ["repeat"]
+    # once cleared, nothing is known any more
+    assert kinds(run(eng, [2860]), "protection") == ["cleared"]
+    assert kinds(run(eng, [2920], **ONE), "protection") == ["raised"]
+    assert kinds(run(eng, [2980], **TWO), "protection") == ["raised"]
+
+
+def test_a_second_warning_flag_raises_again_once():
+    eng = engine()
+    first = {"battery": bat(warnings=("cell_overdischarge",))}
+    both = {"battery": bat(warnings=("cell_overdischarge", "discharge_overcurrent"))}
+    assert kinds(run(eng, [0, 60], **first), "battery_warning_flag") == ["raised"]
+    [ev] = run(eng, [120, 180, 240], **both)
+    assert (ev.key, ev.kind, ev.tier) == ("battery_warning_flag", "raised", Tier.WARNING)
+    assert ev.message == "Battery warning: cell_overdischarge, discharge_overcurrent"
+
+
+def test_known_flags_survive_a_restart():
+    old = engine()
+    run(old, [0], **TWO)
+    run(old, [60], **ONE)
+    snap = json.loads(json.dumps(old.snapshot()))
+    assert snap["members"] == {"protection": ["discharge_overcurrent", "short_circuit"]}
+    eng = engine(saved=snap)
+    assert run(eng, [0], battery=None) == []
+    assert run(eng, [60], **ONE) == []
+    assert run(eng, [120], **TWO) == []
+    third = {"battery": bat(protections=("discharge_overcurrent",), faults=("charge_mos",))}
+    assert kinds(run(eng, [180], **third), "protection") == ["raised"]
+    run(eng, [240])
+    assert eng.snapshot()["members"] == {}
+
+
+@pytest.mark.parametrize("members", [
+    {}, {"members": None}, {"members": {"protection": "x"}}, {"members": {"protection": [1]}}])
+def test_a_state_saved_by_the_version_before_does_not_raise_again(members):
+    eng = engine(saved={"active": {"protection": "urgent"}, "notes": [], **members})
+    assert run(eng, [0], battery=None) == []
+    assert run(eng, [60], **ONE) == []
+    assert eng.active()[0]["message"] == ONE_TEXT
+    assert kinds(run(eng, [120], **TWO), "protection") == ["raised"]

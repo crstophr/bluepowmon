@@ -93,13 +93,17 @@ deadman_fail_after_s = 3600
 # Appended to deadman_url to signal failure (empty disables). It must be
 # empty if deadman_url contains a "?".
 deadman_fail_suffix = "/fail"
-# Seconds between repeats of an urgent alert.
+# Seconds between repeats of an urgent alert. A repeat has the values of the last reading.
 urgent_repeat_s = 1800
 
 [alerts]
 # Threshold overrides by alert name, for example: some_alert = 3.0
 # Change <name> and <name>_clear together: if they are the wrong way round, the service
 # logs a warning at the start, and the alert can raise and clear over and over.
+# While the cold blocks charging, cold_blocked_low warns when the charge is below
+# cold_blocked_long_soc (40 %) for cold_blocked_low_hold_s (0 s), and cold_blocked_long
+# after cold_blocked_long_s (1 day) at any charge. cold_blocked_long_hold_s is no longer
+# used; a file that has it still loads.
 
 [mcp]
 # Lets an LLM read this system and change it: see docs/mcp.md.
