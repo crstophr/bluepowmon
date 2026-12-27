@@ -410,6 +410,36 @@ async def test_battery_silent_still_raises_with_stale_reading_hidden(clock, stor
     assert len(rig.raised("battery_silent_urgent")) == 1
 
 
+async def test_silence_after_a_restart_does_not_read_as_a_short_one(clock, store):
+    away = [DriverError("not advertising")]
+    old = Rig(clock, store, config(charger=True), FakeBattery([bat(), *away]),
+              charger=FakeCharger([chg(), *away]))
+    await old.polls(181)  # 3 h
+    rig = Rig(clock, store, config(charger=True), FakeBattery(away), charger=FakeCharger(away))
+
+    def texts(kind):
+        return {a["key"]: a["message"] for a in rig.svc.devices[kind].engine.active()}
+    await rig.polls(2)
+    since = "data since the service started 1 min ago, possibly longer"
+    assert texts("battery") == {"battery_silent": f"No battery {since}",
+                                "battery_silent_urgent": f"No battery {since}"}
+    assert texts("charger") == {"charger_silent": f"No charger {since}"}
+    clock.advance(60)
+    await rig.polls(30)
+    [ev] = [e for e in rig.rec.events if e.kind == "repeat"]
+    assert ev.message == ("Still active: No battery data since the service started 30 min ago, "
+                          "possibly longer")
+    assert rig.raised() == []
+
+
+async def test_silence_from_the_first_start_says_since_when(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([DriverError("not advertising")]))
+    await rig.polls(31)
+    [ev] = rig.raised("battery_silent")
+    assert ev.message == ("No battery data since the service started 30 min ago, "
+                          "possibly longer")
+
+
 async def test_charger_error_does_not_block_battery_logic(clock, store):
     b = FakeBattery([bat(61)])
     c = FakeCharger([DriverError("charger away")])

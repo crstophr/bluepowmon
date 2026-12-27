@@ -533,7 +533,7 @@ class ChargerMonitor(DeviceMonitor):
             charger=new, charger_age_s=self._silence(mono),
             decision=NO_DECISION, limits=UNKNOWN_LIMITS, soc_24h_ago=None,
             cell_temp_rise_per_min=None, max_full_ah=None, charger_enabled=True,
-            shore_power_in_storage=False,
+            shore_power_in_storage=False, age_known=self.reading_at is not None,
         )
 
 
@@ -832,6 +832,7 @@ class BatteryMonitor(DeviceMonitor):
             charger_enabled=False,
             shore_power_in_storage=self.control.shore_power_in_storage,
             discharge_off_requested=self.discharge_off_requested,
+            age_known=self.reading_at is not None,
         )
 
     def _soc_24h_ago(self, wall: float) -> int | None:

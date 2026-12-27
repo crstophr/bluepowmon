@@ -760,14 +760,14 @@ def test_active_lists_the_alerts():
     run(eng, [0], battery=bat(soc=24))
     assert eng.active() == [{
         "key": "soc_low", "tier": "warning", "title": "Low state of charge",
-        "message": "State of charge 24% (below 25%)"}]
+        "message": "State of charge 24% (limit 25%)"}]
     # after a restart the title stands in until there is a reading
     restored = engine(saved=eng.snapshot())
     assert restored.active()[0]["message"] == "Low state of charge"
     run(restored, [0], battery=None)
     assert restored.active()[0]["message"] == "Low state of charge"
     run(restored, [60], battery=bat(soc=23))
-    assert restored.active()[0]["message"] == "State of charge 23% (below 25%)"
+    assert restored.active()[0]["message"] == "State of charge 23% (limit 25%)"
     run(eng, [60], battery=bat(soc=55))
     assert eng.active() == []
 
@@ -799,21 +799,21 @@ def test_a_repeat_has_the_present_value():
     eng = engine(repeat=1800, soc_urgent_hold_s=0)
     run(eng, [0], battery=bat(soc=14))
     [ev] = [e for e in run(eng, [1800], battery=bat(soc=9)) if e.key == "soc_urgent"]
-    assert (ev.kind, ev.message) == ("repeat", "Still active: State of charge 9% (below 15%)")
+    assert (ev.kind, ev.message) == ("repeat", "Still active: State of charge 9% (limit 15%)")
 
 
 def test_active_shows_the_present_value():
     eng = engine(soc_low_hold_s=0)
     run(eng, [0], battery=bat(soc=24))
     run(eng, [60], battery=bat(soc=20))
-    assert [a["message"] for a in eng.active()] == ["State of charge 20% (below 25%)"]
+    assert [a["message"] for a in eng.active()] == ["State of charge 20% (limit 25%)"]
 
 
 def test_active_shows_the_present_value_of_a_charger():
     eng = engine(charger_hot_hold_s=0)
     run(eng, [0], charger=chg(controller_temp_c=61), battery=None)
     run(eng, [60], charger=chg(controller_temp_c=70), battery=None)
-    assert [a["message"] for a in eng.active()] == ["Charger temperature 70 C (above 60 C)"]
+    assert [a["message"] for a in eng.active()] == ["Charger temperature 70 C (limit 60 C)"]
 
 
 def test_a_repeat_without_data_keeps_the_last_text():
@@ -821,7 +821,7 @@ def test_a_repeat_without_data_keeps_the_last_text():
     run(eng, [0], battery=bat(soc=14))
     run(eng, [60], battery=bat(soc=12))
     [ev] = [e for e in run(eng, [1800], battery=None) if e.key == "soc_urgent"]
-    assert (ev.kind, ev.message) == ("repeat", "Still active: State of charge 12% (below 15%)")
+    assert (ev.kind, ev.message) == ("repeat", "Still active: State of charge 12% (limit 15%)")
 
 
 @pytest.mark.parametrize("key,raising,missing", [
@@ -903,3 +903,63 @@ def test_a_state_saved_by_the_version_before_does_not_raise_again(members):
     assert run(eng, [60], **ONE) == []
     assert eng.active()[0]["message"] == ONE_TEXT
     assert kinds(run(eng, [120], **TWO), "protection") == ["raised"]
+
+
+# --- texts that stay true while the alert is active ----------------------------
+
+@pytest.mark.parametrize("key,raising,between,text", [
+    ("soc_urgent", {"battery": bat(soc=14)}, {"battery": bat(soc=16)},
+     "State of charge 16% (limit 15%)"),
+    ("soc_low", {"battery": bat(soc=24)}, {"battery": bat(soc=27)},
+     "State of charge 27% (limit 25%)"),
+    ("cell_low", {"battery": cells(2.99, 3.3, 3.3, 3.3)},
+     {"battery": cells(3.02, 3.3, 3.3, 3.3)}, "Lowest cell 3.020 V (limit 3 V)"),
+    ("cell_temp_high", {"battery": bat(cell_temp_c=51.0)}, {"battery": bat(cell_temp_c=48.0)},
+     "Cell temperature 48.0 C (limit 50 C)"),
+    ("mos_temp_high", {"battery": bat(mos_temp_c=81.0)}, {"battery": bat(mos_temp_c=77.0)},
+     "MOS temperature 77.0 C (limit 80 C)"),
+    ("cell_temp_low", {"battery": bat(cell_temp_c=-16.0)},
+     {"battery": bat(cell_temp_c=-14.0)}, "Cell temperature -14.0 C (limit -15 C)"),
+    ("temp_high", {"battery": bat(cell_temp_c=46.0)}, {"battery": bat(cell_temp_c=44.0)},
+     "Cell temperature 44.0 C (limit 45 C)"),
+    # under load, and closer together than the limit
+    ("cell_spread", {"battery": cells(3.30, 3.36, 3.3, 3.3)},
+     {"battery": bat(cell_voltages=(3.30, 3.345, 3.3, 3.3), current=-20.0)},
+     "Cells 45 mV apart (limit 50 mV at rest)"),
+    # Charge MOS is on again
+    ("mos_warm_charge_off",
+     {"battery": bat(charge_mos_on=False, mos_temp_c=61.0), "decision": dec(wanted_on=False)},
+     {"battery": bat(mos_temp_c=58.0)},
+     "MOS temperature 58.0 C (limit 60 C with Charge MOS off)"),
+    ("cold_blocked_low",
+     {"battery": bat(soc=39, charge_mos_on=False), "decision": dec(cold_blocked=True)},
+     {"battery": bat(soc=42, charge_mos_on=False), "decision": dec(cold_blocked=True)},
+     "Charging blocked by cold, state of charge 42% (limit 40%)"),
+    ("charger_hot", {"charger": chg(controller_temp_c=61)},
+     {"charger": chg(controller_temp_c=57)}, "Charger temperature 57 C (limit 60 C)"),
+    ("voltage_mismatch", {"charger": chg(battery_voltage=13.6)},
+     {"charger": chg(battery_voltage=13.45)},
+     "Battery and charger disagree by 0.25 V (limit 0.3 V)"),
+])
+def test_text_between_the_raise_and_the_clear_value_is_true(key, raising, between, text):
+    eng = engine()
+    run(eng, [0, LONG], **raising)
+    assert kinds(run(eng, [LONG + 60], **between), key) == []
+    assert {a["key"]: a["message"] for a in eng.active()}[key] == text
+
+
+def test_a_repeat_of_a_silence_has_its_present_length():
+    eng = engine(repeat=1800)
+    [ev] = [e for e in run(eng, [7200], battery=None, battery_age_s=7200.0)
+            if e.key == "battery_silent_urgent"]
+    assert ev.message == "No battery data for 120 min"
+    [ev] = run(eng, [36000], battery=None, battery_age_s=36000.0)
+    assert (ev.kind, ev.message) == ("repeat", "Still active: No battery data for 600 min")
+    assert {a["message"] for a in eng.active()} == {"No battery data for 600 min"}
+
+
+def test_active_shows_the_present_length_of_a_charger_silence():
+    eng = engine()
+    for age in (1800.0, 5400.0):
+        run(eng, [age], charger=None, charger_age_s=age)
+    assert [a["message"] for a in eng.active()] == ["No charger data for 90 min"]

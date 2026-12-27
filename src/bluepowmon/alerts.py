@@ -60,6 +60,9 @@ class Context:
     charger_enabled: bool
     shore_power_in_storage: bool
     discharge_off_requested: bool = False  # discharge was switched off on purpose
+    # False: the device gave no reading since the service started, and its age counts
+    # from that start, so the silence may be longer
+    age_known: bool = True
 
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
@@ -152,6 +155,7 @@ class Rule:
     # the flags behind the alert, None when the data is missing: one that joins an
     # active alert raises it again
     members: Callable[[_View], frozenset[str] | None] | None = None
+    of_silence: bool = False  # the message needs no reading: it is about having none
 
 
 # --- getters: return None when their input data is missing ------------------
@@ -238,6 +242,13 @@ def _when_battery(fn: Callable[[BatteryReading, _View], bool | None]) -> Cond:
 def _silent(age: Callable[[Context], float | None], name: str) -> Cond:
     # None age = no reading expected yet (the service supplies time since start)
     return lambda v: (age(v.ctx) or 0.0) >= v.th[name]
+
+
+def _silence_text(kind: str, age_s: float | None, v: _View) -> str:
+    minutes = f"{(age_s or 0) / 60:.0f} min"
+    if v.ctx.age_known:
+        return f"No {kind} data for {minutes}"
+    return f"No {kind} data since the service started {minutes} ago, possibly longer"
 
 
 def _charger_silent(v: _View) -> bool:
@@ -377,10 +388,10 @@ def _no_charge_tier(ctx: Context) -> Tier:
 # --- the rules ---------------------------------------------------------------
 
 def _rule(key: str, title: str, tier, raise_: Cond, clear: Cond, message,
-          members=None) -> Rule:
+          members=None, of_silence: bool = False) -> Rule:
     """A rule with one trigger whose hold time is <key>_hold_s."""
     return Rule(key, title, tier, (Trigger(raise_, f"{key}_hold_s"),), clear, message,
-                members)
+                members, of_silence)
 
 
 def _band(key: str, title: str, tier: Tier, get: Get, low: bool, message) -> Rule:
@@ -398,9 +409,9 @@ RULES: list[Rule] = [
           lambda v: f"Battery protection or fault: {', '.join(v.unexpected or ())}",
           _protection_flags),
     _band("soc_urgent", "Very low state of charge", U, SOC, True,
-          lambda v: f"State of charge {SOC(v)}% (below {v.th['soc_urgent']:g}%)"),
+          lambda v: f"State of charge {SOC(v)}% (limit {v.th['soc_urgent']:g}%)"),
     _band("cell_low", "Low cell voltage", U, MIN_CELL, True,
-          lambda v: f"Lowest cell {MIN_CELL(v):.3f} V (below {v.th['cell_low']:g} V)"),
+          lambda v: f"Lowest cell {MIN_CELL(v):.3f} V (limit {v.th['cell_low']:g} V)"),
     Rule("cell_high", "High cell voltage", U,
          (Trigger(_cmp(MAX_CELL, gt, "cell_high"), "cell_high_hold_s"),
           Trigger(_cmp(MAX_CELL, gt, "cell_high_sustained"), "cell_high_sustained_hold_s")),
@@ -408,15 +419,15 @@ RULES: list[Rule] = [
          lambda v: f"Highest cell {MAX_CELL(v):.3f} V (limit {v.th['cell_high']:g} V, "
                    f"or {v.th['cell_high_sustained']:g} V sustained)"),
     _band("cell_temp_high", "High cell temperature", U, CELL_T, False,
-          lambda v: f"Cell temperature {CELL_T(v):.1f} C (above {v.th['cell_temp_high']:g} C)"),
+          lambda v: f"Cell temperature {CELL_T(v):.1f} C (limit {v.th['cell_temp_high']:g} C)"),
     _band("mos_temp_high", "High MOS temperature", U, MOS_T, False,
-          lambda v: f"MOS temperature {MOS_T(v):.1f} C (above {v.th['mos_temp_high']:g} C)"),
+          lambda v: f"MOS temperature {MOS_T(v):.1f} C (limit {v.th['mos_temp_high']:g} C)"),
     _band("cell_temp_low", "Low cell temperature", U, CELL_T, True,
-          lambda v: f"Cell temperature {CELL_T(v):.1f} C (below {v.th['cell_temp_low']:g} C)"),
+          lambda v: f"Cell temperature {CELL_T(v):.1f} C (limit {v.th['cell_temp_low']:g} C)"),
     _rule("battery_silent_urgent", "Battery silent", U,
           _silent(lambda c: c.battery_age_s, "battery_silent_urgent"),
           _battery_back,
-          lambda v: f"No battery data for {(v.ctx.battery_age_s or 0) / 60:.0f} min"),
+          lambda v: _silence_text("battery", v.ctx.battery_age_s, v), of_silence=True),
     _rule("write_failed", "Charge MOS write failed", U, _flag("write_failed"),
           _not(_flag("write_failed")),
           lambda v: "Charge MOS command not confirmed after all attempts"),
@@ -433,15 +444,15 @@ RULES: list[Rule] = [
     _rule("battery_silent", "Battery silent", W,
           _silent(lambda c: c.battery_age_s, "battery_silent"),
           _battery_back,
-          lambda v: f"No battery data for {(v.ctx.battery_age_s or 0) / 60:.0f} min"),
+          lambda v: _silence_text("battery", v.ctx.battery_age_s, v), of_silence=True),
     _band("soc_low", "Low state of charge", W, SOC, True,
-          lambda v: f"State of charge {SOC(v)}% (below {v.th['soc_low']:g}%)"),
+          lambda v: f"State of charge {SOC(v)}% (limit {v.th['soc_low']:g}%)"),
     _rule("cell_spread", "Cell imbalance", W, _when_battery(_cell_spread),
           _cmp(SPREAD, lt, "cell_spread_clear"),
-          lambda v: f"Cells {SPREAD(v) * 1000:.0f} mV apart at rest "
-                    f"(above {v.th['cell_spread'] * 1000:g} mV)"),
+          lambda v: f"Cells {SPREAD(v) * 1000:.0f} mV apart "
+                    f"(limit {v.th['cell_spread'] * 1000:g} mV at rest)"),
     _band("temp_high", "High temperature", W, CELL_T, False,
-          lambda v: f"Cell temperature {CELL_T(v):.1f} C (above {v.th['temp_high']:g} C)"),
+          lambda v: f"Cell temperature {CELL_T(v):.1f} C (limit {v.th['temp_high']:g} C)"),
     _rule("temp_rising", "Temperature rising", W, _cmp(RISE, gt, "temp_rising"),
           _cmp(RISE, le, "temp_rising_clear"),
           lambda v: f"Cell temperature rising {RISE(v):.1f} C per minute"),
@@ -462,7 +473,8 @@ RULES: list[Rule] = [
           lambda v: "Discharge guard on: charging allowed while drawing current"),
     _rule("mos_warm_charge_off", "MOS warm with charge off", W,
           _when_battery(_mos_warm_charge_off), _cmp(MOS_T, le, "mos_warm_charge_off_clear"),
-          lambda v: f"MOS temperature {MOS_T(v):.1f} C with Charge MOS off"),
+          lambda v: f"MOS temperature {MOS_T(v):.1f} C "
+                    f"(limit {v.th['mos_warm_charge_off']:g} C with Charge MOS off)"),
     _band("capacity_drop", "Capacity dropping", W, FULL_RATIO, True,
           lambda v: f"Full capacity {v.ctx.battery.full_ah:.1f} Ah, "
                     f"{FULL_RATIO(v) * 100:.0f}% of the best seen ({v.ctx.max_full_ah:.1f} Ah)"),
@@ -473,7 +485,7 @@ RULES: list[Rule] = [
              "" if SOC(v) is None else f", state of charge {SOC(v)}%")),
     _rule("cold_blocked_low", "Charging blocked by cold and the charge is low", W,
           _cold_blocked_low_soc, _not(_cold_blocked),
-          lambda v: f"Charging blocked by cold and the charge is low: {SOC(v)}% "
+          lambda v: f"Charging blocked by cold, state of charge {SOC(v)}% "
                     f"(limit {v.th['cold_blocked_long_soc']:g}%)"),
     _rule("above_band", "Above storage band", W, _when_battery(_above_band),
           _or_not_storage(_cmp(SOC, le, "above_band_clear")),
@@ -481,12 +493,12 @@ RULES: list[Rule] = [
     _rule("charger_fault", "Charger fault", W, _charger_fault, _not(_charger_fault),
           lambda v: f"Charger fault code 0x{int(CHG_FAULT(v)):x}"),
     _band("charger_hot", "Charger hot", W, CHG_T, False,
-          lambda v: f"Charger temperature {CHG_T(v):g} C (above {v.th['charger_hot']:g} C)"),
+          lambda v: f"Charger temperature {CHG_T(v):g} C (limit {v.th['charger_hot']:g} C)"),
     _rule("charger_silent", "Charger silent", W, _charger_silent, _charger_back,
-          lambda v: f"No charger data for {(v.ctx.charger_age_s or 0) / 60:.0f} min"),
+          lambda v: _silence_text("charger", v.ctx.charger_age_s, v), of_silence=True),
     _band("voltage_mismatch", "Voltage mismatch", W, MISMATCH, False,
           lambda v: f"Battery and charger disagree by {MISMATCH(v):.2f} V "
-                    f"(above {v.th['voltage_mismatch']:g} V)"),
+                    f"(limit {v.th['voltage_mismatch']:g} V)"),
     # info
     _rule("balancing", "Cell balancing (likely)", Tier.INFO, _balancing, _balancing_stopped,
           lambda v: f"Cell balancing likely: board {BOARD_GAP(v):.1f} C above MOS, "
@@ -561,8 +573,9 @@ class AlertEngine:
         self._repeat_s = urgent_repeat_s
 
     def active(self) -> list[dict[str, str]]:
-        """The active alerts. The message has the values of the last reading; after
-        a restart the title stands in until there is one."""
+        """The active alerts. The message has the values of the last reading, or the
+        present length of a silence. After a restart the title stands in until there
+        is a reading."""
         return [
             {"key": r.key, "tier": self._active[r.key].value, "title": r.title,
              "message": self._messages.get(r.key, r.title)}
@@ -658,7 +671,8 @@ class AlertEngine:
         """Bring the message of an active alert up to date, if there is data for it.
         True if a flag that was not reported yet has joined it."""
         key = rule.key
-        if (v.ctx.charger if key in _CHARGER_KEYS else v.ctx.battery) is None:
+        reading = v.ctx.charger if key in _CHARGER_KEYS else v.ctx.battery
+        if reading is None and not rule.of_silence:
             return False
         flags = None if rule.members is None else rule.members(v)
         if rule.members is not None and not flags:

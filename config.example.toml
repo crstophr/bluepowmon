@@ -93,7 +93,8 @@ deadman_fail_after_s = 3600
 # Appended to deadman_url to signal failure (empty disables). It must be
 # empty if deadman_url contains a "?".
 deadman_fail_suffix = "/fail"
-# Seconds between repeats of an urgent alert. A repeat has the values of the last reading.
+# Seconds between repeats of an urgent alert. A repeat has the values of the last reading,
+# or the present length of a silence.
 urgent_repeat_s = 1800
 
 [alerts]
