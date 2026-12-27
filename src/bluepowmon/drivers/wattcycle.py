@@ -44,7 +44,7 @@ from bluepowmon.drivers import (
     check_cold_limits,
 )
 from bluepowmon.readings import BatteryReading, ColdLimits
-from bluepowmon.settings import Setting, Value
+from bluepowmon.settings import NO_ANSWER, Limit, Setting, Value
 
 __all__ = [
     "BATTERY_SETTINGS_DPS",
@@ -97,37 +97,78 @@ _CHARGE_LOW_TEMP_ITEM = 1
 # The ranges end at the factory value on the dangerous side: protection can be
 # made stricter here, never looser.
 
-# Also on the current limit: a load above it trips the battery.
+_CUTS_POWER = "cuts the power to everything on it, including the charger and possibly this Pi"
 _DISCHARGE_WARNING = (
-    "Switching discharge off, or a load above the discharge current limit, cuts power to "
-    "everything on the battery, including the charger and possibly this Pi; after that "
-    "only the phone app can restore it."
+    "Switching discharge off cuts the power to everything on the battery, including the "
+    f"charger and possibly this Pi; after that only the phone app can restore it. {NO_ANSWER}"
 )
+_CURRENT_WARNING = (
+    f"With a load above this limit the battery {_CUTS_POWER}; after that it may be that only "
+    "the phone app can restore it."
+)
+_CUTOFF_WARNING = (
+    f"At a battery voltage below this limit the battery {_CUTS_POWER}, until the voltage has "
+    "risen to the recover value."
+)
+_DISCHARGE_HOT_WARNING = (
+    f"With a cell hotter than this limit the battery {_CUTS_POWER}, until the cell has cooled "
+    "to the recover value."
+)
+_DISCHARGE_COLD_WARNING = (
+    f"With a cell colder than this limit the battery {_CUTS_POWER}, until the cell has warmed "
+    "to the recover value."
+)
+
+
+def _hottest_cell(reading: BatteryReading) -> float | None:
+    """cell_temp_c is the coldest; the others are only in the details."""
+    others = (reading.details.get("analog") or {}).get("cell_temperatures") or ()
+    temps = [t for t in (reading.cell_temp_c, *map(_plausible, others)) if t is not None]
+    return max(temps, default=None)
+
+
+def _voltage(reading: BatteryReading) -> float:
+    return reading.voltage
+
+
+def _coldest_cell(reading: BatteryReading) -> float | None:
+    return reading.cell_temp_c
+
 
 _SETTINGS = (
     Setting(key="charge_voltage_limit", title="Charge voltage limit", kind="number",
-            unit="V", lo=13.8, hi=14.6, step=0.1),
+            unit="V", lo=13.8, hi=14.6, step=0.1,
+            limit=Limit(_voltage, above=True, stops="charging")),
     Setting(key="charge_current_limit", title="Charge current limit", kind="number",
-            unit="A", lo=10, hi=210, step=1),
+            unit="A", lo=10, hi=210, step=1,
+            limit=Limit(lambda r: r.current, above=True, stops="charging")),
     Setting(key="discharge_current_limit", title="Discharge current limit", kind="number",
-            unit="A", lo=10, hi=210, step=1, warning=_DISCHARGE_WARNING),
+            unit="A", lo=10, hi=210, step=1, warning=_CURRENT_WARNING,
+            limit=Limit(lambda r: -r.current, above=True, stops="discharging")),
     Setting(key="discharge_cutoff_voltage", title="Discharge cut-off voltage",
-            kind="number", unit="V", lo=10.0, hi=12.0, step=0.1),
+            kind="number", unit="V", lo=10.0, hi=12.0, step=0.1,
+            warning=_CUTOFF_WARNING, limit=Limit(_voltage, above=False, stops="discharging")),
     Setting(key="charge_high_temp", title="Charge high temperature limit", kind="number",
-            unit="C", lo=40, hi=55, step=1),
+            unit="C", lo=40, hi=55, step=1,
+            limit=Limit(_hottest_cell, above=True, stops="charging")),
     Setting(key="charge_low_temp", title="Charge low temperature limit", kind="number",
-            unit="C", lo=0, hi=10, step=1),
+            unit="C", lo=0, hi=10, step=1,
+            limit=Limit(_coldest_cell, above=False, stops="charging")),
     Setting(key="discharge_high_temp", title="Discharge high temperature limit",
-            kind="number", unit="C", lo=45, hi=60, step=1),
+            kind="number", unit="C", lo=45, hi=60, step=1,
+            warning=_DISCHARGE_HOT_WARNING,
+            limit=Limit(_hottest_cell, above=True, stops="discharging")),
     Setting(key="discharge_low_temp", title="Discharge low temperature limit",
-            kind="number", unit="C", lo=-20, hi=5, step=1),
+            kind="number", unit="C", lo=-20, hi=5, step=1,
+            warning=_DISCHARGE_COLD_WARNING,
+            limit=Limit(_coldest_cell, above=False, stops="discharging")),
     Setting(key="sleep_timeout", title="Sleep timeout", kind="number",
             unit="min", lo=5, hi=60, step=1),
     Setting(key="parallel_mode", title="Parallel mode", kind="switch",
             warning="Writes several protection voltages; it also resets the charge "
                     "voltage limit to 14.6 V."),
     Setting(key="discharge", title="Discharge", kind="switch", live=True,
-            warning=_DISCHARGE_WARNING),
+            warning=_DISCHARGE_WARNING, warning_value=False),
 )
 
 # setting key -> data point; how the value is encoded is in _writes

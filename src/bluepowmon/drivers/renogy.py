@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import struct
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -27,7 +28,7 @@ from bluepowmon.drivers import (
     WriteRejected,
 )
 from bluepowmon.readings import ChargerReading
-from bluepowmon.settings import Setting, Value
+from bluepowmon.settings import Limit, Setting, Value
 
 __all__ = [
     "CHARGER_SETTINGS_BLOCKS",
@@ -81,18 +82,28 @@ class _Writable:
     types: tuple[str, ...] = ()  # battery types that allow it; empty = any
 
 
+# It cannot charge a battery that is above the voltage it charges to.
+_CHARGE_VOLTAGE = Limit(lambda r: r.battery_voltage, above=True, stops="charging")
+# Without solar current there is nothing to stop.
+_SOLAR_CURRENT = Limit(lambda r: r.pv_current if r.pv_current > 0 else math.inf,
+                       above=False, stops="charging")
+
+
 def _volts(
-    key: str, title: str, register: int, lo: float, hi: float, types: tuple[str, ...] = ("user",)
+    key: str, title: str, register: int, lo: float, hi: float,
+    types: tuple[str, ...] = ("user",), limit: Limit | None = None, warning: str = "",
 ) -> _Writable:
-    setting = Setting(key=key, title=title, kind="number", unit="V", lo=lo, hi=hi, step=0.1)
+    setting = Setting(key=key, title=title, kind="number", unit="V", lo=lo, hi=hi, step=0.1,
+                      limit=limit, warning=warning)
     return _Writable(setting, register, 10, types)
 
 
 def _number(
     key: str, title: str, register: int, unit: str, lo: int, hi: int, step: int,
-    scale: int = 1, types: tuple[str, ...] = (),
+    scale: int = 1, types: tuple[str, ...] = (), limit: Limit | None = None,
 ) -> _Writable:
-    setting = Setting(key=key, title=title, kind="number", unit=unit, lo=lo, hi=hi, step=step)
+    setting = Setting(key=key, title=title, kind="number", unit=unit, lo=lo, hi=hi, step=step,
+                      limit=limit)
     return _Writable(setting, register, scale, types)
 
 
@@ -104,10 +115,15 @@ _WRITABLE = {item.setting.key: item for item in (
         warning="Choosing user loads the charger's presets, including 14.8 V equalization, "
                 "which is above this battery's 14.6 V limit.",
     ), 0xE004),
-    _volts("over_voltage_protection", "Over voltage protection", 0xE005, 14.0, 16.0),
-    _volts("equalization_voltage", "Equalization voltage", 0xE007, 12.0, 14.6),
-    _volts("boost_voltage", "Boost voltage", 0xE008, 12.0, 14.6, ("lithium", "user")),
-    _volts("float_voltage", "Float voltage", 0xE009, 12.0, 14.6),
+    _volts("over_voltage_protection", "Over voltage protection", 0xE005, 14.0, 16.0,
+           limit=_CHARGE_VOLTAGE),
+    _volts("equalization_voltage", "Equalization voltage", 0xE007, 12.0, 14.6,
+           limit=_CHARGE_VOLTAGE),
+    _volts("boost_voltage", "Boost voltage", 0xE008, 12.0, 14.6, ("lithium", "user"),
+           limit=_CHARGE_VOLTAGE,
+           warning="With battery type lithium the charger moves other voltages along with "
+                   "this one: over voltage protection, equalization, float and boost return."),
+    _volts("float_voltage", "Float voltage", 0xE009, 12.0, 14.6, limit=_CHARGE_VOLTAGE),
     _volts("low_voltage_recover", "Low voltage recover", 0xE00B, 10.0, 13.5),
     _volts("low_voltage_warning", "Low voltage warning", 0xE00C, 10.0, 13.5),
     _volts("low_voltage_disconnect", "Low voltage disconnect", 0xE00D, 10.0, 13.5),
@@ -119,7 +135,7 @@ _WRITABLE = {item.setting.key: item for item in (
     _Writable(Setting(key="lithium_activation", title="Lithium activation", kind="switch"),
               0xE01B, types=("lithium",)),
     _number("low_solar_cutoff", "Low solar current shutdown (0 = off)", 0xE038, "A", 0, 10, 1,
-            scale=100),
+            scale=100, limit=_SOLAR_CURRENT),
 )}
 
 # (higher, lower, may be equal): the order the charger's app keeps in user type

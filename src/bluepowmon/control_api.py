@@ -39,7 +39,7 @@ from bluepowmon.options import (
     option_values,
     service_settings,
 )
-from bluepowmon.service import SERVICE, Service
+from bluepowmon.service import INTERNAL_ERROR_KEY, SERVICE, Service
 from bluepowmon.settings import Setting, Value, same
 from bluepowmon.store import Store
 
@@ -50,6 +50,10 @@ MAX_PROPOSALS = 20
 READING_MAX_AGE_S = 180  # an older reading does not count as the present state
 MAX_HOURS = 10 * 366 * 24
 MAX_ROWS = 500
+MAX_ARGUMENT = 100  # characters in a text from the client; longer ones are refused
+MAX_FIELDS = 50
+MAX_TEXT = 1500  # characters in any text that leaves; the rest is cut off
+MAX_ERROR_TEXT = 300  # likewise for the text of a driver's error
 DEFAULT_FIELDS = {
     "battery": ("soc", "voltage", "current", "cell_temp_c"),
     "charger": ("battery_voltage", "charge_current", "alternator_voltage", "pv_voltage"),
@@ -58,6 +62,7 @@ NEXT_STEP = (
     "Nothing has been changed yet. Show the user the old value, the new value and any warnings, "
     "and call apply_change only after they explicitly say yes.")
 _NO_DATABASE = "the database cannot be used at the moment; see the service log"
+_NO_DETAILS = "the device did not answer as expected; see the service log"
 _NO_WRITES = ("{}: changes are not allowed, because allow_writes is false; only the owner can "
               "set it, in the config file")
 
@@ -68,56 +73,106 @@ class ApiError(Exception):
 
 # --- private data -------------------------------------------------------------
 
+# Every pattern must take linear time and is only used on texts of limited length
+# (_Redactor), because texts can come from anyone who reaches the port.
 _REMOVED = "[removed]"
+_CUT = "... (shortened)"
 _SECRET_MIN = 4  # shorter ones would also match ordinary text
-_PRIVATE_MIN = 6  # likewise for pieces of a private block
-_PATH_SECRET_MIN = 16  # part of a URL's path that is a key by itself
-_ALWAYS_PRIVATE = (
-    r"\b[a-z][a-z0-9+.-]*://\S+",
+_IDENTITY_MIN = 6  # likewise for a serial number
+_PATH_MIN = 8  # part of a URL's path, such as an ntfy topic, when it stands alone...
+_PATH_KEY_MIN = 16  # ...or anywhere
+# Shapes that are private whatever they belong to. Those that also fit ordinary numbers
+# and dates need a letter among the digits.
+_SHAPES = re.compile("|".join((
+    r"[a-z][a-z0-9+.-]{0,30}://\S+",
     # six or more pairs of hex digits: a Bluetooth address, also as in a BlueZ path
     r"(?<![0-9a-f])[0-9a-f]{2}([:_-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4,}(?![0-9a-f])",
+    r"(?<![0-9a-z])(?=[0-9 ]{0,17}[a-f])[0-9a-f]{2}(?: [0-9a-f]{2}){5,}(?![0-9a-z])",
+    r"(?<![0-9a-z.])(?=[0-9.]{0,13}[a-f])[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}(?![0-9a-z])",
     r"(?<![0-9a-z])[0-9a-f]{12}(?![0-9a-z])",
-)
+)), re.IGNORECASE)
+
+# (length of what it matches at most, pattern), so that the longest is tried first
+_Secret = tuple[int, str]
 
 
-def _hex_pattern(digits: str) -> str:
+def _literal(text: str) -> _Secret:
+    return len(text), re.escape(text)
+
+
+def _hex_secret(digits: str) -> _Secret:
     """These hex digits in pairs, with or without a separator between them."""
-    return "[^0-9a-z]?".join(digits[i:i + 2] for i in range(0, len(digits), 2))
+    pairs = [digits[i:i + 2] for i in range(0, len(digits), 2)]
+    return 3 * len(pairs), "[^0-9a-z]?".join(pairs)
 
 
-def _config_patterns(cfg: Config) -> list[str]:
-    """Matches the addresses, URLs and tokens of the config file."""
-    literals = [cfg.notify.ntfy_token, cfg.server.token]
-    patterns = []
+def _config_secrets(cfg: Config) -> set[_Secret]:
+    """The addresses, URLs and tokens of the config file."""
+    texts = {cfg.notify.ntfy_token, cfg.server.token}
+    found = set()
     for device in cfg.devices:
         address = device.config.address.strip()
-        literals.append(address)
+        texts.add(address)
         digits = re.sub(r"[:_-]", "", address)
         if re.fullmatch(r"[0-9A-Fa-f]{12}", digits):
-            patterns.append(_hex_pattern(digits))
+            found.add(_hex_secret(digits))
     for url in (cfg.notify.ntfy_url, cfg.notify.deadman_url):
         parts = urlsplit(url)
-        literals += [url, url.partition("://")[2], parts.netloc, parts.path, parts.query,
-                     parts.password or ""]
+        texts |= {url, url.partition("://")[2], parts.netloc, parts.path, parts.query,
+                  parts.password or ""}
         if "." in (parts.hostname or ""):
-            literals.append(parts.hostname or "")
-        literals += [p for p in parts.path.split("/") if len(p) >= _PATH_SECRET_MIN]
-    literals = [text for text in literals if len(text) >= _SECRET_MIN]
-    return patterns + [re.escape(text) for text in sorted(literals, key=len, reverse=True)]
+            texts.add(parts.hostname or "")
+        for part in parts.path.split("/"):
+            if len(part) >= _PATH_KEY_MIN:
+                texts.add(part)
+            elif len(part) >= _PATH_MIN:
+                found.add((len(part), rf"(?<![\w-]){re.escape(part)}(?![\w-])"))
+    return found | {_literal(text) for text in texts if len(text) >= _SECRET_MIN}
 
 
-def _private_patterns(blocks: Iterable[bytes]) -> list[str]:
-    """Matches what a device's private settings hold, as text and as hex."""
-    patterns = []
-    for block in blocks:
-        for piece in re.split(rb"\x00+", block):
-            piece = piece.strip()
-            if len(piece) < _PRIVATE_MIN:
-                continue
-            patterns.append(_hex_pattern(piece.hex()))
-            if piece.isascii():
-                patterns.append(re.escape(piece.decode("ascii")))
-    return patterns
+def _identity_secrets(block: bytes) -> set[_Secret]:
+    """Every readable text in a private setting, and its hex. Empty if there is none."""
+    texts = set()
+    for run in re.findall(rb"[\x20-\x7e]{%d,}" % _IDENTITY_MIN, block):
+        text = run.decode("ascii").strip()
+        # its words too, but not ordinary ones: a serial number has a digit
+        words = [w for w in re.split(r"[^\w-]+", text) if re.search(r"\d", w)]
+        texts |= {t for t in (text, *words) if len(t) >= _IDENTITY_MIN}
+    if not texts:
+        return set()
+    pieces = {p for p in re.split(rb"\x00+", block) if len(p) >= _IDENTITY_MIN}
+    pieces |= {t.encode("ascii") for t in texts}
+    return {_literal(t) for t in texts} | {_hex_secret(p.hex()) for p in pieces}
+
+
+class _Redactor:
+    """Takes private data out of texts: what is known first, so that nothing remains of
+    a token that begins like an address, then whatever has a private shape."""
+
+    def __init__(self, known: Iterable[_Secret]) -> None:
+        longest_first = sorted(known, key=lambda secret: (-secret[0], secret[1]))
+        self._known = re.compile("|".join(p for _, p in longest_first) or "(?!)", re.IGNORECASE)
+        # What is cut off could be half a secret, which no pattern finds. So more than is
+        # kept is looked at, and the end of that is dropped.
+        self._margin = max(200, *(length for length, _ in longest_first), 0)
+
+    def __call__(self, text: str) -> str:
+        if len(text) <= MAX_TEXT:
+            return _SHAPES.sub(_REMOVED, self._known.sub(_REMOVED, text))
+        text = text[:MAX_TEXT + 2 * self._margin]
+        text = self._remove(self._known, text, MAX_TEXT + self._margin)
+        return self._remove(_SHAPES, text, min(MAX_TEXT, len(text) - self._margin)) + _CUT
+
+    @staticmethod
+    def _remove(pattern: re.Pattern[str], text: str, keep: int) -> str:
+        """The first ``keep`` characters; a match that begins there goes entirely."""
+        out, at = [], 0
+        for match in pattern.finditer(text):
+            if match.start() >= keep:
+                break
+            out += [text[at:match.start()], _REMOVED]
+            at = match.end()
+        return "".join((*out, text[at:max(at, keep)]))
 
 
 # --- small helpers ------------------------------------------------------------
@@ -131,6 +186,29 @@ def _iso(ts: float | None) -> str | None:
 def _with_time(row: Mapping[str, Any]) -> dict[str, Any]:
     """A row with its ``ts`` as a readable ``time``."""
     return {"time": _iso(row["ts"]), **{k: v for k, v in row.items() if k != "ts"}}
+
+
+def _check_text(name: str, value: object) -> None:
+    """Before any work: a huge argument must not cost time or be echoed."""
+    if isinstance(value, str) and len(value) > MAX_ARGUMENT:
+        raise ApiError(f"{name}: too long, at most {MAX_ARGUMENT} characters")
+    if isinstance(value, int) and value.bit_length() > 64:
+        raise ApiError(f"{name}: number out of range")
+
+
+def _undecoded(value: str, blocks: Iterable[bytes]) -> bool:
+    """Whether a driver shows raw bytes here because it does not know their meaning."""
+    text = value.replace(" ", "").lower()
+    if re.fullmatch(r"0x[0-9a-f]+", text):
+        return True
+    if len(text) % 2 or not re.fullmatch(r"[0-9a-f]+", text):
+        return False
+    return len(text) >= 16 or any(block.hex().endswith(text) for block in blocks)
+
+
+def _moved_text(moved: list[dict[str, Any]]) -> str:
+    return "; ".join(f"{c['title']}: {c['old'] or 'unknown'} -> {c['new'] or 'unknown'}"
+                     for c in moved)
 
 
 def _check_number(name: str, value: object, lo: float, hi: float) -> None:
@@ -235,37 +313,62 @@ class ControlApi:
         self._mono = mono
         self._sleep = sleep
         self._proposals: dict[str, _Proposal] = {}  # by id, oldest first
-        self._config_secrets = _config_patterns(service.file_config)
-        self._device_secrets: dict[str, list[str]] = {}  # by device name, once known
+        self._config_secrets = _config_secrets(service.file_config)
+        # by device name and private setting, as far as known; old ones stay, as old
+        # texts can hold them
+        self._identities: dict[str, dict[int, set[_Secret]]] = {}
+        self._learned_at: dict[str, float] = {}  # time of the settings copy last looked at
+        self._known: set[_Secret] = set()  # what _redactor was made from
+        self._redactor = _Redactor(())
 
     # --- what leaves ------------------------------------------------------------
 
     def _learn_private(self, name: str, raw: Mapping[int, bytes]) -> None:
         """Remember a device's serial number and the like, to recognise it in texts."""
-        private = self._service.devices[name].driver.private_settings
-        patterns = _private_patterns(raw[key] for key in private & raw.keys())
-        if patterns:
-            self._device_secrets[name] = patterns
+        known = self._identities.setdefault(name, {})
+        for key in self._service.devices[name].driver.private_settings & raw.keys():
+            found = _identity_secrets(raw[key])
+            if found:
+                known[key] = known.get(key, set()) | found
 
-    def _secrets(self) -> re.Pattern[str]:
+    def _learn_stored(self) -> None:
+        """From the settings copies that are new since the last time."""
         for name, m in self._service.devices.items():
-            if m.driver.private_settings and name not in self._device_secrets:
-                try:
+            if not m.driver.private_settings:
+                continue
+            try:
+                stored_at = self._store.settings_time(name)
+                if stored_at is not None and stored_at != self._learned_at.get(name):
                     self._learn_private(name, self._stored_settings(name))
-                except Exception:
-                    log.warning("%s: private settings not read from the database", name,
-                                exc_info=True)
-        patterns = [*_ALWAYS_PRIVATE, *self._config_secrets,
-                    *(p for found in self._device_secrets.values() for p in found)]
-        return re.compile("|".join(patterns), re.IGNORECASE)
+                    self._learned_at[name] = stored_at
+            except Exception:
+                log.warning("%s: private settings not read from the database", name,
+                            exc_info=True)
+
+    def _identity_known(self, m: DeviceMonitor) -> bool:
+        return m.driver.private_settings <= self._identities.get(m.name, {}).keys()
+
+    def _driver_text(self, m: DeviceMonitor, exc: Exception) -> str:
+        """What may be said about a driver's error. It can hold the serial number, for
+        example as the Bluetooth name, which cannot be taken out before it is known."""
+        log.warning("control API: %s: %r", m.name, exc)
+        self._learn_stored()
+        if not self._identity_known(m):
+            return _NO_DETAILS
+        return self._clean(str(exc) or repr(exc))[:MAX_ERROR_TEXT]
 
     def _clean(self, value: Any) -> Any:
         """``value`` without private data in any of its strings."""
-        private = self._secrets()
+        self._learn_stored()
+        known = self._config_secrets.union(
+            *(found for keys in self._identities.values() for found in keys.values()))
+        if known != self._known:
+            self._known, self._redactor = known, _Redactor(known)
+        redact = self._redactor
 
         def clean(item: Any) -> Any:
             if isinstance(item, str):
-                return private.sub(_REMOVED, item)
+                return redact(item)
             if isinstance(item, dict):
                 return {clean(key): clean(v) for key, v in item.items()}
             if isinstance(item, (list, tuple)):
@@ -282,7 +385,7 @@ class ControlApi:
         except sqlite3.Error:
             log.warning("control API: database error", exc_info=True)
             text = _NO_DATABASE
-        except (ApiError, ValueError, DeviceBusy, DriverError, OperationTimeout) as exc:
+        except (ApiError, ValueError, DeviceBusy, OperationTimeout) as exc:
             text = str(exc)
         else:
             return
@@ -291,6 +394,7 @@ class ControlApi:
     # --- lookups ------------------------------------------------------------------
 
     def _monitor(self, name: str) -> DeviceMonitor:
+        _check_text("device", name)
         monitor = self._service.devices.get(name)
         if monitor is None:
             raise ApiError(f"no enabled device is called {name!r}; "
@@ -305,9 +409,12 @@ class ControlApi:
         age = m.age(self._mono())
         return m.reading if age is not None and age <= READING_MAX_AGE_S else None
 
-    async def _on_device(self, work: Any) -> Any:
+    async def _on_device(self, m: DeviceMonitor, work: Any) -> Any:
         """Run a coroutine that uses a device to its end, even if the caller goes away."""
-        return await asyncio.shield(self._service.run_operation(work))
+        try:
+            return await asyncio.shield(self._service.run_operation(work))
+        except DriverError as exc:
+            raise ApiError(f"{m.name}: {self._driver_text(m, exc)}") from exc
 
     # --- reading --------------------------------------------------------------------
 
@@ -354,12 +461,17 @@ class ControlApi:
                       end_hours_ago: float, max_points: int) -> dict:
         with self._errors():
             kind = self._monitor(device).kind
+            fields = fields or list(DEFAULT_FIELDS[kind])
+            if len(fields) > MAX_FIELDS:
+                raise ApiError(f"fields: too many, at most {MAX_FIELDS}")
+            for name in fields:
+                _check_text("fields", name)
             _check_number("hours", hours, 0, MAX_HOURS)
             _check_number("end_hours_ago", end_hours_ago, 0, MAX_HOURS)
             _check_number("max_points", max_points, 1, MAX_ROWS)
             end = self._wall() - end_hours_ago * 3600
             found: dict[str, Any] = await asyncio.to_thread(
-                query_history, self._db_path, device, kind, fields or DEFAULT_FIELDS[kind],
+                query_history, self._db_path, device, kind, fields,
                 end - hours * 3600, end, int(max_points))
             points = [
                 {k: {stat: v if v is None else round(v, 3) for stat, v in entry.items()}
@@ -376,6 +488,11 @@ class ControlApi:
                 raise ApiError("hours: must be above 0")
             _check_number("limit", limit, 1, MAX_ROWS)
             rows = self._store.events(self._wall() - hours * 3600, int(limit))
+            self._learn_stored()
+            if not all(map(self._identity_known, self._service.devices.values())):
+                # these quote an error, which can be a driver's: see _driver_text
+                rows = [{**row, "message": "Internal error; see the service log"}
+                        if row["key"] == INTERNAL_ERROR_KEY else row for row in rows]
             return self._clean([_with_time(row) for row in rows])
 
     def changes(self, limit: int) -> list[dict]:
@@ -390,7 +507,7 @@ class ControlApi:
         with self._errors():
             m = self._monitor(device)
             if live:
-                raw, reading = await self._on_device(self._read_all(m))
+                raw, reading = await self._on_device(m, self._read_all(m))
                 as_of: float | None = self._wall()
                 self._learn_private(device, raw)
             else:
@@ -404,7 +521,8 @@ class ControlApi:
                 "writable": [{**s.describe(), "value": values.get(s.key)}
                              for s in m.driver.settings],
                 "decoded": [{"name": name, "value": value}
-                            for name, value in m.driver.describe_settings(public)]})
+                            for name, value in m.driver.describe_settings(public)
+                            if not _undecoded(value, public.values())]})
 
     async def _read_all(self, m: DeviceMonitor) -> tuple[dict[int, bytes], Any]:
         async with m.operation():
@@ -470,6 +588,8 @@ class ControlApi:
     async def propose(self, target: str, key: str, value: Value | None) -> dict:
         """Check a change and keep it for ``apply``. Changes nothing."""
         with self._errors():
+            for name, text in (("key", key), ("value", value)):
+                _check_text(name, text)
             if target == SERVICE:
                 return self._propose_option(target, key, value)
             m = self._monitor(target)
@@ -482,12 +602,12 @@ class ControlApi:
                 raise ApiError(f"{key}: null is only for options; a setting of the device "
                                "needs a value")
             new = setting.parse(value)
-            present = await self._on_device(self._read_for(m, setting))
+            present = await self._on_device(m, self._read_for(m, setting))
             old = present.values.get(key)
             if same(old, new):
                 raise ApiError(f"{key} is already {setting.show(old)}")
             m.driver.check_setting(key, new, present.values)
-            warnings = [setting.warning] if setting.warning else []
+            warnings = setting.warnings(new, self._recent_reading(m))
             if old is None:
                 warnings.append("The present value is not known.")
             return self._keep(_Proposal(target, setting, new, old, new, False, self._expiry()),
@@ -506,7 +626,7 @@ class ControlApi:
                 raise ApiError(f"{key} is already {setting.show(old)}")
         self._service.set_option(target, key, value, check_only=True)
         return self._keep(_Proposal(target, setting, value, old, new, True, self._expiry()),
-                          [setting.warning] if setting.warning else [])
+                          setting.warnings(new, None))
 
     def _expiry(self) -> float:
         return self._mono() + PROPOSAL_S
@@ -527,6 +647,7 @@ class ControlApi:
     async def apply(self, change_id: str) -> dict:
         """Carry out a proposal. Its id is used up, whatever comes of it."""
         with self._errors():
+            _check_text("change_id", change_id)
             p = self._proposals.pop(change_id, None)  # before anything is awaited
             if p is None:
                 raise ApiError("unknown or already used change_id; make a new proposal")
@@ -534,7 +655,8 @@ class ControlApi:
                 raise ApiError("this proposal has expired; make a new one")
             if p.option:
                 return self._clean(self._apply_option(p))
-            return self._clean(await self._on_device(self._apply_setting(p)))
+            return self._clean(await self._on_device(
+                self._monitor(p.target), self._apply_setting(p)))
 
     def _apply_option(self, p: _Proposal) -> dict[str, Any]:
         key, setting = p.setting.key, p.setting
@@ -565,7 +687,8 @@ class ControlApi:
                 raise  # the device was not free, or there is no record: nothing was sent
             if not isinstance(exc, (DriverError, OperationTimeout)):
                 log.exception("control API: applying %s to %s failed", p.setting.key, p.target)
-            attempt.notes.append(str(exc) or repr(exc))
+            attempt.notes.append(
+                str(exc) if isinstance(exc, OperationTimeout) else self._driver_text(m, exc))
         # No await from here on, so no poll comes between
         result = self._finish(m, p, attempt)
         if isinstance(m, BatteryMonitor) and attempt.flag_before is not None and (
@@ -644,7 +767,7 @@ class ControlApi:
                 log.exception("control API: writing %s to %s failed", key, p.target)
             attempt.notes.append(
                 f"the device {'refused the write' if attempt.rejected else 'did not confirm it'}"
-                f": {exc}")
+                f": {self._driver_text(m, exc)}")
         await self._sleep(OP_SETTLE_S)
         attempt.after = await self._read_present(m, setting)
 
@@ -672,9 +795,12 @@ class ControlApi:
             with self._noting(notes, "the settings read back were not stored"):
                 self._store.add_settings(
                     self._wall(), m.name, {k: raw.hex() for k, raw in after.raw.items()})
+        logged = [f"read back: {p.setting.show(actual)}"] if after is not None else []
+        if moved:
+            logged.append(f"also changed: {_moved_text(moved)}")
         with self._noting(notes, "the outcome was not added to the log of changes"):
             self._store.finish_change(attempt.record, p.setting.show(old), result,
-                                      self._clean("; ".join(notes)))
+                                      self._clean("; ".join((*logged, *notes))))
         if attempt.sent:
             self._announce(p, result, old, actual, moved, notes)
         return self._result(p, result, old, actual, moved, notes)
@@ -723,12 +849,14 @@ class ControlApi:
                   moved: list[dict[str, Any]], notes: list[str]) -> None:
         show = p.setting.show
         change = f"{p.target}: {p.setting.title}: {show(old)} -> {show(p.new)}"
-        outcome = {
-            "not_changed": f" was sent but did not take effect; it is {show(actual)}",
-            "unverified": " was sent, but it is not known whether it took effect",
-        }.get(result, "")
-        also = "".join(f"; {c['title']}: {c['old'] or 'unknown'} -> {c['new'] or 'unknown'}"
-                       for c in moved)
+        outcome = ""
+        if result == "unverified":
+            outcome = " was sent, but it is not known whether it took effect"
+        elif result == "not_changed" and _unchanged(actual, old):
+            outcome = f" was sent but did not take effect; it is still {show(actual)}"
+        elif result == "not_changed":
+            outcome = f" was sent, but it changed to {show(actual)} instead"
+        also = f"; also changed: {_moved_text(moved)}" if moved else ""
         with self._noting(notes, "the change was not announced"):
             self._service.post(AlertEvent(
                 wall=self._wall(), key="setting_changed", tier=Tier.WARNING, kind="note",

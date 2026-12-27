@@ -6,12 +6,26 @@ text, so ``parse`` accepts what is unambiguous and explains what is not.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 Value = bool | int | float | str
 
+NO_ANSWER = ("The answer to apply_change may never arrive, because the Pi itself can lose its "
+             "power.")
 _TOLERANCE = 1e-6  # float error, as in 13.8 + 3 * 0.1
 _SWITCH_WORDS = {"on": True, "true": True, "off": False, "false": False}
+
+
+@dataclass(frozen=True)
+class Limit:
+    """What a setting limits, so that a new value the device is already past can be
+    warned about."""
+
+    measure: Callable[[Any], float | None]  # from a reading; None = not known
+    above: bool  # it acts at values above the limit, else below
+    stops: str  # what it stops: "charging" | "discharging"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -24,7 +38,9 @@ class Setting:
     hi: float | None = None
     step: float | None = None  # None = any value in the range
     choices: tuple[str, ...] = ()
-    warning: str = ""  # shown with every proposal
+    warning: str = ""  # shown with every proposal...
+    warning_value: Value | None = None  # ...or only with those of this value
+    limit: Limit | None = None
     live: bool = False  # present value is in the reading, not in read_settings
 
     def parse(self, value: object) -> Value:
@@ -96,6 +112,25 @@ class Setting:
             decimals = decimals.ljust(len(f"{self.step:.3f}".partition(".")[2].rstrip("0")), "0")
         text = f"{whole}.{decimals}" if decimals else whole
         return f"{text} {self.unit}" if self.unit else text
+
+    def warnings(self, value: Value, reading: Any) -> list[str]:
+        """For a proposal of ``value``. ``reading`` is a recent one, or None."""
+        found = []
+        if self.warning and (self.warning_value is None or same(value, self.warning_value)):
+            found.append(self.warning)
+        if self.limit is None:
+            return found
+        now = None if reading is None else self.limit.measure(reading)
+        if now is None:
+            found.append("There is no recent measurement, so it is not known whether this "
+                         f"limit would stop {self.limit.stops} at once.")
+        elif now >= value if self.limit.above else now <= value:
+            text = (f"The latest measurement, {self.show(now)}, is already at or past the new "
+                    f"limit, so it can stop {self.limit.stops} at once.")
+            if self.limit.stops == "discharging":
+                text += f" That cuts the power to everything on the battery. {NO_ANSWER}"
+            found.append(text)
+        return found
 
     def describe(self) -> dict[str, object]:
         """For a client that has to choose a value; empty fields are left out."""

@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -664,10 +665,28 @@ def test_declared_settings_match_the_spec():
         "low_solar_cutoff": ("number", "A", 0, 10, 1, ()),
     }
     warned = {s.key: s.warning for s in RenogyCharger.settings if s.warning}
-    assert list(warned) == ["battery_type"]
+    assert list(warned) == ["battery_type", "boost_voltage"]
+    for other in ("over voltage", "equalization", "float"):
+        assert other in warned["boost_voltage"]
     assert "14.8 V" in warned["battery_type"] and "14.6 V" in warned["battery_type"]
     assert not any(s.live for s in RenogyCharger.settings)
     assert RenogyCharger.private_settings == {0x001F}
+
+
+@pytest.mark.parametrize("key,value,volts,solar,passed", [
+    ("boost_voltage", 13.0, 13.2, 0.0, True), ("boost_voltage", 14.0, 13.2, 0.0, False),
+    ("over_voltage_protection", 14.0, 14.0, 0.0, True),
+    ("equalization_voltage", 13.0, 13.2, 0.0, True), ("float_voltage", 13.0, 13.2, 0.0, True),
+    ("low_solar_cutoff", 5, 13.2, 4.0, True), ("low_solar_cutoff", 3, 13.2, 4.0, False),
+    ("low_solar_cutoff", 5, 13.2, 0.0, False),  # nothing to stop
+    ("low_solar_cutoff", 0, 13.2, 4.0, False),  # switched off
+])
+def test_a_charger_limit_that_is_already_passed_is_warned_about(
+        key, value, volts, solar, passed):
+    setting = next(s for s in RenogyCharger.settings if s.key == key)
+    reading = SimpleNamespace(battery_voltage=volts, pv_current=solar)
+    warned = [w for w in setting.warnings(value, reading) if "already" in w]
+    assert len(warned) == passed and all("stop charging" in w for w in warned)
 
 
 def test_nothing_decoded_without_the_private_blocks_names_the_serial():

@@ -1,5 +1,6 @@
 import dataclasses
 import struct
+from types import SimpleNamespace
 
 import pytest
 from wattcycle_ble.models import AnalogQuantity, WarningInfo
@@ -529,10 +530,49 @@ def test_identity_data_point_is_private():
     assert WattcycleBattery.private_settings == frozenset({146})
 
 
+@pytest.mark.parametrize("key,reading,value,text", [
+    ("charge_voltage_limit", {"voltage": 14.0}, 14.0, "stop charging"),
+    ("charge_current_limit", {"current": 60.0}, 50, "stop charging"),
+    ("charge_high_temp", {"cell_temp_c": 45.0}, 44, "stop charging"),
+    ("charge_low_temp", {"cell_temp_c": 1.0}, 2, "stop charging"),
+    ("discharge_current_limit", {"current": -50.0}, 50, "stop discharging"),
+    ("discharge_cutoff_voltage", {"voltage": 11.5}, 11.6, "stop discharging"),
+    ("discharge_high_temp", {"cell_temp_c": 50.0}, 50, "stop discharging"),
+    ("discharge_low_temp", {"cell_temp_c": 1.0}, 3, "stop discharging"),
+])
+def test_a_limit_that_is_already_passed_is_warned_about(key, reading, value, text):
+    normal = SimpleNamespace(voltage=13.2, current=0.0, cell_temp_c=20.0, details={})
+    setting = next(s for s in WattcycleBattery.settings if s.key == key)
+    assert not [w for w in setting.warnings(value, normal) if "already" in w or "known" in w]
+    [warning] = [w for w in setting.warnings(value, SimpleNamespace(**{**vars(normal), **reading}))
+                 if "already" in w]
+    assert text in warning
+    assert ("may never arrive" in warning) == ("discharging" in text)
+    assert "not known" in " ".join(setting.warnings(value, None))
+
+
+def test_the_hottest_cell_counts_for_the_high_limits():
+    setting = next(s for s in WattcycleBattery.settings if s.key == "charge_high_temp")
+    reading = SimpleNamespace(cell_temp_c=20.0, details={
+        "analog": {"cell_temperatures": [20.0, 48.0, 3000.0]}})
+    assert "48 C" in " ".join(setting.warnings(45, reading))
+
+
+def test_limits_that_can_cut_the_power_say_so():
+    by_key = {s.key: s for s in WattcycleBattery.settings}
+    for key in ("discharge_current_limit", "discharge_cutoff_voltage", "discharge_high_temp",
+                "discharge_low_temp"):
+        assert "cuts the power to everything" in by_key[key].warning
+        assert "this Pi" in by_key[key].warning
+    discharge = by_key["discharge"]
+    assert "may never arrive" in discharge.warnings(False, None)[0]
+    assert discharge.warnings(True, None) == []
+
+
 def test_discharge_current_limit_carries_the_discharge_warning():
     by_key = {s.key: s for s in WattcycleBattery.settings}
     warning = by_key["discharge_current_limit"].warning
-    assert warning and warning == by_key["discharge"].warning
+    assert "phone app" in warning and "phone app" in by_key["discharge"].warning
 
 
 def test_setting_values():

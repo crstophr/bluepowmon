@@ -1,8 +1,10 @@
 """The control API with fake devices and a real Service: what a client may read, and
 that a change is made once, checked, recorded and announced."""
 import asyncio
+import inspect
 import json
 import sqlite3
+import time
 from dataclasses import replace
 
 import pytest
@@ -179,7 +181,7 @@ LOGGED = ("house", "charge_voltage_limit", "14.6 V", "14.4 V")
 async def test_a_proposal_changes_nothing_and_says_what_it_would(rig):
     p = await rig.api.propose("house", "discharge_current_limit", "150")
     assert p.pop("change_id") and p.pop("next_step").startswith("Nothing has been changed yet.")
-    assert p.pop("warnings")[0].startswith("Switching discharge off, or a load")
+    assert p.pop("warnings")[0].startswith("With a load above this limit")
     assert p == {"target": "house", "key": "discharge_current_limit",
                  "title": "Discharge current limit", "old": "210 A", "new": "150 A",
                  "expires_at": "2027-01-15T08:10:00Z"}
@@ -313,6 +315,8 @@ async def test_a_change_of_the_charger_lists_what_moved_with_it(rig):
         "over_voltage_protection": ("16.0 V", "14.0 V"),
         "equalization_voltage": ("14.2 V", "14.0 V"), "float_voltage": ("14.2 V", "14.0 V")}
     assert "Float voltage" in rig.announced()[0]["message"]
+    detail = rig.api.changes(1)[0]["detail"]
+    assert "read back: 14.0 V" in detail and "Float voltage: 14.2 V -> 14.0 V" in detail
     assert rig.dcdc.setting_writes == [("boost_voltage", 14.0)]
 
 
@@ -392,12 +396,16 @@ async def test_acknowledged_but_without_effect(rig):
     assert (result["result"], result["actual"]) == ("not_changed", "14.6 V")
     assert len(rig.house.setting_writes) == 1 and rig.log() == [(*LOGGED, "not_changed")]
     assert "did not take effect" in rig.announced()[0]["message"]
+    assert "read back: 14.6 V" in rig.api.changes(1)[0]["detail"]
 
 
 async def test_a_third_value_is_not_confirmed(rig):
     rig.house._on_setting_write = lambda d, k, v: put(d.raw_settings, 70, 30, 1450)
     result = await rig.change(*VOLTS)
     assert (result["result"], result["actual"]) == ("not_changed", "14.5 V")
+    message = rig.announced()[0]["message"]
+    assert "changed to 14.5 V instead" in message and "did not take effect" not in message
+    assert "read back: 14.5 V" in rig.api.changes(1)[0]["detail"]
 
 
 async def test_a_rejected_write(rig):
@@ -775,12 +783,15 @@ async def test_device_settings(rig):
     values = {s["key"]: s for s in live["writable"]}
     assert values["discharge"]["value"] is True and values["discharge_low_temp"]["value"] is None
     assert live["as_of"] == "2027-01-15T08:05:00Z"
+    assert not any("DP" in row["name"] for row in live["decoded"])  # those are raw hex
     names = {row["name"] for row in live["decoded"]}
     assert "charge low temperature" in names and not names & {"firmware", "identity"}
     # a read on request must not hide a change from the daily check
     assert rig.store.settings_time("house") == WALL0
     charger = await rig.api.device_settings("dcdc", True)
-    assert "serial number" not in {row["name"] for row in charger["decoded"]}
+    rows = {row["name"]: row["value"] for row in charger["decoded"]}
+    assert "serial number" not in rows and rows["boost voltage"] == "14.2 V"
+    assert not any(name.startswith("register") for name in rows)
 
 
 async def test_history(rig):
@@ -869,7 +880,7 @@ async def test_no_result_holds_private_data(rig):
     charger.reading = replace(charger.reading, model=LEAK)
     rig.store.add_event(WALL0, "house", LEAK, "info", "note", LEAK)
     rig.store.add_change(WALL0, "house", "k", LEAK, LEAK, "refused", LEAK)
-    rig.house.describe_settings = lambda raw: [(LEAK, LEAK + str(sorted(raw)))]
+    rig.house.describe_settings = lambda raw: [(LEAK, LEAK[-300:] + str(sorted(raw)))]
     rig.house._setting_write_error = DriverError(LEAK)
     proposal = await rig.api.propose(*VOLTS)
     applied = await rig.api.apply(proposal["change_id"])
@@ -915,6 +926,235 @@ async def test_no_error_holds_private_data(rig, monkeypatch):
 
 
 async def test_what_is_not_private_stays(rig):
-    text = "14.0 V at 2026-12-26 10:11:12, DP 1 0x1234, SERIAL, 1.2.3, on/off"
+    text = ("14.0 V at 2026-12-26 10:11:12, DP 1 0x1234, SERIAL, 1.2.3, on/off, private, topic, "
+            "10 20 30 40 50 60, 2026.1226.1011, 26 12 26 10 11 12, -20.5 C, 3300 3301 3302 mV")
     rig.store.add_event(WALL0, "house", "k", "info", "note", text)
     assert text in [e["message"] for e in rig.api.events(1, 100)]
+
+
+@pytest.mark.parametrize("text", [
+    "private-topic", "to private-topic.", "12 34 56 78 9a bc", "1234.5678.9abc", "123456789012",
+    ADDRESS.replace(":", " ") + "1", "AABB.CCDD.EE01", OTHER_MAC.replace(":", "-")])
+async def test_other_ways_to_write_private_data(rig, text):
+    found = rig.api._clean(f"see {text} here")
+    assert found.startswith("see ") and found.endswith(" here") and "[removed]" in found
+    assert text.strip("to .") not in found and not set("789") & set(found)
+
+
+@pytest.mark.parametrize("token", [
+    "12:34:56:78:9a:bc-rest-of-the-token", ADDRESS + "1-rest-of-the-token",
+    "a1b2c3d4e5f6.rest-of-the-token", "ftp://x rest-of-the-token".replace(" ", "/")])
+async def test_a_token_that_looks_like_something_else_goes_entirely(rig, token):
+    rig.cfg = replace(rig.cfg, server=ServerConfig(token=token))
+    rig.build()
+    assert rig.api._clean(f"a {token} b") == "a [removed] b"
+    assert "rest" not in rig.api._clean(f"{OTHER_MAC}:{token}")
+
+
+async def test_a_long_text_is_cut_without_leaving_half_a_secret(rig):
+    whole = control_api.MAX_TEXT
+    for secret in (SERVER_TOKEN, ADDRESS + "1", OTHER_MAC, SERIAL, NTFY):
+        for before in range(whole - len(secret) - 2, whole + 2):
+            found = rig.api._clean("." * before + " " + secret + " " + SERVER_TOKEN * 200)
+            assert len(found) < whole + 60 and not set(found) & set("ABS59")
+            assert "ser" not in found.replace("removed", "").replace("shortened", "")
+    # where the kept part gets short, and ends with half of what is looked at
+    for tokens in range(1, 200):
+        found = rig.api._clean((SERVER_TOKEN + " ") * tokens + (OTHER_MAC + " ") * 100)
+        assert not set("345789") & set(found)
+    assert "ken" not in rig.api._clean((SERVER_TOKEN + " ") * 500)
+
+
+# --- devices whose identity is not known ----------------------------------------------
+
+UNKNOWN = "see the service log"
+
+
+async def test_error_texts_before_the_identity_is_known(rig, caplog):
+    rig.store._db.execute("DELETE FROM device_settings")
+    rig.build()
+    p = None
+
+    def leak(what):
+        raise DriverError(f"{SERIAL} away")
+
+    rig.house.hook = leak
+    for ask in (lambda: rig.api.propose(*VOLTS), lambda: rig.api.device_settings("house", True)):
+        with pytest.raises(ApiError, match=UNKNOWN) as caught:
+            await ask()
+        assert_clean(str(caught.value))
+    assert SERIAL in caplog.text  # there it is
+    # a live setting is read without the private block, so nothing is learned from it
+    rig.house.hook = None
+    p = await rig.api.propose("house", "discharge", False)
+    rig.house.hook = lambda what: leak(what) if what == "write" else None
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "not_changed" and UNKNOWN in result["detail"]
+    rig.house.hook = None
+    p = await rig.api.propose("house", "discharge", False)
+    rig.house.hook = leak
+    refused = await rig.api.apply(p["change_id"])
+    assert refused["result"] == "refused" and UNKNOWN in refused["detail"]
+    assert_clean(refused)
+    rig.store.add_event(WALL0, "", "internal_error", "urgent", "raised",
+                        f"Internal error in house poll: DriverError('{SERIAL}')")
+    stored = [rig.store.changes(), [e for e in rig.store.events(0, 99)
+                                    if e["key"] == "setting_changed"]]
+    for found in (result, rig.api.changes(9), rig.api.events(24, 99), stored):
+        assert_clean(found)
+    # once it is known, texts are given without it
+    rig.house.hook = None
+    await rig.api.device_settings("house", True)
+    await rig.api.device_settings("second", True)
+    await rig.api.device_settings("dcdc", True)
+    rig.house.hook = leak
+    with pytest.raises(ApiError, match="away"):
+        await rig.api.propose(*VOLTS)
+    assert any("DriverError('[removed]')" in e["message"] for e in rig.api.events(24, 99))
+
+
+@pytest.mark.parametrize("block", [
+    b"\x01\x10OTHER-4711", b"\xff\xfeOTHER-4711\xff", b"SN: OTHER-4711",
+    b"OTHER-4711 V1.2\x00\x00"])
+async def test_the_identity_is_found_within_a_block(rig, block):
+    rig.house.raw_settings[146] = block
+    await rig.api.device_settings("house", True)
+    for text in ("OTHER-4711", "other-4711", b"OTHER-4711".hex(" "), b"OTHER-4711".hex()):
+        assert rig.api._clean(f"see {text}!") == "see [removed]!"
+
+
+async def test_an_identity_that_cannot_be_recognised_counts_as_unknown(rig):
+    rig.house.raw_settings[146] = b"\x01AB1"
+    rig.store._db.execute("DELETE FROM device_settings")
+    rig.build()
+    await rig.api.device_settings("house", True)
+
+    def leak(what):
+        raise DriverError("AB1 away")
+
+    rig.house.hook = leak
+    with pytest.raises(ApiError, match=UNKNOWN):
+        await rig.api.propose(*VOLTS)
+
+
+async def test_a_new_identity_is_learned_from_the_daily_copy(rig):
+    rig.store.add_settings(WALL0 + 1, "house", {146: b"FIRST-ONE-0001".hex()})
+    rig.api.status()
+    rig.store.add_settings(WALL0 + 5, "house", {146: b"REPLACED-0001".hex()})
+    assert rig.api._clean("a FIRST-ONE-0001 b") == "a [removed] b"  # it is in old texts
+    assert rig.api._clean("a REPLACED-0001 b") == "a [removed] b"
+
+
+# --- warnings -------------------------------------------------------------------------
+
+async def test_a_limit_already_passed_is_in_the_proposal(rig):
+    m = rig.svc.devices["house"]
+    m.reading = replace(m.reading, voltage=11.0)
+    p = await rig.api.propose("house", "discharge_cutoff_voltage", 11.5)
+    assert len(p["warnings"]) == 2 and "11.0 V" in p["warnings"][1]
+    assert "stop discharging at once" in p["warnings"][1]
+    m.reading = replace(m.reading, voltage=13.2)
+    p = await rig.api.propose("house", "discharge_cutoff_voltage", 11.5)
+    assert len(p["warnings"]) == 1
+    rig.clock.advance(181)
+    p = await rig.api.propose("house", "discharge_cutoff_voltage", 11.5)
+    assert "not known" in p["warnings"][1]
+
+
+async def test_the_discharge_warning_is_for_switching_off(rig):
+    p = await rig.api.propose("house", "discharge", False)
+    assert "may never arrive" in p["warnings"][0]
+    rig.house.discharge = False
+    assert (await rig.api.propose("house", "discharge", True))["warnings"] == []
+
+
+# --- hostile input --------------------------------------------------------------------
+
+MB = 1_000_000
+HOSTILE = [(piece * MB)[:MB] for piece in (
+    "a-", "a", "aa:", "aa ", "aa.", "aaaa.", "1", "0 ", "://", "a://", " ", "\x00", "\u00e9",
+    ADDRESS + "1 ", SERIAL, SERIAL[:-1], SERVER_TOKEN[:-1], "private-topi", "https:/")]
+
+
+@pytest.mark.parametrize("text", HOSTILE, ids=[repr(t[:6]) for t in HOSTILE])
+async def test_long_texts_are_refused_before_any_work(rig, text):
+    api = rig.api
+    asks = [lambda: api.refresh(text), lambda: api.history(text, None, 1, 0, 1),
+            lambda: api.history("house", [text], 1, 0, 1),
+            lambda: api.device_settings(text, False), lambda: api.device_settings(text, True),
+            lambda: api.propose(text, "low_soc", 1), lambda: api.propose("house", text, 1),
+            lambda: api.propose("house", "low_soc", text),
+            lambda: api.propose("house", "charge_voltage_limit", text),
+            lambda: api.propose("service", text, text), lambda: api.apply(text)]
+    for ask in asks:
+        began = time.perf_counter()
+        with pytest.raises(ApiError, match="too long") as caught:
+            await ask()
+        assert time.perf_counter() - began < 0.1 and len(str(caught.value)) < 150
+    assert rig.house.calls == [] and rig.dcdc.setting_writes == []
+
+
+@pytest.mark.parametrize("text", HOSTILE, ids=[repr(t[:6]) for t in HOSTILE])
+async def test_the_patterns_themselves_take_linear_time(rig, text):
+    rig.api.status()
+    for pattern in (control_api._SHAPES, rig.api._redactor._known):
+        began = time.perf_counter()
+        pattern.sub("", text)
+        assert time.perf_counter() - began < 3
+
+
+async def test_every_text_argument_is_in_the_test_above():
+    found = {(name, p.name) for name, f in inspect.getmembers(ControlApi, inspect.isfunction)
+             if not name.startswith("_") for p in inspect.signature(f).parameters.values()
+             if "str" in str(p.annotation) or "Value" in str(p.annotation)}
+    assert found == {("refresh", "device"), ("history", "device"), ("history", "fields"),
+                     ("device_settings", "device"), ("propose", "target"), ("propose", "key"),
+                     ("propose", "value"), ("apply", "change_id")}
+
+
+async def test_other_oversized_arguments(rig):
+    for ask in (lambda: rig.api.history("house", ["soc"] * MB, 1, 0, 1),
+                lambda: rig.api.propose("house", "low_soc", 10 ** 100_000),
+                lambda: rig.api.propose("house", "low_soc", -10 ** 4000),
+                lambda: rig.api.history("house", None, 10 ** 100_000, 0, 1)):
+        began = time.perf_counter()
+        with pytest.raises(ApiError) as caught:
+            await ask()
+        assert time.perf_counter() - began < 0.1 and len(str(caught.value)) < 150
+
+
+@pytest.mark.parametrize("text", HOSTILE, ids=[repr(t[:6]) for t in HOSTILE])
+async def test_long_stored_and_error_texts(rig, text):
+    p = await rig.api.propose(*VOLTS)
+    for _ in range(3):
+        rig.store.add_event(WALL0, "house", "k", "info", "note", text)
+        rig.store.add_change(WALL0, "house", "k", text, text, "refused", text)
+
+    def fails(what):
+        raise DriverError(text)
+
+    rig.house.hook = fails
+    m = rig.svc.devices["house"]
+    m.reading = replace(m.reading, warnings=(text,))
+    rig.house.describe_settings = lambda raw: [(text, text)]
+    for ask in (lambda: rig.api.events(24, 99), lambda: rig.api.changes(99), rig.api.status,
+                lambda: rig.api.device_settings("house", False), rig.api.options,
+                lambda: rig.api.propose(*VOLTS), lambda: rig.api.apply(p["change_id"])):
+        began = time.perf_counter()
+        try:
+            result = ask()
+            result = await result if inspect.isawaitable(result) else result
+        except ApiError as exc:
+            result = str(exc)
+        assert time.perf_counter() - began < 0.5
+        assert_clean(result)
+        assert len(json.dumps(result)) < 100_000
+    assert len(rig.store.changes()[0]["detail"]) < 2000
+
+
+async def test_many_long_events_do_not_hold_up_the_service(rig):
+    for _ in range(500):
+        rig.store.add_event(WALL0, "house", "k", "info", "note", ("a-1:b " * 1000))
+    began = time.perf_counter()
+    assert len(rig.api.events(24, 500)) == 500
+    assert time.perf_counter() - began < 1.5
