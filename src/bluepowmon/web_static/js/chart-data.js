@@ -10,7 +10,7 @@ export const RANGES = [
 const MAX_HOURS = 87840; // the limit of the service
 const MAX_EVENTS = 500; // likewise
 const MAX_MARKS = 100;
-const RELOAD_MS = 60000;
+const RELOAD_MS = 60000; // or a bucket, if that is longer: sooner there is nothing to see
 const HOUR_S = 3600;
 const MIN_BUCKET_S = 5; // the times of the answer are whole seconds
 
@@ -37,7 +37,7 @@ export function useHistory({ series, range, zoom, width }) {
       return undefined;
     }
     const abort = new AbortController();
-    let timer, busy = false, tried = null;
+    let timer, busy = false, tried = null, wait = RELOAD_MS;
     const visible = () => document.visibilityState === "visible";
     async function run() {
       if (busy) return;
@@ -48,17 +48,19 @@ export function useHistory({ series, range, zoom, width }) {
       try {
         const found = await load({ series, range, zoom, points: width() }, abort.signal);
         change = { found, error: null };
+        wait = Math.max(RELOAD_MS, found.bucket * 1000);
       } catch (error) {
         change = { error: error.message };
+        wait = RELOAD_MS;
       }
       if (abort.signal.aborted) return;
       busy = false;
       tried = moment();
       setState((s) => ({ ...s, ...change, loading: false }));
-      if (!zoom) timer = setTimeout(() => visible() && run(), RELOAD_MS);
+      if (!zoom) timer = setTimeout(() => visible() && run(), wait);
     }
     const shown = () => {
-      if (!zoom && visible() && tried && since(tried) >= RELOAD_MS) run();
+      if (!zoom && visible() && tried && since(tried) >= wait) run();
     };
     again.current = run;
     document.addEventListener("visibilitychange", shown);
