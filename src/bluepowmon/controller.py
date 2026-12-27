@@ -15,7 +15,9 @@ Rules, in priority order (spec section 6):
    That has no time limit. See _update_low_cell for when it may start again.
 3. Cold rule: never send "on" while the cell is cold, recovering, or unknown. While
    the limits in use may be out of date (doubt_limits), the highest trip a battery can
-   have counts as well. The caller judges "on" once more before it sends it: may_send_on.
+   have counts as well. While the battery reports limits that are not accepted
+   (refuse_limits), "on" is never sent. The caller judges "on" once more before it
+   sends it: may_send_on.
 4. Battery reports charge off with a charge-blocking protection flag: it is
    protecting itself.
 5. Reported state already matches: nothing to send.
@@ -98,15 +100,18 @@ _UNSET = object()  # "no mode seen yet", distinct from mode None
 
 class ChargeController:
     def set_limits(self, limits: ColdLimits) -> None:
-        """Use new cold limits from the next step. The cold latch is left as it is:
-        it clears only by the normal rule (temperature reaching the recover value).
-        Ends doubt_limits: the send attempts start afresh, and a cell that was below
-        the new trip in the meantime counts as cold."""
+        """Use new cold limits, just read from the battery, from the next step. The cold
+        latch clears only by the normal rule (temperature reaching the recover value).
+        If the limits have changed, a cell that was below the new trip since the last
+        read counts as cold: nobody knows when they changed. Ends doubt_limits and
+        refuse_limits: the send attempts start afresh."""
+        if limits != self._limits and self._coldest < limits.trip_c:
+            self._cold_latched = True
         self._limits = limits
+        self._coldest = math.inf
+        self._refused = False
         if self._doubted:
             self._doubted = False
-            if self._coldest_in_doubt < limits.trip_c:
-                self._cold_latched = True
             self._reset_attempts()
 
     def doubt_limits(self) -> None:
@@ -115,7 +120,17 @@ class ChargeController:
         there can be."""
         self._doubted = True
         self._doubt_reported = False
-        self._coldest_in_doubt = math.inf
+
+    def refuse_limits(self) -> None:
+        """The battery reports limits that are not accepted, so its real ones are not
+        known, and may be higher than any that are. Never "on" until set_limits."""
+        self._doubted = self._refused = True
+
+    def note_cold(self, temp_c: float) -> None:
+        """A cell was this cold before the first step, since the service started."""
+        self._coldest = min(self._coldest, temp_c)
+        if temp_c < self._limits.trip_c:
+            self._cold_latched = True
 
     def reconfigure(self, cfg: ControlConfig) -> None:
         """Use a new config from the next step. Attempts, latches and the band
@@ -134,14 +149,19 @@ class ChargeController:
             self._reset_attempts()
 
     def __init__(
-        self, cfg: ControlConfig, limits: ColdLimits, saved: dict[str, str] | None = None
+        self, cfg: ControlConfig, limits: ColdLimits, saved: dict[str, str] | None = None,
+        limits_saved: bool = False,
     ) -> None:
+        """limits_saved: the limits are those from before a restart. They are in doubt,
+        and how cold it has been since they were read is not known."""
         self._cfg = cfg
         self._limits = limits
         self._charging = "auto"
-        self._doubted = False  # see doubt_limits
+        self._doubted = limits_saved  # see doubt_limits
         self._doubt_reported = False
-        self._coldest_in_doubt = math.inf
+        self._refused = False  # see refuse_limits
+        # lowest cell temperature since the limits were read
+        self._coldest = -math.inf if limits_saved else math.inf
         # persisted across restarts (see snapshot)
         self._storage_on: bool | None = None  # band memory: last wanted state in storage
         self._cold_latched = False
@@ -260,7 +280,7 @@ class ChargeController:
         return t is None or t < self._limits.trip_c or self._cold_latched
 
     def _cold_blocks(self, reading: BatteryReading) -> bool:
-        if self._known_cold(reading):
+        if self._refused or self._known_cold(reading):
             return True
         return self._doubted and _cell_temp(reading) < COLD_TRIP_RANGE_C[1]
 
@@ -268,7 +288,7 @@ class ChargeController:
         t = _cell_temp(reading)
         if t is None:
             return
-        self._coldest_in_doubt = min(self._coldest_in_doubt, t)
+        self._coldest = min(self._coldest, t)
         if t < self._limits.trip_c:
             self._cold_latched = True
         elif t >= self._limits.recover_c:
@@ -604,7 +624,7 @@ class ChargeController:
             # Nothing is being sent: an old undelivered streak says nothing now.
             self._undelivered_since = None
             self._write_undelivered = False
-            if not self._known_cold(r) and not self._doubt_reported:
+            if not (self._refused or self._known_cold(r) or self._doubt_reported):
                 self._doubt_reported = True
                 events.append("cold_limit_unread")
             return self._decision(Command.NONE, wanted, events, cold_blocked=True)
@@ -681,9 +701,38 @@ class ChargeController:
         """The cold rule once more, right before "on" is sent: the reading has aged and
         the limits may be new since step(). certain: the limits were read from the
         battery a short time ago. If not, the highest trip there can be counts as well."""
-        if not self._fresh(reading, reading_age_s) or self._cold_blocks(reading):
-            return False
-        return certain or _cell_temp(reading) >= COLD_TRIP_RANGE_C[1]
+        if self._fresh(reading, reading_age_s):
+            self._update_cold_latch(reading)  # by the new limits, if there are any
+        return self._why_not_on(reading, reading_age_s, certain) is None
+
+    def _why_not_on(
+        self, reading: BatteryReading | None, reading_age_s: float | None, certain: bool
+    ) -> str | None:
+        if not self._fresh(reading, reading_age_s):
+            return "the reading is too old"
+        if _cell_temp(reading) is None:
+            return "the cell temperature is not known"
+        if self._refused:
+            return "the battery reports cold limits that are refused"
+        if _cell_temp(reading) < self._limits.trip_c:
+            return "the cell is below the trip temperature"
+        if self._cold_latched:
+            return "the cell was too cold and has not reached the recover temperature"
+        if (self._doubted or not certain) and _cell_temp(reading) < COLD_TRIP_RANGE_C[1]:
+            return ("the cold limits are not known for certain, and the cell is below "
+                    f"{COLD_TRIP_RANGE_C[1]:g} C")
+        return None
+
+    def on_refusal(
+        self, reading: BatteryReading | None, reading_age_s: float | None, certain: bool
+    ) -> str:
+        """For the log: why may_send_on said no, with the values."""
+        why = self._why_not_on(reading, reading_age_s, certain) or "not refused"
+        temp = "unknown" if reading is None or reading.cell_temp_c is None else (
+            f"{reading.cell_temp_c:.1f} C")
+        age = "no reading" if reading_age_s is None else f"reading {reading_age_s:.0f} s old"
+        return (f"{why} (cell {temp}, trip {self._limits.trip_c:.1f} C, "
+                f"recover {self._limits.recover_c:.1f} C, {age})")
 
     def shutdown_command(
         self, reading: BatteryReading | None, reading_age_s: float | None

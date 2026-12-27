@@ -1870,3 +1870,35 @@ def test_on_may_go_out_by_certain_limits_or_at_the_highest_trip():
     assert not c.may_send_on(reading(temp=9.9), 5.0, certain=True)
     c = ctl(saved={"cold_latched": "1"})
     assert not c.may_send_on(reading(temp=1.9), 5.0, certain=True)
+
+
+@pytest.mark.parametrize("temp", [5.0, 12.0, 25.0])
+def test_refused_limits_block_on_until_others_are_accepted(temp):
+    c = ctl()
+    c.refuse_limits()
+    c.doubt_limits()  # does not end it
+    r = reading(charge_on=False, temp=temp)
+    d = step(c, 0, T, r)
+    assert d.command is Command.NONE and d.cold_blocked and d.events == ()
+    assert not c.may_send_on(r, 5.0, certain=True)
+    assert c.shutdown_command(r, 5.0) is Command.NONE
+    c.set_limits(LIMITS)
+    assert step(c, 60, T, r).command is Command.CHARGE_ON
+
+
+def test_judging_on_again_remembers_a_cold_cell():
+    c = ctl()
+    r = reading(charge_on=False, temp=7.9)
+    assert step(c, 0, T, r).command is Command.CHARGE_ON
+    c.set_limits(ColdLimits(8.0, 10.0))
+    assert not c.may_send_on(r, 5.0, certain=True)
+    assert not c.may_send_on(reading(temp=8.1), 5.0, certain=True)
+    assert c.may_send_on(reading(temp=10.0), 5.0, certain=True)
+
+
+def test_unchanged_limits_do_not_make_a_recovered_cell_cold():
+    c = ctl()
+    for t, temp in enumerate((-1.0, 3.0, 1.0)):
+        step(c, t, T, reading(temp=temp))
+    c.set_limits(LIMITS)
+    assert c.may_send_on(reading(temp=1.0), 5.0, certain=True)

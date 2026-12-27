@@ -76,6 +76,8 @@ class Context:
     # how long the battery's cold limits have not been readable, counted only while it gave
     # readings. None: they have been read, or are not needed
     limits_unread_s: float | None = None
+    # the cold limits that the battery reports, if they are not accepted
+    limits_refused: ColdLimits | None = None
 
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
@@ -99,10 +101,12 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "write_failed_hold_s": 0,
     "write_undelivered_hold_s": 0,
     "limits_unread_urgent": 21600, "limits_unread_urgent_hold_s": 0,
+    "limits_refused_urgent_hold_s": 21600,
     # warning
     "battery_warning_flag_hold_s": 60,
     "battery_silent": 1800, "battery_silent_hold_s": 0,
     "limits_unread": 1800, "limits_unread_hold_s": 0,
+    "limits_refused_hold_s": 0,
     "soc_low": 25, "soc_low_clear": 28, "soc_low_hold_s": 60,
     "cell_spread": 0.050, "cell_spread_clear": 0.040, "cell_spread_hold_s": 600,
     "cell_spread_rest_a": 1.0,
@@ -297,6 +301,17 @@ def _limits_unread_text(v: _View) -> str:
         else f"charging is switched on only at {COLD_TRIP_RANGE_C[1]:g} C or warmer")
 
 
+def _limits_refused(v: _View) -> bool:
+    return v.ctx.limits_refused is not None
+
+
+def _limits_refused_text(v: _View) -> str:
+    limits = v.ctx.limits_refused
+    return ("Charging cannot be switched on: the battery reports a charge low-temperature "
+            f"limit of {limits.trip_c:.1f} C with recovery at {limits.recover_c:.1f} C, which "
+            "the service does not accept. This lasts until the battery reports plausible values")
+
+
 def _charger_fault(v: _View) -> bool | None:
     bits = CHG_FAULT(v)
     return None if bits is None else bits != 0
@@ -307,6 +322,8 @@ def _protection(v: _View) -> bool | None:
 
 
 def _cold_blocked(v: _View) -> bool | None:
+    if _limits_refused(v):
+        return False  # not blocked by cold; it has an alert of its own
     return None if v.ctx.decision.wanted_on is None else v.ctx.decision.cold_blocked
 
 
@@ -476,6 +493,10 @@ RULES: list[Rule] = [
     _rule("limits_unread_urgent", "Charge low-temperature limit not readable", U,
           _limits_unread("limits_unread_urgent"), _limits_read, _limits_unread_text,
           of_silence=True),
+    # time without a reading does not count: a silent battery has its own alert
+    _rule("limits_refused_urgent", "Charge low-temperature limit not accepted", U,
+          _when_battery(lambda r, v: _limits_refused(v)), _not(_limits_refused),
+          _limits_refused_text, of_silence=True),
     # warning
     _rule("battery_warning_flag", "Battery warning", W,
           _when_battery(lambda r, v: bool(_unexpected_warnings(r, v))),
@@ -490,6 +511,8 @@ RULES: list[Rule] = [
     _rule("limits_unread", "Charge low-temperature limit not readable", W,
           _limits_unread("limits_unread"), _limits_read, _limits_unread_text,
           of_silence=True),
+    _rule("limits_refused", "Charge low-temperature limit not accepted", W,
+          _limits_refused, _not(_limits_refused), _limits_refused_text, of_silence=True),
     _band("soc_low", "Low state of charge", W, SOC, True,
           lambda v: f"State of charge {SOC(v)}% (limit {v.th['soc_low']:g}%)"),
     _rule("cell_spread", "Cell imbalance", W, _when_battery(_cell_spread),

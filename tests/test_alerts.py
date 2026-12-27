@@ -101,6 +101,8 @@ ROWS = [
     ("write_undelivered", Tier.URGENT, {"decision": dec(write_undelivered=True)}, {}),
     ("limits_unread_urgent", Tier.URGENT, {"limits_unread_s": 21600.0}, {}),
     ("limits_unread", Tier.WARNING, {"limits_unread_s": 1800.0}, {}),
+    ("limits_refused_urgent", Tier.URGENT, {"limits_refused": ColdLimits(15.0, 17.0)}, {}),
+    ("limits_refused", Tier.WARNING, {"limits_refused": ColdLimits(15.0, 17.0)}, {}),
     ("battery_warning_flag", Tier.WARNING,
      {"battery": bat(warnings=("cell_overdischarge",))}, {}),
     ("battery_silent", Tier.WARNING, {"battery": None, "battery_age_s": 1800.0}, {}),

@@ -142,6 +142,9 @@ urgent_repeat_s = 1800
 # battery gives readings but its charge low-temperature limit cannot be read for so long.
 # Until it can, charging is switched on only at 10 C or warmer, or is not controlled at all
 # if the limit was never read before.
+# If the battery reports a limit that cannot be right (outside -30 to 10 C), charging is not
+# switched on at all: limits_refused warns at once (limits_refused_hold_s, 0 s), and
+# limits_refused_urgent is urgent after limits_refused_urgent_hold_s (21600 s).
 
 [mcp]
 # Lets an LLM read this system and change it: see docs/mcp.md.

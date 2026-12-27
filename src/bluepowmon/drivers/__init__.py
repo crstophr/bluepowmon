@@ -51,6 +51,15 @@ class WriteRejected(DriverError):
     """The device received a write and refused it (as opposed to not getting it)."""
 
 
+class ColdLimitsRefused(DriverError):
+    """The battery reported cold limits that are not plausible (as opposed to giving no
+    answer). The service then never switches charging on, whatever it knew before."""
+
+    def __init__(self, message: str, limits: ColdLimits) -> None:
+        super().__init__(message)
+        self.limits = limits
+
+
 @dataclass(frozen=True)
 class DeviceConfig:
     """The [battery] or [charger] section. A driver with keys of its own
@@ -353,13 +362,14 @@ _MAX_RECOVER_GAP_C = 10.0  # recover is at most this far above trip
 
 
 def check_cold_limits(limits: ColdLimits) -> ColdLimits:
-    """Return the limits, or raise DriverError if they are implausible: wrong
+    """Return the limits, or raise ColdLimitsRefused if they are implausible: wrong
     values (or NaN, which compares false) would silently disable the cold rule."""
     trip_c, recover_c = limits.trip_c, limits.recover_c
     if not COLD_TRIP_RANGE_C[0] <= trip_c <= COLD_TRIP_RANGE_C[1]:
-        raise DriverError(f"implausible charge low-temperature trip {trip_c:.1f} C")
+        raise ColdLimitsRefused(
+            f"implausible charge low-temperature trip {trip_c:.1f} C", limits)
     if not trip_c <= recover_c <= trip_c + _MAX_RECOVER_GAP_C:
-        raise DriverError(
-            f"implausible charge low-temperature recover {recover_c:.1f} C (trip {trip_c:.1f} C)"
-        )
+        raise ColdLimitsRefused(
+            f"implausible charge low-temperature recover {recover_c:.1f} C (trip {trip_c:.1f} C)",
+            limits)
     return limits

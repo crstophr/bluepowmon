@@ -2314,14 +2314,22 @@ async def waiting_to_charge(clock, store, temp, allow_writes=True):
 
 
 async def test_old_limits_are_read_again_before_on(clock, store):
-    rig, b = await waiting_to_charge(clock, store, 5.0)
+    rig, b = await waiting_to_charge(clock, store, 7.9)
     b._limits = ColdLimits(8.0, 10.0)  # were 0 and 2 C
+    # below the new trip once, so it has to reach the new recover value
+    b._script._items[:] = [bat(45, on=False, temp=t) for t in (7.9, 8.1, 9.9, 9.9, 10.0)]
     await rig.svc.poll_once()
     assert b.limit_reads == 2 and b.writes == []
     assert rig.bat.status()["decision"].cold_blocked
     assert [e for e in rig.rec.events if e.key == "charge_on_sent"] == []
-    await rig.polls(30)
-    assert b.writes == [] and rig.raised("write_undelivered") == []
+    for _ in range(3):
+        clock.advance(60)
+        await rig.svc.poll_once()
+        assert b.writes == []
+    assert rig.raised("write_undelivered") == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
 
 
 async def test_old_limits_that_have_not_changed_let_on_go_out(clock, store):
@@ -2448,3 +2456,239 @@ async def test_shutdown_sends_nothing_by_a_reading_that_got_too_old(
     setattr(b, name, takes_long)
     await rig.svc.shutdown()
     assert b.writes == writes  # no second try
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_a_cell_seen_below_a_raised_trip_must_recover_when_the_daily_read_finds_it(
+        clock, store, restart):
+    # 7.9 C seen by the old limits of 0 and 2 C; the next poll reads 8 and 10 C first
+    b = FakeBattery([bat(55, on=False, temp=7.9)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (8.1, 10.0)],
+                    limits=ColdLimits(8.0, 10.0))
+    if restart:
+        rig = Rig(clock, store, config(), b)
+    else:
+        rig.bat.driver = b
+    clock.advance(monitor.LIMITS_REFRESH_S)
+    await rig.svc.poll_once()
+    assert b.limit_reads == 1 and b.writes == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+async def test_shutdown_remembers_a_cell_below_the_raised_trip(clock, store):
+    b = FakeBattery([bat(55, on=False, temp=t) for t in (7.9, 8.1)])
+    rig = Rig(clock, store, config(), b)
+    await rig.svc.poll_once()
+    clock.advance(7200)
+    b._limits = ColdLimits(8.0, 10.0)
+    await rig.svc.shutdown()
+    assert b.limit_reads == 2 and b.writes == []
+    # and so does the next run, also by saved limits
+    clock.advance(60)
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (9.9, 10.0)],
+                    limits=ColdLimits(8.0, 10.0))
+    rig = Rig(clock, store, config(), b)
+    await rig.svc.poll_once()
+    assert b.writes == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+async def test_a_cell_below_the_trip_before_the_first_read_of_the_limits_must_recover(
+        clock, store):
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (-1.0, 1.0, 2.0)], limit_failures=1)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(2)
+    assert rig.bat.controller is not None and b.writes == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+# --- cold limits that the battery reports but that are refused ---
+
+REFUSED = ColdLimits(15.0, 17.0)  # above the highest trip that is accepted
+
+
+async def test_refused_limits_after_a_restart_send_nothing(clock, store):
+    await limits_saved(clock, store)
+    b = FakeBattery([bat(45, on=False, temp=12.0)], limits=REFUSED)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    # losing the connection does not end it
+    b._limit_failures = NEVER
+    clock.advance(60)
+    await rig.polls(20)
+    assert b.writes == []
+    b._limit_failures, b._limits = 0, ColdLimits(0.0, 2.0)
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]  # accepted: control resumes
+
+
+WANTS_ON = {
+    "band": {}, "travel": {"mode": "travel"}, "option": {"charging": "on"},
+    "low cell": {"cells": (2.9, 3.3, 3.3, 3.3)}, "guard": {"current": -80.0},
+}
+
+
+@pytest.mark.parametrize("why", WANTS_ON)
+@pytest.mark.parametrize("temp", [5.0, 12.0, 25.0])
+async def test_refused_limits_stop_every_reason_to_charge(clock, store, why, temp):
+    want = dict(WANTS_ON[why])
+    r = replace(bat(45 if why == "band" else 55, on=False, temp=temp,
+                    current=want.pop("current", 0.0)),
+                cell_voltages=want.pop("cells", (3.3,) * 4))
+    b = FakeBattery([bat(55, on=False, temp=temp), r], clock=clock.wall)
+    rig = Rig(clock, store, config(), b)
+    await rig.svc.poll_once()
+    for key, value in want.items():
+        rig.svc.set_option("battery", key, value)
+    clock.advance(7200)
+    b._limits = REFUSED
+    await rig.polls(40)
+    assert rig.bat.decision.wanted_on and rig.bat.decision.cold_blocked
+    assert b.writes == []
+    await rig.svc.shutdown()
+    assert b.writes == []
+
+
+async def test_refused_limits_stop_re_sends_after_write_failed(clock, store):
+    b = FakeBattery([bat(45, on=False)], ignore_writes=True)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(10)
+    assert len(rig.raised("write_failed")) == 1
+    before = len(b.writes)
+    b._limits = REFUSED
+    clock.advance(7200)
+    await rig.polls(100)
+    assert len(b.writes) == before
+
+
+@pytest.mark.parametrize("polled", [False, True])
+@pytest.mark.parametrize("first_run", [False, True])
+async def test_refused_limits_at_shutdown_send_nothing(clock, store, polled, first_run):
+    if first_run:
+        await limits_saved(clock, store)
+    b = FakeBattery([bat(55, on=False, temp=25.0)], limits=REFUSED if first_run else None)
+    rig = Rig(clock, store, config(), b)
+    if polled or not first_run:
+        await rig.svc.poll_once()
+    b._limits = REFUSED
+    clock.advance(7200)
+    if polled:
+        await rig.svc.poll_once()
+    await rig.svc.shutdown()
+    assert b.writes == []
+
+
+async def test_refused_then_a_restart_without_an_answer_uses_the_saved_limits(clock, store):
+    await limits_saved(clock, store)
+    await Rig(clock, store, config(),
+              FakeBattery([bat(45, on=False, temp=12.0)], limits=REFUSED)).polls(1)
+    clock.advance(60)
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (9.9, 12.0)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    assert b.writes == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+async def test_refused_limits_in_a_dry_run_send_nothing(clock, store):
+    b = FakeBattery([bat(45, on=False)], limits=REFUSED)
+    rig = Rig(clock, store, config(allow_writes=False), b)
+    await rig.polls(3)
+    await rig.svc.shutdown()
+    assert b.writes == [] and len(rig.raised("limits_refused")) == 1
+
+
+async def test_refused_limits_are_reported_with_their_values(clock, store):
+    b = FakeBattery([bat(45, on=False, temp=20.0)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    b._limits, b._charge_on = REFUSED, False  # the battery switched it off
+    clock.advance(7200)
+    await rig.svc.poll_once()
+    [ev] = rig.raised("limits_refused")
+    assert ev.tier is Tier.WARNING
+    assert "15.0 C" in ev.message and "17.0 C" in ev.message
+    assert "cannot be switched on" in ev.message
+    assert ev.message in [a["message"] for a in rig.bat.status()["alerts"]]
+    clock.advance(60)
+    await rig.polls(359)
+    assert rig.raised("limits_refused_urgent") == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    [ev] = rig.raised("limits_refused_urgent")
+    assert ev.tier is Tier.URGENT
+    clock.advance(60)
+    await rig.polls(1441)
+    # neither of these would be true
+    assert unread(rig) == [] and rig.raised("cold_blocked_long") == []
+    assert [e for e in rig.rec.events if e.key == "cold_limit_unread"] == []
+    b._limits = ColdLimits(0.0, 2.0)
+    clock.advance(60)
+    await rig.svc.poll_once()
+    for key in ("limits_refused", "limits_refused_urgent"):
+        assert unread(rig, key)[-1].kind == "cleared"
+
+
+# --- just before "on" is written ---
+
+@pytest.mark.parametrize(("key", "value"), [("charging", "off"), ("high_soc", 45)])
+async def test_on_that_is_no_longer_wanted_after_the_read_is_not_sent(
+        clock, store, key, value):
+    rig, b = await waiting_to_charge(clock, store, 20.0)
+    if key == "high_soc":
+        rig.svc.set_option("battery", "low_soc", 45)
+    read = b.read_cold_limits
+
+    async def changed_meanwhile():
+        rig.svc.set_option("battery", "low_soc", 40)
+        rig.svc.set_option("battery", key, value)
+        return await read()
+
+    b.read_cold_limits = changed_meanwhile
+    await rig.svc.poll_once()
+    assert b.limit_reads == 2 and b.writes == []
+    assert [e for e in rig.rec.events if e.key == "charge_on_sent"] == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == []
+
+
+@pytest.mark.parametrize(("limits", "failures", "temp", "slow", "text"), [
+    (ColdLimits(8.0, 10.0), 0, 5.0, 0, "below the trip"),
+    (None, NEVER, 5.0, 0, "not known for certain"),
+    (REFUSED, 0, 5.0, 0, "refused"),
+    (None, 0, 5.0, 301, "too old")])
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_the_log_says_why_on_was_not_sent(
+        clock, store, caplog, limits, failures, temp, slow, text, shutdown):
+    caplog.set_level(logging.INFO)
+    rig, b = await waiting_to_charge(clock, store, temp)
+    if limits is not None:
+        b._limits = limits
+    b._limit_failures, read = failures, b.read_cold_limits
+
+    async def slowly():
+        clock.advance(slow)
+        return await read()
+
+    b.read_cold_limits = slowly
+    if shutdown:
+        await rig.svc.shutdown()
+    else:
+        await rig.svc.poll_once()
+    assert b.writes == []
+    [line] = [r.getMessage() for r in caplog.records if "CHARGE_ON not sent" in r.getMessage()]
+    trip = 8.0 if text == "below the trip" else 0.0
+    assert text in line and f"trip {trip} C" in line
+    assert "cell 5.0 C" in line and " s old" in line

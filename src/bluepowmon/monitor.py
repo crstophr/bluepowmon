@@ -34,6 +34,7 @@ from bluepowmon.controller import TEMP_RANGE_C, ChargeController, Command, Decis
 from bluepowmon.drivers import (
     BatteryDriver,
     ChargerDriver,
+    ColdLimitsRefused,
     Driver,
     DriverError,
     WriteRejected,
@@ -563,6 +564,9 @@ class BatteryMonitor(DeviceMonitor):
         # monotonic time of the last good read; None = those in use may be out of date
         self._limits_at: float | None = None
         self._limits_failed_at: float | None = None  # last failed daily re-read
+        # what the battery reported, if that was not accepted; until a read is accepted
+        self.limits_refused: ColdLimits | None = None
+        self._coldest_before = math.inf  # cell temperature, before there is a controller
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
@@ -672,6 +676,9 @@ class BatteryMonitor(DeviceMonitor):
         while len(self._temps) > 2 and (
                 self.reading_at - self._temps[1][1] >= TEMP_RISE_WINDOW_S[0]):
             del self._temps[0]
+        if (self.controller is None and r.cell_temp_c is not None
+                and TEMP_RANGE_C[0] <= r.cell_temp_c <= TEMP_RANGE_C[1]):
+            self._coldest_before = min(self._coldest_before, r.cell_temp_c)
         self._pre_command = False
         if self._max_full_ah is None or r.full_ah > self._max_full_ah:
             self._max_full_ah = r.full_ah
@@ -715,6 +722,9 @@ class BatteryMonitor(DeviceMonitor):
         forgotten = self._limits_forgotten
         try:
             limits = check_cold_limits(await self._bounded(self.driver.read_cold_limits()))
+        except ColdLimitsRefused as exc:
+            self._refuse_limits(exc)
+            return
         except DriverError as exc:
             log.warning("%s cold limits not read yet: %s", self.name, exc)
             self._use_saved_limits()
@@ -725,32 +735,55 @@ class BatteryMonitor(DeviceMonitor):
             return
         if forgotten != self._limits_forgotten:
             return  # changed since: these may be the old ones
-        self._start_control(limits)
+        # by way of the saved ones, so that a change since then is noticed
+        saved = self._saved_limits()
+        self._start_control(limits if saved is None else saved, limits_saved=saved is not None)
+        self.controller.set_limits(limits)
+        self.limits, self.limits_refused = limits, None
         self._limits_at = self._rt.mono()
         log.info("%s cold limits: trip %.1f C, recover %.1f C", self.name,
                  limits.trip_c, limits.recover_c)
 
-    def _start_control(self, limits: ColdLimits) -> None:
+    def _refuse_limits(self, exc: ColdLimitsRefused) -> None:
+        """The battery answered, but with limits that cannot be right. The real ones may
+        be higher than any known before, so "charge on" is not sent at all until a read
+        is accepted, which is tried at every poll."""
+        log.warning("%s cold limits refused, charging is not switched on: %s", self.name, exc)
+        self.limits_refused = exc.limits
+        self._limits_at = None
+        if self.controller is not None:
+            self.controller.refuse_limits()
+
+    def _start_control(self, limits: ColdLimits, limits_saved: bool) -> None:
         controller = ChargeController(
-            self.control, limits, saved=self._load_state(self._state_key("controller")))
+            self.control, limits, saved=self._load_state(self._state_key("controller")),
+            limits_saved=limits_saved)
         controller.set_charging(self.charging)  # before its first step
+        controller.note_cold(self._coldest_before)
         self.limits, self.controller = limits, controller
+
+    def _saved_limits(self) -> ColdLimits | None:
+        try:
+            saved = self._load_state(self._state_key("limits"))
+            if saved is None:
+                return None
+            return check_cold_limits(ColdLimits(
+                trip_c=float(saved["trip_c"]), recover_c=float(saved["recover_c"])))
+        except Exception as exc:  # the database, or nonsense in it
+            log.warning("%s: the saved cold limits cannot be used: %r", self.name, exc)
+            return None
 
     def _use_saved_limits(self) -> None:
         """After a restart, when the limits cannot be read: control with those read
         before it, if there are any. The battery may have others by now, so they are in
-        doubt until a read works, which is tried at every poll."""
-        try:
-            saved = self._load_state(self._state_key("limits"))
-            if saved is None:
-                return
-            limits = check_cold_limits(ColdLimits(
-                trip_c=float(saved["trip_c"]), recover_c=float(saved["recover_c"])))
-        except Exception as exc:  # the database, or nonsense in it
-            log.warning("%s: the saved cold limits cannot be used: %r", self.name, exc)
+        doubt until a read works, which is tried at every poll. Not after the battery
+        has reported some that were refused."""
+        if self.limits_refused is not None:
             return
-        self._start_control(limits)
-        self.controller.doubt_limits()
+        limits = self._saved_limits()
+        if limits is None:
+            return
+        self._start_control(limits, limits_saved=True)
         log.warning("%s: using the saved cold limits (trip %.1f C, recover %.1f C) until "
                     "they can be read", self.name, limits.trip_c, limits.recover_c)
 
@@ -789,6 +822,10 @@ class BatteryMonitor(DeviceMonitor):
         forgotten = self._limits_forgotten
         try:
             new = check_cold_limits(await self._bounded(self.driver.read_cold_limits()))
+        except ColdLimitsRefused as exc:
+            self._limits_failed_at = self._rt.mono()
+            self._refuse_limits(exc)
+            return False
         except DriverError as exc:
             self._limits_failed_at = self._rt.mono()
             log.warning("%s cold limits re-read failed, keeping the old ones: %s",
@@ -805,7 +842,7 @@ class BatteryMonitor(DeviceMonitor):
         if new != self.limits:
             log.info("%s cold limits changed: trip %.1f C, recover %.1f C", self.name,
                      new.trip_c, new.recover_c)
-        self.limits = new
+        self.limits, self.limits_refused = new, None
         if self.controller is not None:
             self.controller.set_limits(new)
         return True
@@ -835,11 +872,18 @@ class BatteryMonitor(DeviceMonitor):
         return self.controller.may_send_on(
             self.reading, self.age(self._rt.mono()), certain=self._limits_at is not None)
 
+    def _on_refusal(self) -> str:
+        assert self.controller is not None
+        return self.controller.on_refusal(
+            self.reading, self.age(self._rt.mono()), certain=self._limits_at is not None)
+
     def _limits_unread_s(self, mono: float) -> float | None:
         """Seconds for which the limits have not been readable, None if they have been
-        read. Call it once in each poll. The time after a poll without a reading does not
-        count: a silent battery has an alert of its own."""
-        if not self.driver.controls_charge or self._limits_at is not None:
+        read (also if they were refused then: that is another alert). Call it once in
+        each poll. The time after a poll without a reading does not count: a silent
+        battery has an alert of its own."""
+        if (not self.driver.controls_charge or self._limits_at is not None
+                or self.limits_refused is not None):
             self._unread_s, self._unread_seen = 0.0, None
             return None
         if self._unread_seen is not None:
@@ -879,16 +923,23 @@ class BatteryMonitor(DeviceMonitor):
             log.info("%s: would send %s (allow_writes = false)", self.name, d.command.name)
             self.controller.confirm_sent(self._rt.mono(), d.command, ok=False)
             return d  # write_failed is masked for dry runs in _context
-        if on and not await self._may_send_on():
-            log.info("%s: CHARGE_ON not sent: too cold by the limits known now, or these or "
-                     "the temperature are not certain", self.name)
-            self._awaiting = None
-            # nothing went out, so no attempt is used up
-            self.controller.confirm_sent(self._rt.mono(), d.command, ok=False, delivered=False)
-            self.decision = replace(
-                d, command=Command.NONE, cold_blocked=True,
-                events=tuple(e for e in d.events if e != "charge_on_sent"))
-            return self.decision
+        if on:
+            wanted_by = (self.control, self.mode, self.charging)
+            allowed = await self._may_send_on()
+            # the read can take long: what was decided may not be wanted any more
+            changed = wanted_by != (self.control, self.mode, self.charging)
+            if changed or not allowed:
+                log.info("%s: CHARGE_ON not sent: %s", self.name,
+                         self._on_refusal() if not allowed
+                         else "the options were changed; the next poll decides again")
+                self._awaiting = None
+                # nothing went out, so no attempt is used up
+                self.controller.confirm_sent(
+                    self._rt.mono(), d.command, ok=False, delivered=False)
+                self.decision = replace(
+                    d, command=Command.NONE, cold_blocked=not allowed,
+                    events=tuple(e for e in d.events if e != "charge_on_sent"))
+                return self.decision
         try:
             await self._bounded(self.driver.set_charge_mos(on))
         except WriteRejected as exc:
@@ -932,6 +983,7 @@ class BatteryMonitor(DeviceMonitor):
             discharge_off_requested=self.discharge_off_requested,
             age_known=self.reading_at is not None,
             limits_unread_s=self._limits_unread_s(mono),
+            limits_refused=self.limits_refused,
         )
 
     def _soc_24h_ago(self, wall: float) -> int | None:
@@ -982,6 +1034,10 @@ class BatteryMonitor(DeviceMonitor):
                     self._rt.store.add_battery(self.name, new)
             with self.stages.stage("shutdown command"):
                 await self._shutdown_command()
+            with self.stages.stage("persist controller"):  # it may have found a cold cell
+                if self.controller is not None:
+                    self._save_state(self._state_key("controller"),
+                                     json.dumps(self.controller.snapshot()))
 
     async def _shutdown_limits(self) -> None:
         """Read limits that are in doubt or too old for "charge on". Without them only a
@@ -1018,8 +1074,8 @@ class BatteryMonitor(DeviceMonitor):
     async def _shutdown_charge_on(self) -> None:
         for attempt in range(1, SHUTDOWN_WRITE_ATTEMPTS + 1):
             if not self._on_allowed():  # each time: the reading gets older
-                log.warning("%s shutdown: CHARGE_ON not sent: too cold by the limits known "
-                            "now, or these or the temperature are not certain", self.name)
+                log.warning("%s shutdown: CHARGE_ON not sent: %s", self.name,
+                            self._on_refusal())
                 return
             try:
                 await self._bounded(self.driver.set_charge_mos(True))
