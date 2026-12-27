@@ -4,13 +4,17 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
 from dataclasses import replace
 
 import pytest
 from test_service import WALL0, Clock, Rig, bat, chg, config
 
+from bluepowmon import backup
 from bluepowmon import keeper as keeper_module
 from bluepowmon.alerts import AlertEvent, Tier
+from bluepowmon.backup import DAY_S, Damaged
+from bluepowmon.config import BackupConfig
 from bluepowmon.control_api import ApiError, ControlApi
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.keeper import MEMORY_KEEP_S, ROUND_S, Keeper
@@ -43,7 +47,7 @@ class System:
         self.rig = Rig(self.clock, self.store, cfg, battery, charger=charger,
                        database_error="card gone")
         self.svc, self.bat = self.rig.svc, self.rig.bat
-        self.keeper = Keeper(self.svc, self.store, cfg)
+        self.keeper = Keeper(self.svc, self.store, cfg, mono=self.clock.mono)
 
     def card(self):
         self.folder.mkdir()
@@ -585,6 +589,276 @@ async def test_no_round_with_a_database_that_works(system, monkeypatch):
     await s.back()
     monkeypatch.setattr(keeper_module, "open_store", None)
     await s.keeper.round()
+
+
+# --- backups ---------------------------------------------------------------------------------
+
+class Backups(System):
+    """With its database, up for an hour and with a clock that is trusted."""
+
+    def __init__(self, tmp_path, **values):
+        cfg = replace(config(mode="travel"), backup=BackupConfig(**values))
+        super().__init__(tmp_path, FakeBattery([bat(55)]), cfg)
+        self.dir = self.folder / "backups"
+
+    async def start(self):
+        await self.back()
+        self.passes(3600)
+        return self
+
+    def passes(self, seconds):
+        self.clock.advance(seconds)
+        self.svc._rt.clock.observe()
+
+    async def round(self):
+        """What it told, by key and kind."""
+        await self.keeper.round()
+        await self.svc.deliver()
+        told = [(e.key, e.kind) for e in self.rig.rec.events if e.key != "database_unavailable"]
+        self.rig.rec.events.clear()
+        return told
+
+    def files(self):
+        return sorted(p.name for p in self.dir.iterdir()) if self.dir.exists() else []
+
+    def earlier(self, days):
+        """A backup made so many days ago."""
+        self.dir.mkdir(exist_ok=True)
+        path = self.dir / backup.file_name(self.clock.wall() - days * DAY_S)
+        path.write_bytes(b"")
+        return path.name
+
+
+@pytest.fixture
+async def filed(tmp_path):
+    made = []
+
+    async def make(**values):
+        made.append(Backups(tmp_path, **values))
+        return await made[-1].start()
+
+    yield make
+    for s in made:
+        s.store.close()
+
+
+def fail(monkeypatch, error):
+    """backup.make fails; the calls."""
+    calls = []
+
+    def make(*args):
+        calls.append(args)
+        raise error
+
+    monkeypatch.setattr(backup, "make", make)
+    return calls
+
+
+MADE, FAILED = ("backup_made", "note"), ("backup_failed", "raised")
+
+
+async def test_the_first_backup_is_made_after_an_hour(filed):
+    s = await filed()
+    s.passes(-1)
+    assert await s.round() == [] and s.files() == []
+    s.passes(1)
+    assert await s.round() == [MADE]
+    assert s.files() == [backup.file_name(s.clock.wall())]
+    assert await s.round() == []
+    [event] = [e for e in s.store.events(0) if e["key"] == "backup_made"]
+    assert event["tier"] == "info" and "MB" in event["message"]
+
+
+async def test_a_backup_is_due_after_seven_days(filed):
+    s = await filed()
+    old = s.earlier(days=6.99)
+    assert await s.round() == []
+    s.passes(0.01 * DAY_S + 1)
+    assert await s.round() == [MADE]
+    assert len(s.files()) == 2 and old in s.files()
+
+
+async def test_the_folder_and_the_number_of_backups_can_be_chosen(filed, tmp_path):
+    s = await filed(dir=str(tmp_path / "stick"), every_days=1, keep=1)
+    s.dir = tmp_path / "stick"
+    for _ in range(3):
+        assert await s.round() == [MADE]
+        assert s.files() == [backup.file_name(s.clock.wall())]
+        s.passes(DAY_S)
+
+
+async def test_no_backups_with_every_days_0(filed):
+    s = await filed(every_days=0)
+    assert await s.round() == [] and s.files() == []
+
+
+async def test_no_backup_while_the_clock_is_not_trusted(filed):
+    s = await filed()
+    s.clock.wall_t += 40 * DAY_S  # network time arrives
+    s.passes(0)
+    assert await s.round() == [] and s.files() == []
+    s.passes(300)
+    assert await s.round() == [MADE]
+
+
+async def test_a_name_from_the_future_does_not_count(filed):
+    s = await filed()
+    s.earlier(days=-30)
+    assert await s.round() == [MADE]
+    assert await s.round() == []
+
+
+async def test_nothing_is_copied_while_the_database_is_away(filed, monkeypatch):
+    s = await filed()
+    old = s.earlier(days=30)
+    s.svc.database_unavailable("card gone")
+
+    def open_store(*args):
+        raise OSError("card gone")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(keeper_module, "open_store", open_store)
+        assert await s.round() == []
+    assert s.files() == [old]
+    s.svc.database_error = None
+    s.store.in_memory = True
+    assert await s.round() == []
+    assert s.files() == [old] and s.keeper.last_backup is None
+
+
+async def test_a_failure_warns_once_and_is_tried_a_day_later(filed, monkeypatch):
+    s = await filed()
+    old = [s.earlier(days=d) for d in (30, 20, 10)]
+    with monkeypatch.context() as patch:
+        calls = fail(patch, OSError("no space"))
+        assert await s.round() == [FAILED]
+        assert s.keeper.last_backup == (s.clock.wall(), False, "no space")
+        assert s.svc.alerts.active()[0]["tier"] == "warning"
+        s.passes(DAY_S - 1)
+        assert await s.round() == [] and len(calls) == 1
+        s.passes(1)
+        assert await s.round() == [] and len(calls) == 2
+        assert s.files() == sorted(old)  # a failure removes none
+    s.passes(DAY_S)
+    assert await s.round() == [("backup_failed", "cleared"), MADE]
+    assert len(s.files()) == 2 and s.svc.alerts.active() == []
+
+
+async def test_an_unexpected_fault_counts_as_a_failure(filed, monkeypatch):
+    s = await filed()
+    calls = fail(monkeypatch, RuntimeError("a fault"))
+    assert await s.round() == [FAILED]
+    assert await s.round() == [] and len(calls) == 1
+
+
+async def test_a_damaged_database_is_urgent_and_repeated(filed, monkeypatch, caplog):
+    s = await filed()
+    with monkeypatch.context() as patch:
+        calls = fail(patch, Damaged("row 7 missing"))
+        assert await s.round() == [("database_damaged", "raised")]
+        [alert] = s.svc.alerts.active()
+        assert alert["tier"] == "urgent"
+        assert alert["message"].startswith("The database failed its check; row 7 missing")
+        assert [r for r in caplog.records if r.levelname == "ERROR"]
+        s.passes(1800)
+        assert await s.round() == [("database_damaged", "repeat")]
+        assert len(calls) == 1
+    s.passes(DAY_S)
+    assert await s.round() == [("database_damaged", "cleared"), MADE]
+
+
+async def test_backups_that_cannot_be_thinned_are_still_good(filed, monkeypatch):
+    s = await filed()
+
+    def thin(*args):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(backup, "thin", thin)
+    assert await s.round() == [MADE]
+    assert s.keeper.last_backup[1] is True
+
+
+async def test_the_loop_goes_on_during_a_slow_backup(filed, monkeypatch):
+    s = await filed()
+    begun, go = threading.Event(), threading.Event()
+    real = backup.make
+
+    def slow(*args):
+        begun.set()
+        assert go.wait(20)
+        return real(*args)
+
+    monkeypatch.setattr(backup, "make", slow)
+    making = asyncio.create_task(s.keeper.round())
+    try:
+        async with asyncio.timeout(20):
+            while not begun.is_set():
+                await asyncio.sleep(0)
+        await s.polls(3)
+        assert not making.done() and s.files() == []
+    finally:
+        go.set()
+    await making
+    assert len(s.files()) == 1
+
+
+async def test_the_end_of_the_service_ends_a_backup_without_an_alert(filed, monkeypatch):
+    s = await filed()
+
+    def make(db_path, folder, now, stop):
+        assert not stop()
+        s.svc._rt.stop.set()
+        assert stop()
+        raise sqlite3.OperationalError("interrupted")
+
+    monkeypatch.setattr(backup, "make", make)
+    assert await s.round() == []
+    assert s.keeper.last_backup is None and s.svc.alerts.active() == []
+
+
+async def test_the_last_backup_is_known_after_a_restart_and_shown(filed, monkeypatch):
+    s = await filed()
+
+    def shown():
+        api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
+        return api.status()["backup"]
+
+    def again():
+        return Keeper(s.svc, s.store, s.svc.config, mono=s.clock.mono).last_backup
+
+    assert shown() == {"last_good": None, "last_failed": None, "error": None}
+    await s.round()
+    good = {"last_good": "2027-01-15T09:00:00Z", "last_failed": None, "error": None}
+    assert shown() == good and again() == s.keeper.last_backup
+    s.passes(7 * DAY_S)
+    fail(monkeypatch, OSError("no space"))
+    await s.round()
+    s.svc.backup = None
+    assert again() == s.keeper.last_backup == (s.clock.wall(), False, "no space")
+    assert shown() == {**good, "last_failed": "2027-01-22T09:00:00Z", "error": "no space"}
+
+
+@pytest.mark.parametrize("text", ["{", "[]", "null", '{"last": [1, true]}',
+                                  '{"last": ["x", true, "y"], "last_good": 1}'])
+async def test_a_saved_backup_state_that_makes_no_sense_is_ignored(filed, text):
+    s = await filed()
+    s.store.set_state("backup", text)
+    keeper = Keeper(s.svc, s.store, s.svc.config, mono=s.clock.mono)
+    assert keeper.last_backup is None
+
+
+async def test_what_the_file_knows_of_backups_is_there_after_its_return(tmp_path):
+    s = Backups(tmp_path)
+    saved = Store(s.prepared)
+    saved.set_state("backup", json.dumps({"last": [WALL0 - 9, True, "x.db"],
+                                          "last_good": WALL0 - 9}))
+    saved.close()
+    try:
+        assert s.keeper.last_backup is None
+        await s.back()
+        assert s.keeper.last_backup == (WALL0 - 9, True, "x.db")
+    finally:
+        s.store.close()
 
 
 # --- what a client sees --------------------------------------------------------------------

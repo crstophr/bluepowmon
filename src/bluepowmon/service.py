@@ -143,6 +143,8 @@ class Service:
         self.database_error = database_error
         # the options in the database have not been seen in this run
         self._saved_options_due = database_error is not None
+        # kept by the Keeper: "last_good", "last_failed" (times) and "error"; None: no backups
+        self.backup: dict[str, float | str | None] | None = None
         self._changed: set[tuple[str, str]] = set()  # options changed while it is away
         self._file = cfg  # as in the config file; options are always applied to this
         self._store = store
@@ -442,6 +444,10 @@ class Service:
     def now(self) -> float:
         """The wall clock."""
         return self._wall()
+
+    @property
+    def clock_trusted(self) -> bool:
+        return self._rt.clock.trusted
 
     @property
     def file_config(self) -> Config:

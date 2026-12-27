@@ -8,7 +8,14 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from bluepowmon import demo_data
-from bluepowmon.config import Config, ControlConfig, Device, PollConfig, ServerConfig
+from bluepowmon.config import (
+    BackupConfig,
+    Config,
+    ControlConfig,
+    Device,
+    PollConfig,
+    ServerConfig,
+)
 from bluepowmon.drivers import DeviceConfig, Driver, DriverError
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger, battery_takes, charger_takes
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
@@ -44,7 +51,8 @@ def config(db_path: str, port: int, read_only: str | None = None) -> Config:
         ),
         control=ControlConfig(allow_writes=True), poll=PollConfig(interval_s=POLL_S,
                                                                   verify_interval_s=POLL_S),
-        db_path=db_path, server=ServerConfig(host=HOST, port=port))
+        db_path=db_path, server=ServerConfig(host=HOST, port=port),
+        backup=BackupConfig(every_days=0))
 
 
 class _Battery(FakeBattery):

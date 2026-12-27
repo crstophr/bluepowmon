@@ -85,6 +85,15 @@ class ServerConfig:
 
 
 @dataclass(frozen=True)
+class BackupConfig:
+    """Regular copies of the database (backup.py)."""
+
+    dir: str = ""  # "" = the directory "backups" beside the database
+    every_days: int = 7  # 0 = no backups
+    keep: int = 2
+
+
+@dataclass(frozen=True)
 class Device:
     """One battery or charger, with everything that applies to it worked out."""
 
@@ -108,6 +117,7 @@ class Config:
     mcp: McpConfig = field(default_factory=McpConfig)
     web: WebConfig = field(default_factory=WebConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
+    backup: BackupConfig = field(default_factory=BackupConfig)
 
     def enabled(self, kind: str) -> tuple[Device, ...]:
         return tuple(d for d in self.devices if d.kind == kind and d.config.enabled)
@@ -357,9 +367,13 @@ def _check_url(key: str, url: str) -> None:
         raise ConfigError(f"{key}: must be a URL with http:// or https:// and a host name")
 
 
-def _check_db_path(path: str) -> None:
+def _is_full_path(path: str) -> bool:
     # On a development PC with Windows, a path for the Pi is accepted too.
-    if not (Path(path).is_absolute() or PurePosixPath(path).is_absolute()):
+    return Path(path).is_absolute() or PurePosixPath(path).is_absolute()
+
+
+def _check_db_path(path: str) -> None:
+    if not _is_full_path(path):
         raise ConfigError(f"db_path: must be a full path to a file, got {path!r}")
     if os.path.isdir(path):  # unlike Path.is_dir, False where we may not look
         raise ConfigError(f"db_path: {path} is a directory, not a file")
@@ -423,6 +437,14 @@ def validate_config(cfg: Config) -> None:
         validate_device(device)
     _validate(cfg.poll, cfg.notify)
     _validate_server(cfg.server)
+    _validate_backup(cfg.backup)
+
+
+def _validate_backup(backup: BackupConfig) -> None:
+    if backup.dir and not _is_full_path(backup.dir):
+        raise ConfigError(f"backup.dir: must be a full path or empty, got {backup.dir!r}")
+    _bounded("backup.every_days", backup.every_days, 0, 365)
+    _bounded("backup.keep", backup.keep, 1, 50)
 
 
 def _validate_server(server: ServerConfig) -> None:
@@ -512,6 +534,7 @@ def load_config(path: str | Path) -> Config:
     mcp = _face("mcp", raw.get("mcp", {}), McpConfig)
     web = _face("web", raw.get("web", {}), WebConfig)
     server = _section("server", raw.get("server", {}), ServerConfig)
+    backup = _section("backup", raw.get("backup", {}), BackupConfig)
     alerts = _alerts("alerts", raw.get("alerts", {}))
     devices = _devices(raw, control, alerts)
 
@@ -532,6 +555,7 @@ def load_config(path: str | Path) -> Config:
         mcp=mcp,
         web=web,
         server=server,
+        backup=backup,
     )
     validate_config(cfg)
     _warn_doubtful(cfg)  # not in validate_config, which also runs for every changed option

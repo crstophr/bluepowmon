@@ -201,6 +201,8 @@ If the saved options cannot be read when the service starts, the config file app
 
 If the database cannot be opened at all, the config file applies too, and you get the urgent alert `database_unavailable`. `get_status` then says so under `database`. You can still change options: the proposal warns that the change is kept in memory, and a restart loses it. When the database is back, the saved options apply again without a restart, except those changed meanwhile, which are saved. See [What is recorded](../README.md#what-is-recorded).
 
+`get_status` also has `backup`: when the last good backup of the database was made, and, if the last try failed, when and why. It is null if backups are off.
+
 So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
 
 If you edit the config file so that an override no longer fits, the service ignores the override and logs a warning.

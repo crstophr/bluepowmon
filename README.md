@@ -133,6 +133,10 @@ If the database cannot be opened, for example because the card is read-only or f
 
 Every 10 minutes the service tries the database again. When it opens, the readings, alerts and changes kept in memory are added to it, the saved mode and options apply again except those you changed meanwhile, and the alert ends. If the service stops before that, what was in memory is lost. This has not been tried on a Pi yet.
 
+Every 7 days the service makes a backup: a copy of the whole database, named `bluepowmon-YYYYMMDD-HHMMSS.db` (UTC), in the directory `backups` beside it. The first one is made an hour after the start. The database is checked before and the copy after; only a copy that passes gets its name, and only then are older ones removed, so that 2 are left. By default the copies are on the same SD card. That helps against a damaged file, not against a dead card: a USB stick or another disk is better. The directory, the days and the number of copies are in `[backup]` in the config file. Before you delete or replace the database yourself, move the copies you want to keep to another directory: later backups push them out.
+
+If a backup fails, for example because there is not enough space, you get the warning `backup_failed`, and the next try is a day later. If the database itself fails the check, you get the urgent alert `database_damaged`. No backup is made of it, and the earlier ones stay. The service does not restore a backup by itself. While the clock is not to be trusted, or the database cannot be opened, no backup is made. `get_status` shows the last good backup and the last failure under `backup`. How long a backup takes on a Pi, and whether it slows the service down, has not been tried yet.
+
 The unit's time limits do not depend on the number of devices: while starting and stopping, the service asks systemd for more time as long as it is making progress.
 
 ## Recommended extras

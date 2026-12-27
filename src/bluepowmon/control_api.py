@@ -487,8 +487,15 @@ class ControlApi:
                 "stale_after_s": READING_MAX_AGE_S,
                 "alerts": self._service.alerts.active(),
                 "database": self._service.database_note,
+                "backup": self._backup_status(),
                 "devices": {name: self._device_status(self._monitor(name), state)
                             for name, state in self._service.snapshot().items()}})
+
+    def _backup_status(self) -> dict[str, Any] | None:
+        """The last good backup, and the last try if it failed; None without backups."""
+        found = self._service.backup
+        return found and {"last_good": _iso(found["last_good"]),
+                          "last_failed": _iso(found["last_failed"]), "error": found["error"]}
 
     def _device_status(self, m: DeviceMonitor, state: dict[str, Any]) -> dict[str, Any]:
         reading = state["reading"]

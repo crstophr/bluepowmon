@@ -6,6 +6,7 @@ import pytest
 
 from bluepowmon import config as config_module
 from bluepowmon.config import (
+    BackupConfig,
     Config,
     ConfigError,
     ControlConfig,
@@ -58,7 +59,7 @@ def test_example_config_shows_the_defaults():
     raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
     for name, cls in (("control", ControlConfig), ("poll", PollConfig),
                       ("notify", NotifyConfig), ("mcp", McpConfig), ("web", WebConfig),
-                      ("server", ServerConfig)):
+                      ("server", ServerConfig), ("backup", BackupConfig)):
         assert getattr(cfg, name) == cls()
         assert set(raw[name]) == {f.name for f in fields(cls)}  # none left out
     assert cfg.alerts == {}
@@ -302,6 +303,21 @@ def test_db_path_must_not_be_a_directory(tmp_path):
         load_config(write(tmp_path, f'db_path = "{tmp_path.as_posix()}"\n' + BASE))
     path = (tmp_path / "x.db").as_posix()
     assert load_config(write(tmp_path, f'db_path = "{path}"\n' + BASE)).db_path == path
+
+
+@pytest.mark.parametrize("line, key", [
+    ("every_days = -1", "every_days"), ("every_days = 366", "every_days"),
+    ("keep = 0", "keep"), ("keep = 51", "keep"), ('dir = "backups"', "dir"),
+    ("dir = 1", "dir")])
+def test_backup_values_are_checked(tmp_path, line, key):
+    with pytest.raises(ConfigError, match=rf"^backup\.{key}: "):
+        load_config(write(tmp_path, BASE + f"[backup]\n{line}\n"))
+
+
+def test_backup_values(tmp_path):
+    text = '[backup]\ndir = "/mnt/stick"\nevery_days = 0\nkeep = 50\n'
+    assert load_config(write(tmp_path, BASE + text)).backup == BackupConfig("/mnt/stick", 0, 50)
+    assert load_config(write(tmp_path, BASE)).backup == BackupConfig("", 7, 2)
 
 
 def warnings(caplog):

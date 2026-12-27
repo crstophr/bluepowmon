@@ -177,6 +177,25 @@ token = ""
 # and local names such as raspberrypi.local always work.
 allowed_hosts = ""
 
+[backup]
+# Regular copies of the database. Before and after copying, the database and the copy are
+# checked; a copy that fails its check is not kept and removes no earlier one.
+# Directory for the copies. Empty = the directory "backups" beside the database. That is on
+# the same SD card, so it helps against a damaged file, but not against a dead card. A USB
+# stick or another disk is better. A directory outside /var/lib/bluepowmon must be writable
+# for the user bluepowmon, and needs a line in a drop-in for the unit
+# (sudo systemctl edit bluepowmon), for example:
+#   [Service]
+#   ReadWritePaths=/mnt/usb
+# If the stick is not mounted, the copies go to the card.
+dir = ""
+# Days between two copies, 0 to 365. 0 = no copies. Each is as large as the database (about
+# 1 GB for every year with keep_days = 0), and this is also what the card has to write
+# each time. A copy is only made with 1.2 times that and another 200 MB free.
+every_days = 7
+# How many copies to keep, 1 to 50. Older ones are removed after the next good one.
+keep = 2
+
 # --- More devices ---------------------------------------------------------------
 # Any number of batteries and chargers, each in a section with a name of your own
 # (letters, digits, - and _). The name appears in alerts and in the database, so a

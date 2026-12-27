@@ -514,9 +514,13 @@ class Store:
 _CORRUPT_CODES = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
 
 
-def _is_corrupt(exc: sqlite3.DatabaseError, extra: frozenset[int] = frozenset()) -> bool:
+def is_corrupt(exc: sqlite3.DatabaseError, extra: frozenset[int] = frozenset()) -> bool:
     code = getattr(exc, "sqlite_errorcode", None)
-    return code is not None and (code & 0xFF) in (_CORRUPT_CODES | extra)
+    return code is not None and is_corrupt_code(code, extra)
+
+
+def is_corrupt_code(code: int, extra: frozenset[int] = frozenset()) -> bool:
+    return (code & 0xFF) in (_CORRUPT_CODES | extra)
 
 
 def open_store(path: str, now: float) -> tuple[Store, str | None]:
@@ -529,7 +533,7 @@ def open_store(path: str, now: float) -> tuple[Store, str | None]:
     try:
         store = Store(path)
     except sqlite3.DatabaseError as exc:
-        if not _is_corrupt(exc):
+        if not is_corrupt(exc):
             raise
         error: Exception = exc
     else:
@@ -541,7 +545,7 @@ def open_store(path: str, now: float) -> tuple[Store, str | None]:
             store.close()
             # reading our own tables failing with a plain SQL error (no such
             # table/column) means an unusable schema: also start fresh
-            if not _is_corrupt(exc, frozenset({sqlite3.SQLITE_ERROR})):
+            if not is_corrupt(exc, frozenset({sqlite3.SQLITE_ERROR})):
                 raise
             error = exc
     moved = f"{path}.corrupt-{int(now)}"
