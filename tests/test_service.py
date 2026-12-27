@@ -2619,7 +2619,7 @@ async def test_refused_limits_are_reported_with_their_values(clock, store):
     [ev] = rig.raised("limits_refused")
     assert ev.tier is Tier.WARNING
     assert "15.0 C" in ev.message and "17.0 C" in ev.message
-    assert "cannot be switched on" in ev.message
+    assert "cannot be switched on, and is not switched off either" in ev.message
     assert ev.message in [a["message"] for a in rig.bat.status()["alerts"]]
     clock.advance(60)
     await rig.polls(359)
@@ -2692,3 +2692,41 @@ async def test_the_log_says_why_on_was_not_sent(
     trip = 8.0 if text == "below the trip" else 0.0
     assert text in line and f"trip {trip} C" in line
     assert "cell 5.0 C" in line and " s old" in line
+
+
+# --- refused cold limits: no "off" either ---
+
+@pytest.mark.parametrize(("option", "allow_writes"), [
+    (False, True), (True, True), (False, False)])  # the option needs allow_writes
+async def test_refused_limits_stop_off_until_others_are_accepted(
+        clock, store, caplog, option, allow_writes):
+    # "off" is wanted at the top of the band, or because the user chose it
+    caplog.set_level(logging.INFO)
+    b = FakeBattery([bat(55)] * 2 + [bat(55 if option else 61)])
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+    await rig.svc.poll_once()
+    b._limits = REFUSED
+    clock.advance(monitor.LIMITS_REFRESH_S)
+    await rig.svc.poll_once()
+    if option:
+        rig.svc.set_option("battery", "charging", "off")
+    clock.advance(60)
+    await rig.polls(30)
+    assert b.writes == [] and "would send" not in caplog.text
+    assert rig.bat.decision.wanted_on is False
+    assert rig.bat.charging == ("off" if option else "auto")
+    assert rig.raised("write_failed") == rig.raised("write_undelivered") == []
+    assert [e for e in rig.rec.events if e.key == "charge_off_sent"] == []
+    b._limits = ColdLimits(0.0, 2.0)
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == ([False] if allow_writes else [])
+    assert ("would send CHARGE_OFF" in caplog.text) is not allow_writes
+
+
+async def test_shutdown_sends_no_off(clock, store):
+    b = FakeBattery([bat(55), bat(61)])
+    rig = Rig(clock, store, config(), b)
+    await rig.svc.poll_once()
+    await rig.svc.shutdown()
+    assert b.writes == []

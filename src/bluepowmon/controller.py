@@ -16,8 +16,8 @@ Rules, in priority order (spec section 6):
 3. Cold rule: never send "on" while the cell is cold, recovering, or unknown. While
    the limits in use may be out of date (doubt_limits), the highest trip a battery can
    have counts as well. While the battery reports limits that are not accepted
-   (refuse_limits), "on" is never sent. The caller judges "on" once more before it
-   sends it: may_send_on.
+   (refuse_limits), "on" is never sent, and "off" neither: it could not be undone.
+   The caller judges "on" once more before it sends it: may_send_on.
 4. Battery reports charge off with a charge-blocking protection flag: it is
    protecting itself.
 5. Reported state already matches: nothing to send.
@@ -123,7 +123,8 @@ class ChargeController:
 
     def refuse_limits(self) -> None:
         """The battery reports limits that are not accepted, so its real ones are not
-        known, and may be higher than any that are. Never "on" until set_limits."""
+        known, and may be higher than any that are. Never "on" until set_limits, so no
+        "off" either: the battery could not be charged again after it."""
         self._doubted = self._refused = True
 
     def note_cold(self, temp_c: float) -> None:
@@ -628,6 +629,10 @@ class ChargeController:
                 self._doubt_reported = True
                 events.append("cold_limit_unread")
             return self._decision(Command.NONE, wanted, events, cold_blocked=True)
+        if self._refused and not wanted and r.charge_mos_on:
+            self._undelivered_since = None
+            self._write_undelivered = False
+            return self._decision(Command.NONE, wanted, events)
         # Rule 4: battery protecting itself (only flags that block charging count).
         if wanted and not r.charge_mos_on and any(blocks_charge(p) for p in r.protections):
             self._reset_attempts()

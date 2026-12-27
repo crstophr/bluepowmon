@@ -307,8 +307,9 @@ def _limits_refused(v: _View) -> bool:
 
 def _limits_refused_text(v: _View) -> str:
     limits = v.ctx.limits_refused
-    return ("Charging cannot be switched on: the battery reports a charge low-temperature "
-            f"limit of {limits.trip_c:.1f} C with recovery at {limits.recover_c:.1f} C, which "
+    return ("Charging cannot be switched on, and is not switched off either: the battery "
+            f"reports a charge low-temperature limit of {limits.trip_c:.1f} C with "
+            f"recovery at {limits.recover_c:.1f} C, which "
             "the service does not accept. This lasts until the battery reports plausible values")
 
 

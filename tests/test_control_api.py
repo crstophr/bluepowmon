@@ -20,6 +20,7 @@ from bluepowmon.drivers import DeviceConfig, DriverError, WriteRejected
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.notify import Dispatcher
 from bluepowmon.options import CHARGING
+from bluepowmon.readings import ColdLimits
 from bluepowmon.service import Service
 from bluepowmon.store import Store
 
@@ -774,6 +775,18 @@ async def test_the_reason_of_a_decision(rig, change, text):
     m = rig.svc.devices["house"]
     m.decision = replace(m.decision, **change)
     assert text in rig.api.status()["devices"]["house"]["decision"]["reason"]
+
+
+@pytest.mark.parametrize("charging", ["on", "off"])
+async def test_the_reason_while_the_cold_limits_are_refused(rig, charging):
+    m = rig.svc.devices["house"]
+    rig.house._limits = ColdLimits(15.0, 17.0)
+    m.forget_cold_limits()
+    rig.svc.set_option("house", CHARGING, charging)
+    await rig.poll()
+    reason = rig.api.status()["devices"]["house"]["decision"]["reason"]
+    assert "the option charging" in reason
+    assert "neither on nor off" in reason and "cold limits that are not accepted" in reason
 
 
 async def test_the_reason_for_charging_a_low_cell(rig):

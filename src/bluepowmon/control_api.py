@@ -265,7 +265,8 @@ def _reason(d: Decision, m: BatteryMonitor) -> str:
     else:
         why = f"storage mode: charging is allowed up to {m.control.high_soc}%"
     if m.limits_refused is not None:
-        why += "; held back because the battery reports cold limits that are not accepted"
+        why += ("; charging is switched neither on nor off at the moment, because the battery "
+                "reports cold limits that are not accepted")
     elif d.cold_blocked:
         why += ("; held back because the cells are too cold, or their temperature or limit "
                 "is not known")
