@@ -1,13 +1,15 @@
 """Made-up readings, written through Store: for timing history queries, the
 tests and a demonstration without hardware.
 
-The values follow a daily cycle (solar charging by day, loads at night) and are
-the same on every run.
+The values follow a daily cycle (solar charging by day, loads at night), with small
+swings of a few minutes, and are the same on every run.
 """
 from __future__ import annotations
 
 import math
 import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from bluepowmon.readings import BatteryReading, ChargerReading
 from bluepowmon.store import Store
@@ -26,14 +28,17 @@ def _sun(ts: float) -> float:
     return max(0.0, -math.cos(2 * math.pi * (ts % _DAY_S) / _DAY_S))
 
 
-def _names(kind: str, count: int) -> list[str]:
-    return [kind if n == 0 else f"{kind}-{n + 1}" for n in range(count)]
+def _swing(ts: float) -> float:
+    """Between -1 and 1, over about two minutes: clouds, and loads that come and go."""
+    return 0.7 * math.sin(ts / 19) + 0.3 * math.sin(ts / 7)
 
 
-def _battery(ts: float, index: int) -> BatteryReading:
-    sun = _sun(ts + 1800 * index)
-    soc = round(65 + 25 * math.sin(2 * math.pi * ((ts % _DAY_S) / _DAY_S - 0.4)) - 3 * index)
-    current = round(30 * sun - 6 - index, 2)
+def battery(ts: float, index: int = 0, shift_s: float = 0.0) -> BatteryReading:
+    """The reading at ``ts`` of a battery whose day is ``shift_s`` ahead of UTC."""
+    day_s = ts + shift_s
+    sun = _sun(day_s)
+    soc = round(65 + 25 * math.sin(2 * math.pi * ((day_s % _DAY_S) / _DAY_S - 0.4)) - 3 * index)
+    current = round(20 * sun - 6 - index + 0.8 * _swing(ts), 2)
     voltage = round(13.0 + soc / 200 + current / 200, 2)
     cells = tuple(round(voltage / 4 + offset, 3) for offset in (0.0, 0.004, -0.003, 0.001))
     temp = round(12 + 10 * sun - index, 1)
@@ -62,11 +67,12 @@ def _battery(ts: float, index: int) -> BatteryReading:
     )
 
 
-def _charger(ts: float) -> ChargerReading:
-    sun = _sun(ts)
+def charger(ts: float, shift_s: float = 0.0) -> ChargerReading:
+    """Likewise for a charger. Its voltage is near that of a battery with the same day."""
+    sun = _sun(ts + shift_s)
     pv_voltage = round(12 + 8 * sun, 1) if sun else 0.0
-    pv_current = round(12 * sun, 2)
-    voltage = round(13.2 + 1.0 * sun, 1)
+    pv_current = round(12 * sun * (1 + 0.05 * _swing(ts)), 2)
+    voltage = round(13.2 + 0.3 * sun, 1)
     current = round(pv_voltage * pv_current * 0.95 / voltage, 2)
     state = 2 if sun else 0
     temp = round(15 + 15 * sun)
@@ -82,22 +88,27 @@ def _charger(ts: float) -> ChargerReading:
 
 
 def make(
-    path: str, days: int = 365, interval_s: int = 60, batteries: int = 2,
-    chargers: int = 1, end: float | None = None,
+    path: str, days: int = 365, interval_s: int = 60,
+    batteries: Sequence[str] = ("battery", "battery-2"), chargers: Sequence[str] = ("charger",),
+    end: float | None = None, shifts: Mapping[str, float] | None = None,
 ) -> None:
-    """Add ``days`` of readings up to ``end`` (now), one every ``interval_s``.
+    """Write a new database with ``days`` of readings up to ``end`` (now), one every
+    ``interval_s``, of devices with these names. ``shifts`` has the shift_s of a device.
 
-    The devices are "battery", "battery-2", ... and "charger", "charger-2", ...
+    FileExistsError if there is a file already: it could hold real readings.
     """
+    if Path(path).exists():
+        raise FileExistsError(f"{path} exists; made-up readings go into a new database only")
     end = time.time() if end is None else end
+    shifts = shifts or {}
     count = days * _DAY_S // interval_s
     store = Store(path)
     try:
         for step in range(count - 1, -1, -1):
             ts = end - step * interval_s
-            for index, name in enumerate(_names("battery", batteries)):
-                store.add_battery(name, _battery(ts, index))
-            for name in _names("charger", chargers):
-                store.add_charger(name, _charger(ts))
+            for index, name in enumerate(batteries):
+                store.add_battery(name, battery(ts, index, shifts.get(name, 0.0)))
+            for name in chargers:
+                store.add_charger(name, charger(ts, shifts.get(name, 0.0)))
     finally:
         store.close()

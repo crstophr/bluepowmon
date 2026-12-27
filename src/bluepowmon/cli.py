@@ -1,4 +1,5 @@
-"""Command line: `bluepowmon run --config PATH`, `bluepowmon snapshot --config PATH`."""
+"""Command line: `bluepowmon run --config PATH`, `bluepowmon snapshot --config PATH`,
+`bluepowmon demo`."""
 
 from __future__ import annotations
 
@@ -8,16 +9,19 @@ import logging
 import signal
 import sqlite3
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import fields
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+from bluepowmon import demo
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, load_config
-from bluepowmon.control_api import ControlApi
+from bluepowmon.control_api import PROPOSAL_S, ControlApi
 from bluepowmon.delivery import Delivery
 from bluepowmon.drivers import Driver, DriverError
 from bluepowmon.drivers.registry import load_driver
@@ -129,7 +133,8 @@ async def _build_app(name: str, load: Callable[[], Callable[[ControlApi], Any]],
 
 
 def _start_network(cfg: Config, service: Service, store: Store,
-                   stop: asyncio.Event) -> asyncio.Task[None] | None:
+                   stop: asyncio.Event,
+                   proposal_s: float = PROPOSAL_S) -> asyncio.Task[None] | None:
     """MCP and the web page beside the service until ``stop`` is set.
 
     Never raises: a fault in one costs only that one, a fault in what they share
@@ -143,7 +148,7 @@ def _start_network(cfg: Config, service: Service, store: Store,
     if not faces:
         return None
     try:
-        api = ControlApi(service, store, cfg.db_path)
+        api = ControlApi(service, store, cfg.db_path, proposal_s=proposal_s)
     except Exception:
         log.exception("The network interface is off: it could not be set up")
         return None
@@ -177,6 +182,28 @@ async def _end_network(task: asyncio.Task[None] | None) -> None:
             await asyncio.wait({task}, timeout=NETWORK_CANCEL_S)
 
 
+async def _run_service(cfg: Config, service: Service, store: Store,
+                       proposal_s: float = PROPOSAL_S) -> None:
+    """The service with its network interface, until a signal ends it."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            pass  # not supported on this platform
+    # no await between this and the try, so that shutdown() follows in any case
+    network = _start_network(cfg, service, store, stop, proposal_s)
+    try:
+        await service.run(stop)
+    finally:
+        stop.set()  # if run() failed, it may not be
+        try:
+            await service.shutdown()  # waits only for the device work of clients
+        finally:
+            await _end_network(network)
+
+
 async def _run(cfg: Config) -> int:
     if not cfg.enabled("battery"):
         print("error: every battery.enabled is false; the service needs a battery",
@@ -207,43 +234,77 @@ async def _run(cfg: Config) -> int:
             return EXIT_CONFIG
         for event in reset:
             service.post(event)
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                loop.add_signal_handler(sig, stop.set)
-            except (NotImplementedError, RuntimeError):
-                pass  # not supported on this platform
         for d in cfg.enabled("battery"):
             log.info("battery %s (%s): mode %s, allow_writes %s",
                      d.name, d.config.driver, d.control.mode, d.control.allow_writes)
         for d in cfg.enabled("charger"):
             log.info("charger %s (%s), charges battery: %s",
                      d.name, d.config.driver, d.battery or "not set")
-        # no await between this and the try, so that shutdown() follows in any case
-        network = _start_network(cfg, service, store, stop)
-        try:
-            await service.run(stop)
-        finally:
-            stop.set()  # if run() failed, it may not be
-            try:
-                await service.shutdown()  # waits only for the device work of clients
-            finally:
-                await _end_network(network)
+        await _run_service(cfg, service, store)
         return 0
     finally:
         store.close()
 
 
-def main(argv: list[str] | None = None) -> int:
+async def _demo(cfg: Config, offline: str | None, proposal_s: float) -> None:
+    drivers = demo.prepare(cfg.db_path, offline)
+    store = Store(cfg.db_path)
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S) as http:  # has nowhere to send to
+            service = Service(cfg, drivers, store, build_dispatcher(cfg, store, http), http=http)
+            log.info("the page is at http://%s:%d/", cfg.server.host, cfg.server.port)
+            await _run_service(cfg, service, store, proposal_s)
+    finally:
+        store.close()
+
+
+def _run_demo(port: int, offline: str | None, proposal_s: float) -> int:
+    log.info("demonstration: all devices and readings are made up")
+    # removed last, when no thread uses the database any more
+    with tempfile.TemporaryDirectory(prefix="bluepowmon-demo-") as folder:
+        cfg = demo.config(str(Path(folder) / "demo.db"), port)
+        try:
+            asyncio.run(_demo(cfg, offline, proposal_s))
+        except KeyboardInterrupt:
+            pass  # Ctrl+C where signal handlers are not supported; all has been closed
+    return 0
+
+
+def _whole(lo: int, hi: int) -> Callable[[str], int]:
+    def parse(text: str) -> int:
+        if not text.isascii() or not text.isdigit() or not lo <= int(text) <= hi:
+            raise argparse.ArgumentTypeError(f"must be a whole number from {lo} to {hi}")
+        return int(text)
+
+    return parse
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bluepowmon")
-    parser.add_argument("command", choices=["run", "snapshot"])
-    parser.add_argument("--config", required=True, help="path of config.toml")
-    parser.add_argument("--full", action="store_true",
-                        help="snapshot: also print every setting, decoded where known")
-    args = parser.parse_args(argv)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="the service")
+    snapshot = commands.add_parser("snapshot", help="read every device once and print it")
+    for command in (run, snapshot):
+        command.add_argument("--config", required=True, help="path of config.toml")
+    snapshot.add_argument("--full", action="store_true",
+                          help="also print every setting, decoded where known")
+    # no option for the address: a demonstration is not for the network
+    shown = commands.add_parser(
+        "demo", help=f"the page on http://{demo.HOST} with made-up devices, without Bluetooth")
+    shown.add_argument("--port", type=_whole(1, 65535), default=8765)
+    shown.add_argument("--offline", choices=demo.DEVICES,
+                       help=f"this device stops answering after {demo.OFFLINE_AFTER_S} s")
+    shown.add_argument("--proposal-ttl", type=_whole(1, 86400), default=PROPOSAL_S,
+                       metavar="SECONDS", help="how long a proposed change can be applied")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
     logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
+    if args.command == "demo":
+        return _run_demo(args.port, args.offline, args.proposal_ttl)
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:

@@ -1,0 +1,23 @@
+Copied unchanged from npm packages, 2026-12-26. Plain ES modules, no build step.
+Below each file is its SHA-256.
+
+htm 3.1.1 (Apache-2.0), one file that also holds Preact (MIT)
+  https://registry.npmjs.org/htm/-/htm-3.1.1.tgz
+  htm-preact.module.js = preact/standalone.module.js
+    72284e8e9079c87817145df1110f74e8a2aa040b2fc384922e18dfcb46fc1fd7
+  htm-LICENSE.txt = LICENSE
+    740725f7252e750af735d0028cc534970772f513331e9f68150fede8fb3ce00f
+
+preact 10.7.1 (MIT): only its licence text, for the copy inside htm
+  https://registry.npmjs.org/preact/-/preact-10.7.1.tgz
+  preact-LICENSE.txt = LICENSE
+    1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4
+
+uplot 1.6.32 (MIT)
+  https://registry.npmjs.org/uplot/-/uplot-1.6.32.tgz
+  uPlot.esm.js = dist/uPlot.esm.js
+    5dd9b3281aa64b461b42d9945f6adb2649d346502b12281a9ae0d46599a80eba
+  uPlot.min.css = dist/uPlot.min.css
+    df630c6a8d6f8eeaff264b50f73ce5b114f646ffd9a0bb74f049b0a00135fa04
+  uPlot-LICENSE.txt = LICENSE
+    8f989229699b4fe2f1a0432d0e9edc338a8a911e250e2d1b01ecd770a5f5b1bd

@@ -4,13 +4,15 @@ import logging
 import sqlite3
 import struct
 import sys
+import tempfile
 import threading
 import types
+from pathlib import Path
 
 import pytest
 
-from bluepowmon import cli
-from bluepowmon.config import ConfigError
+from bluepowmon import cli, demo
+from bluepowmon.config import ConfigError, validate_config
 from bluepowmon.drivers import DriverError
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.readings import BatteryReading, ChargerReading
@@ -362,3 +364,95 @@ def test_database_reset_is_kept_when_the_service_cannot_be_built(tmp_path, monke
     assert stored(tmp_path, "key", "events") == ["database_reset"]
     [waiting] = stored(tmp_path, "event", "outbox")  # sent by the next start
     assert "database_reset" in waiting
+
+
+# --- the demonstration ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("args", [
+    ["--host", "0.0.0.0"], ["--port", "0"], ["--port", "65536"], ["--port", "x"],
+    ["--offline", "shed"], ["--proposal-ttl", "0"], ["--config", "config.toml"],
+])
+def test_demo_refuses(args, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_run_demo", None)
+    with pytest.raises(SystemExit) as refused:
+        cli.main(["demo", *args])
+    assert refused.value.code == 2
+    assert "error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args, wanted", [
+    ([], (8765, None, 600)),
+    (["--port", "9000", "--offline", "roof", "--proposal-ttl", "20"], (9000, "roof", 20)),
+])
+def test_demo_flags(args, wanted, monkeypatch):
+    got = []
+    monkeypatch.setattr(cli, "_run_demo", lambda *a: got.append(a) or 0)
+    assert cli.main(["demo", *args]) == 0
+    assert got == [wanted]
+
+
+def no_bluetooth(*_args, **_kwargs):
+    raise AssertionError("the demonstration must not use Bluetooth")
+
+
+def test_demo_runs_on_made_up_devices_and_leaves_nothing(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(demo, "HISTORY_DAYS", 1)
+    monkeypatch.setattr("bleak.BleakScanner.__init__", no_bluetooth)
+    monkeypatch.setattr("bleak.BleakClient.__init__", no_bluetooth)
+    monkeypatch.setattr(cli, "build_drivers", no_bluetooth)
+    monkeypatch.setattr(cli, "_load_mcp", lambda: lambda _api: "mcp app")
+    monkeypatch.setattr(cli, "_load_web", lambda: lambda api: api)
+    seen = []
+
+    async def serve(server, apps, stop):
+        api = apps["/"]
+        async with asyncio.timeout(20):
+            while any(d["reading"] is None for d in api.status()["devices"].values()):
+                await asyncio.sleep(0.01)
+        seen.append((server, api.status()["devices"], api.catalogue()["devices"],
+                     await api.history("house", ["soc"], 24, 0, 24),
+                     await api.propose("trailer", "mode", "travel"),
+                     [p.name for p in tmp_path.iterdir()]))
+        raise KeyboardInterrupt  # as Ctrl+C on Windows
+
+    monkeypatch.setattr(cli, "serve", serve)
+    assert cli.main(["demo", "--port", "9000", "--proposal-ttl", "20"]) == 0
+    [(server, status, catalogue, history, proposal, folders)] = seen
+    assert "made up" in caplog.records[0].getMessage()
+    assert (server.host, server.port, server.token) == ("127.0.0.1", 9000, "")
+    assert list(status) == list(demo.DEVICES) == ["house", "trailer", "dc-dc", "roof"]
+    assert [d["battery"] for d in catalogue] == [None, None, "house", None]
+    assert {d["driver"] for d in catalogue} == {"fake"}
+    assert [len(d["alerts"]) for d in status.values()] == [0, 1, 0, 0]
+    assert status["house"]["values"]["current"] > 1 > -1 > status["trailer"]["values"]["current"]
+    assert len(history["points"]) >= 24
+    assert proposal["new"] == "travel"
+    assert len(folders) == 1 and list(tmp_path.iterdir()) == []
+
+
+async def test_demo_devices_change_and_one_can_go_offline(tmp_path):
+    now = [1_800_000_000.0]
+    clock = lambda: now[0]  # noqa: E731
+    drivers = demo.prepare(str(tmp_path / "demo.db"), "dc-dc", clock, clock)
+    before = [await d.read() for d in drivers.values()]
+    now[0] += 29
+    after = [await d.read() for d in drivers.values()]
+    assert [r.ts for r in after] == [now[0]] * 4
+    assert before[0].current != after[0].current and before[2].pv_current != after[2].pv_current
+    now[0] += 1
+    for name, driver in drivers.items():
+        if name != "dc-dc":
+            await driver.read()
+            continue
+        for call in (driver.read, driver.read_settings):
+            with pytest.raises(DriverError, match="offline"):
+                await call()
+
+
+def test_demo_config_is_one_that_a_file_could_have():
+    validate_config(demo.config("x.db", 8765))
+    with pytest.raises(FileExistsError):
+        demo.prepare(str(Path(__file__)))

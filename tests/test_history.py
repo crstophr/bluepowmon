@@ -379,6 +379,14 @@ def test_demo_data_fills_every_declared_field(tmp_path):
         assert {f.key for f in declared} <= set(p)
 
 
+def test_demo_data_leaves_an_existing_database_alone(tmp_path):
+    path = tmp_path / "real.db"
+    path.write_bytes(b"real readings")
+    with pytest.raises(FileExistsError, match="new database only"):
+        demo_data.make(str(path), days=1)
+    assert path.read_bytes() == b"real readings"
+
+
 SPARSE_BATTERY = dataclasses.replace(bat(T0), cell_voltages=(), cell_temp_c=None,
                                      charge_mos_on=False)
 ODD_DETAILS = dataclasses.replace(bat(T0), details={
@@ -386,10 +394,10 @@ ODD_DETAILS = dataclasses.replace(bat(T0), details={
 
 
 @pytest.mark.parametrize(("kind", "reading"), [
-    ("battery", demo_data._battery(T0 + 40_000, 1)),
+    ("battery", demo_data.battery(T0 + 40_000, 1)),
     ("battery", SPARSE_BATTERY),
     ("battery", ODD_DETAILS),
-    ("charger", demo_data._charger(T0 + 40_000)),
+    ("charger", demo_data.charger(T0 + 40_000)),
     ("charger", chg(T0)),  # no registers
     ("charger", dataclasses.replace(chg(T0), controller_temp_c=None,
                                     registers=tuple(range(100, 137)))),

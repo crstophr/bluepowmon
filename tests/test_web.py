@@ -3,6 +3,7 @@ the page, and the two beside MCP on one port."""
 import ast
 import asyncio
 import hashlib
+import logging
 import shutil
 import subprocess
 import zipfile
@@ -253,6 +254,24 @@ async def test_a_fault_is_500_without_its_text(client, rig, monkeypatch, caplog,
     assert "boom" in caplog.text
 
 
+async def test_a_client_that_goes_away_while_sending_is_no_fault(rig, caplog):
+    sent = []
+    messages = [{"type": "http.request", "body": b'{"target"', "more_body": True},
+                {"type": "http.disconnect"}]
+
+    async def receive():
+        return messages.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    await web.build_app(rig.api)(
+        {"type": "http", "method": "POST", "path": "/api/changes", "query_string": b"",
+         "headers": [(b"content-type", b"application/json")]}, receive, send)
+    assert messages == [] and sent == []
+    assert not [r for r in caplog.records if r.levelno > logging.DEBUG]
+
+
 async def test_a_result_that_is_not_json_is_500(client, rig, monkeypatch):
     monkeypatch.setattr(rig.api, "status", lambda: {"x": float("nan")})
     assert await api(client, "GET", "/api/status", 500) == INTERNAL
@@ -366,7 +385,7 @@ async def test_a_post_to_a_file_is_405(client):
 
 async def test_the_page_holds_nothing_private(client):
     response = await client.get("/")
-    assert "not built yet" in response.text
+    assert "js/app.js" in response.text
     assert not [s for s in SECRETS if s.lower() in response.text.lower()]
 
 
@@ -403,7 +422,7 @@ async def test_beside_mcp_on_one_port_with_the_real_loaders(rig, caplog):
         async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
             assert (await client.get("/api/status")).status_code == 401
             page = await client.get("/")
-            assert page.status_code == 200 and "not built yet" in page.text
+            assert page.status_code == 200 and "js/app.js" in page.text
             auth = {"Authorization": f"Bearer {SERVER_TOKEN}"}
             status = await client.get("/api/status", headers=auth)
             assert list(status.json()["devices"]) == ["house", "second", "dcdc"]

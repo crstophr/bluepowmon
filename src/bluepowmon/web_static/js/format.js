@@ -1,0 +1,62 @@
+// Values and times as the page shows them. The API has C, UTC and SI units.
+import { recall } from "./storage.js";
+
+const DECIMALS = { "%": 0, W: 0, Wh: 0, A: 1, Ah: 1, C: 1, V: 2 };
+const SIGNED = new Set(["A", "W"]); // positive is into the battery
+
+/** A value of a field as [text, unit]. */
+export function parts(value, unit = "") {
+  if (value === null || value === undefined) return ["–", ""];
+  if (typeof value === "boolean") return [value ? "on" : "off", ""];
+  if (typeof value !== "number") return [String(value), unit];
+  if (unit === "C") {
+    const fahrenheit = recall("temperature") === "F";
+    return [number(fahrenheit ? value * 1.8 + 32 : value, 1), fahrenheit ? "°F" : "°C"];
+  }
+  const text = number(value, DECIMALS[unit] ?? 3, unit in DECIMALS && unit !== "Ah");
+  return [SIGNED.has(unit) && sign(value, unit) > 0 ? `+${text}` : text, unit];
+}
+
+export function show(value, unit) {
+  return parts(value, unit).join(" ").trim();
+}
+
+/** 1, 0 or -1; 0 also for what would be shown as zero. */
+export function sign(value, unit) {
+  return Math.sign(Number((value ?? 0).toFixed(DECIMALS[unit] ?? 3)));
+}
+
+function number(value, decimals, all = false) {
+  const rounded = Number(value.toFixed(decimals)) + 0; // no "-0"
+  const text = all ? rounded.toFixed(decimals) : String(rounded);
+  return text.replace("-", "−");
+}
+
+/** Seconds as "about ..." would have it: "40 min", "7 h", "3 days". */
+function span(seconds) {
+  const minutes = seconds / 60, hours = minutes / 60;
+  if (hours < 0.95) return `${Math.max(10, Math.round(minutes / 10) * 10)} min`;
+  if (hours < 36) return `${Math.round(hours)} h`;
+  return `${Math.round(hours / 24)} days`;
+}
+
+export function estimate(found) {
+  if (!found) return null;
+  const about = `about ${span(found.hours * 3600)}`;
+  return found.kind === "to_full" ? `full in ${about}` : `${about} left`;
+}
+
+export function age(seconds) {
+  if (seconds === null) return "no reading yet";
+  if (seconds < 90) return `${Math.max(0, Math.round(seconds))} s ago`;
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min ago`;
+  if (seconds < 129600) return `${Math.round(seconds / 3600)} h ago`;
+  return `${Math.round(seconds / 86400)} days ago`;
+}
+
+/** A time of the API, or milliseconds, in the browser's time zone. */
+export function localTime(time) {
+  return new Date(time).toLocaleString(undefined, {
+    weekday: "short", hour: "2-digit", minute: "2-digit",
+  });
+}

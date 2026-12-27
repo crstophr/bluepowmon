@@ -1,0 +1,132 @@
+// Everything the page asks of the service: requests with the token, and the status poll.
+import { recall, remember } from "./storage.js";
+
+const POLL_MS = 5000;
+const POLL_TIMEOUT_MS = 5000;
+const TIMEOUT_MS = 60000; // for a long history on a small Pi
+const LOST_AFTER = 3; // failures in a row
+const MAX_OTHERS = 3; // requests at once beside the poll; the service has few connections
+
+let unauthorized = () => {};
+
+/** `status` is the HTTP status, 0 if there was no answer. `message` is for the user. */
+export class RequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function send(path, { method = "GET", body, timeout = TIMEOUT_MS } = {}) {
+  const token = recall("token");
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (method === "POST") headers["Content-Type"] = "application/json";
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), timeout);
+  let response, text;
+  try {
+    response = await fetch(path, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      signal: abort.signal, cache: "no-store",
+    });
+    text = await response.text();
+  } catch {
+    throw new RequestError(0, "No answer");
+  } finally {
+    clearTimeout(timer);
+  }
+  let answer = null;
+  try {
+    answer = JSON.parse(text);
+  } catch { /* a refusal by the listener is plain text */ }
+  if (response.ok && answer !== null) return answer;
+  if (response.status === 401 && token === recall("token")) { // not one replaced meanwhile
+    remember("token");
+    unauthorized(token ? "refused" : "missing");
+  }
+  throw new RequestError(response.status, answer?.error ?? (text.slice(0, 200).trim()
+    || `The Pi answered with status ${response.status}`));
+}
+
+let running = 0;
+const waiting = [];
+
+/** The JSON answer to a request under /api, or a RequestError. */
+export async function request(path, options) {
+  while (running >= MAX_OTHERS) await new Promise((resolve) => waiting.push(resolve));
+  running += 1;
+  try {
+    return await send(path, options);
+  } finally {
+    running -= 1;
+    waiting.shift()?.();
+  }
+}
+
+export function history(device, fields, hours, points) {
+  const query = new URLSearchParams({ fields: fields.join(","), hours, points });
+  return request(`/api/devices/${encodeURIComponent(device)}/history?${query}`);
+}
+
+function covers(catalogue, status) {
+  const known = catalogue?.devices.map((d) => d.name).sort().join();
+  return known === Object.keys(status.devices).sort().join();
+}
+
+/**
+ * Asks for the status every few seconds while the page is visible, and tells
+ * `changed` the state of the connection each time:
+ *   catalogue, status   the last ones received, or null
+ *   receivedAt          when the status came (Date.now)
+ *   lost                null, or why there has been no answer for some time
+ *   token               null, or "missing" or "refused": nothing is asked until
+ *                       useToken gives another one
+ */
+export function connect(changed) {
+  let state = { catalogue: null, status: null, receivedAt: 0, lost: null, token: null };
+  let timer, failures = 0, busy = false;
+  const visible = () => document.visibilityState === "visible";
+  const set = (change) => changed(state = { ...state, ...change });
+
+  async function poll() {
+    clearTimeout(timer);
+    if (busy || state.token || !visible()) return;
+    busy = true;
+    const began = Date.now();
+    const options = { timeout: POLL_TIMEOUT_MS };
+    try {
+      const status = await send("/api/status", options);
+      const receivedAt = Date.now();
+      let { catalogue } = state;
+      // after an interruption it may be another version, or have another config file
+      if (failures || !covers(catalogue, status)) {
+        catalogue = await send("/api/catalogue", options);
+      }
+      failures = 0;
+      set({ catalogue, status, receivedAt, lost: null });
+    } catch (error) {
+      if (error.status !== 401 && visible()) { // a hidden page may have had no network
+        failures += 1;
+        if (failures >= LOST_AFTER) set({ lost: error.message });
+      }
+    } finally {
+      busy = false;
+      timer = setTimeout(poll, Math.max(1000, POLL_MS - (Date.now() - began)));
+    }
+  }
+
+  unauthorized = (token) => set({ token, status: null, lost: null });
+  document.addEventListener("visibilitychange", poll);
+  poll();
+
+  return {
+    useToken(text) {
+      // a header cannot hold anything else, and no token of the service does
+      if (!/^[!-~]+$/.test(text)) return set({ token: "refused" });
+      remember("token", text);
+      set({ token: null });
+      poll();
+    },
+  };
+}

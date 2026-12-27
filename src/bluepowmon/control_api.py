@@ -315,6 +315,7 @@ class ControlApi:
         wall: Callable[[], float] = time.time,
         mono: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        proposal_s: float = PROPOSAL_S,
     ) -> None:
         self._service = service
         self._store = store
@@ -322,6 +323,7 @@ class ControlApi:
         self._wall = wall
         self._mono = mono
         self._sleep = sleep
+        self._proposal_s = proposal_s
         self._proposals: dict[str, _Proposal] = {}  # by id, oldest first
         self._applied: deque[float] = deque()  # monotonic times of the last changes
         self._applying = 0  # to a device, not yet known whether they count
@@ -727,7 +729,7 @@ class ControlApi:
                           setting.warnings(new, None))
 
     def _expiry(self) -> float:
-        return self._mono() + PROPOSAL_S
+        return self._mono() + self._proposal_s
 
     def _keep(self, p: _Proposal, warnings: list[str]) -> dict:
         change_id = secrets.token_hex(8)
@@ -738,7 +740,7 @@ class ControlApi:
             "change_id": change_id, "target": p.target, "key": p.setting.key,
             "title": p.setting.title, "old": _shown(p.setting, p.old),
             "new": p.setting.show(p.new), "warnings": warnings,
-            "expires_at": _iso(self._wall() + PROPOSAL_S), "next_step": NEXT_STEP})
+            "expires_at": _iso(self._wall() + self._proposal_s), "next_step": NEXT_STEP})
 
     # --- applying -------------------------------------------------------------------------
 

@@ -19,7 +19,7 @@ from starlette.applications import Starlette
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
@@ -67,6 +67,8 @@ class _Answers:
 
         try:
             await self._app(scope, receive, with_headers)
+        except ClientDisconnect:
+            log.debug("web: the client of %s %r has gone", scope["method"], scope["path"])
         except Exception:
             log.exception("web: %s %r failed", scope["method"], scope["path"])
             if started:

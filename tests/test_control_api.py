@@ -261,6 +261,16 @@ async def test_an_id_works_once_and_for_ten_minutes(rig):
     assert len(rig.house.setting_writes) == 1
 
 
+async def test_the_time_for_a_proposal_can_be_shorter(rig):
+    api = ControlApi(rig.svc, rig.store, rig.path, wall=rig.clock.wall, mono=rig.clock.mono,
+                     proposal_s=20)
+    p = await api.propose("house", "low_soc", 40)
+    assert p["expires_at"] == "2027-01-15T08:00:20Z"
+    rig.clock.advance(20)
+    with pytest.raises(ApiError, match="expired"):
+        await api.apply(p["change_id"])
+
+
 async def test_two_applies_at_once_write_once(rig):
     p = await rig.api.propose(*VOLTS)
     results = await asyncio.gather(*(rig.api.apply(p["change_id"]) for _ in range(2)),
