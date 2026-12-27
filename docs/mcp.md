@@ -85,7 +85,7 @@ You do not need to know these to use the server.
 
 | Tool | Does |
 |---|---|
-| `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed. An alert that [keeps coming back](../README.md#configuration) stays active until it has been away for 6 hours; its message says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count |
+| `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed. An alert that [keeps coming back](../README.md#configuration) stays active until it has been away for 6 hours; its message says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Also alerts about the service itself, and whether the database can be used |
 | `refresh` | Reads one device now, then returns the status. Can take a minute or more. A reading less than 10 s old is not repeated |
 | `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. After `keep_days` only some values are left, one point an hour |
 | `get_events` | Past alerts and notes. They are kept for `keep_days`. The returns of an alert that keeps coming back are not in it, except those of an urgent one that were sent |
@@ -193,11 +193,13 @@ The service never writes to your config file. A changed option is stored in the 
 This decides which `mode` applies:
 
 - The mode last set on the web page or through MCP.
-- The mode in the config file, if none was set or the override was removed, if the database is new, or if the saved options cannot be read.
+- The mode in the config file, if none was set or the override was removed, if the database is new or cannot be opened, or if the saved options cannot be read.
 
 If the mode is not known, the service charges as in travel mode.
 
 If the saved options cannot be read when the service starts, the config file applies and you get a warning (`options_unread`). They are not lost. The first option you change after that is saved together with them, and they apply again after the next restart. If they still cannot be read at that moment, the change is refused.
+
+If the database cannot be opened at all, the config file applies too, and you get the urgent alert `database_unavailable`. `get_status` then says so under `database`. You can still change options: the proposal warns that the change is kept in memory, and a restart loses it. When the database is back, the saved options apply again without a restart, except those changed meanwhile, which are saved. See [What is recorded](../README.md#what-is-recorded).
 
 So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
 

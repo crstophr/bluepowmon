@@ -73,6 +73,8 @@ NEXT_STEP = (
     "Nothing has been changed yet. Show the user the old value, the new value and any warnings, "
     "and call apply_change only after they explicitly say yes.")
 _NO_DATABASE = "the database cannot be used at the moment; see the service log"
+_ONLY_IN_MEMORY = ("the database cannot be opened at the moment: the change is kept in memory and "
+                   "saved when the database is back, but a restart before that loses it")
 _NO_DETAILS = "the device did not answer as expected; see the service log"
 _NO_WRITES = ("{}: changes are not allowed, because allow_writes is false; only the owner can "
               "set it, in the config file")
@@ -476,11 +478,15 @@ class ControlApi:
         without a value is left out. ``stale`` says that reading is too old to count
         as the present, and then there is no ``estimate``. That is once it is older than
         ``stale_after_s``, for a client that shows a status for some time. ``run_id`` is
-        a random text, another one after each start of the service."""
+        a random text, another one after each start of the service. ``alerts`` are those
+        about the service itself. ``database`` is None, or what it means for the options
+        that the database cannot be opened."""
         with self._errors():
             return self._clean({
                 "time": _iso(self._wall()), "run_id": self._run_id,
                 "stale_after_s": READING_MAX_AGE_S,
+                "alerts": self._service.alerts.active(),
+                "database": self._service.database_note,
                 "devices": {name: self._device_status(self._monitor(name), state)
                             for name, state in self._service.snapshot().items()}})
 
@@ -571,6 +577,8 @@ class ControlApi:
         """In a thread, and one at a time: the alerts need the same few threads to look
         up their server. The query ends when the caller goes away or the service stops,
         because the process waits for its threads before it ends."""
+        if self._store.in_memory:
+            raise ApiError("history is not available: the database cannot be opened")
         if self._history_asked >= MAX_QUERIES:
             raise ApiError("busy with other history requests; try again in a moment")
         gone = threading.Event()
@@ -750,7 +758,10 @@ class ControlApi:
                 raise ApiError(f"{key} is already {setting.show(old)}")
         self._service.set_option(target, key, value, check_only=True)
         return self._keep(_Proposal(target, setting, value, old, new, True, self._expiry()),
-                          setting.warnings(new, None))
+                          [*setting.warnings(new, None), *self._memory_note()])
+
+    def _memory_note(self) -> list[str]:
+        return [] if self._service.database_error is None else [_ONLY_IN_MEMORY]
 
     def _expiry(self) -> float:
         return self._mono() + self._proposal_s
@@ -811,6 +822,7 @@ class ControlApi:
         self._service.set_option(p.target, key, p.value)
         self._applied.append(self._mono())
         notes = ["the override was removed"] if p.value is None else []
+        notes += self._memory_note()
         with self._noting(notes, "the change was not added to the log of changes"):
             self._store.add_change(self._wall(), p.target, key, setting.show(p.old),
                                    setting.show(p.new), "applied", "; ".join(notes))

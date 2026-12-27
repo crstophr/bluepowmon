@@ -16,7 +16,7 @@ from mcp import Client
 from test_control_api import SERIAL, Battery, SlowQuery, battery_raw, charger_raw, takes_effect
 from test_service import bat, chg
 
-from bluepowmon import cli, control_api, listener
+from bluepowmon import cli, control_api, keeper, listener
 from bluepowmon.config import load_config
 from bluepowmon.drivers.fake import FakeCharger
 from bluepowmon.store import Store
@@ -434,3 +434,30 @@ async def test_the_mode_holds_after_a_restart(tmp_path, monkeypatch, in_file, ch
         switched = {"storage": [False], "travel": []}
         assert (second.house.writes, second.trailer.writes) == (
             switched[chosen], switched[in_file])
+
+
+async def test_the_database_comes_back_while_the_service_runs(tmp_path, monkeypatch):
+    real, away = cli.open_store, [True]
+
+    def open_store(*args):
+        if away[0]:
+            raise sqlite3.OperationalError("unable to open database file")
+        return real(*args)
+
+    for module in (cli, keeper):
+        monkeypatch.setattr(module, "open_store", open_store)
+    monkeypatch.setattr(cli, "DATABASE_RETRY_S", 0)
+    monkeypatch.setattr(keeper, "ROUND_S", 0.05)
+    async with running(tmp_path, monkeypatch) as system, client_of(system) as ask:
+        status = await ask("get_status")
+        assert [a["key"] for a in status["alerts"]] == ["database_unavailable"]
+        assert not (tmp_path / "x.db").exists()
+        away[0] = False
+        async with asyncio.timeout(LIMIT_S):
+            while (await ask("get_status"))["alerts"]:
+                await asyncio.sleep(0.02)
+        assert (await ask("get_history", device="house", hours=1))["points"]
+        assert {n for n, in system.rows("SELECT DISTINCT device FROM battery")} == {
+            "house", "trailer"}
+    assert system.house.writes == system.trailer.writes == [False, True]
+    assert system.log[-1] == "store closed"

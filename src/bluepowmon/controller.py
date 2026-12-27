@@ -182,6 +182,7 @@ class ChargeController:
         self._mode: object = _UNSET
         # never persisted
         self._calibration_undated = False  # one ended, last_calibration is still to be set
+        self._calibration_ended = False  # one ended in this run of the service
         self._low_readings = 0  # in a row with a cell below low_cell_v
         self._low_counted_ts: float | None = None  # ts of the last reading counted
         # monotonic, never persisted
@@ -276,6 +277,24 @@ class ChargeController:
             self._mode = None
         elif mode in {m.value for m in Mode}:
             self._mode = Mode(mode)
+
+    def adopt(self, saved: dict[str, str]) -> None:
+        """Add a snapshot of an earlier run that could not be read when this one started.
+        What this run knows itself stays: a calibration that ended in it, and the band
+        memory if it has one. The cold latch is set if either has it; it then clears only
+        by the normal rule."""
+        if saved.get("cold_latched") != "0":
+            self._cold_latched = True
+        if not self._calibration_ended:
+            last = self._finite(saved, "last_calibration")
+            if last is not None:
+                self._last_calibration = last
+            if saved.get("calibration_retry") in ("0", "1"):
+                self._calibration_retry = saved["calibration_retry"] == "1"
+        if (self._storage_on is None and saved.get("storage_on") in ("0", "1")
+                and saved.get("mode") == Mode.STORAGE.value):
+            self._storage_on = saved["storage_on"] == "1"
+            self._mode = Mode.STORAGE  # or the next step would start the band afresh
 
     # --- helpers -------------------------------------------------------------
 
@@ -421,13 +440,14 @@ class ChargeController:
             limit_s = cfg.calibration_max_hours * 3600
             if r.soc >= 100 or any(classify_flag(p) == "over_voltage" for p in r.protections):
                 self._calibrating = self._calibration_retry = False
-                self._calibration_undated = True
+                self._calibration_undated = self._calibration_ended = True
                 events.append("calibration_done")
             elif not possible:
                 self._calibrating = False  # cancelled: not a completed calibration
             elif 0 < limit_s <= self._calibration_elapsed:
                 self._calibrating = False
                 self._calibration_undated = self._calibration_retry = True
+                self._calibration_ended = True
                 events.append("calibration_timeout")
         if not clock_ok:
             return

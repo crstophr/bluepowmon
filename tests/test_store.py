@@ -822,3 +822,58 @@ def test_changes_without_an_outcome(store):
         (second, {"target": "dcdc", "key": "j", "old": "3", "new": "4"})]
     store.finish_change(first, "1", "unverified", "")
     assert [row_id for row_id, _ in store.unfinished_changes()] == [second]
+
+
+# --- exchanging the database ----------------------------------------------------
+
+def test_attach_keeps_the_object_and_closes_the_old_connection(tmp_path):
+    memory, file = Store(":memory:"), Store(str(tmp_path / "x.db"))
+    assert memory.in_memory and not file.in_memory
+    file.set_state("k", "file")
+    old = memory._db
+    memory.attach(file)
+    try:
+        assert memory.get_state("k") == "file" and not memory.in_memory
+        with pytest.raises(sqlite3.ProgrammingError):
+            old.execute("SELECT 1")
+        file.close()  # does no harm
+        with pytest.raises(sqlite3.ProgrammingError):
+            file.get_state("k")
+        memory.set_state("k", "still works", durable=True)
+        assert memory.get_state("k") == "still works"
+    finally:
+        memory.close()
+
+
+def test_rows_are_added_all_or_none(tmp_path):
+    memory, file = Store(":memory:"), Store(str(tmp_path / "x.db"))
+    try:
+        for s in (memory, file):
+            s.add_event(1.0, "", "k", "info", "note", "m")
+            s.outbox_add("{}")
+            s.set_state("k", "v")
+        memory.set_state("only here", "v")
+        file._db.execute("DROP TABLE outbox")
+        with pytest.raises(sqlite3.Error):
+            file.add_rows_of(memory)
+        assert len(file.events(0)) == 1
+        file._db.execute("CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT)")
+        file.add_rows_of(memory)
+        assert len(file.events(0)) == 2 and file.outbox_count() == 1
+        assert file.get_state("only here") is None
+    finally:
+        memory.close()
+        file.close()
+
+
+def test_trim():
+    s = Store(":memory:")
+    try:
+        for ts in (10.0, 20.0):
+            s.add_event(ts, "", "k", "info", "note", "m")
+        s.outbox_add("{}")
+        s.trim(20.0)
+        assert [e["ts"] for e in s.events(0)] == [20.0]
+        assert s.outbox_count() == 1
+    finally:
+        s.close()

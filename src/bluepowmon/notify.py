@@ -131,6 +131,7 @@ class Dispatcher:
         # row id -> names of notifiers that already accepted it (memory only)
         self._sent: dict[int, set[str]] = {}
         self._added = False  # rows were added since _pending() last looked
+        self._flushing = asyncio.Lock()
         self._sending: int | None = None  # row id that flush() is sending at the moment
         # (device, key, kind) -> row id of the newest queued event of REPLACED_KINDS;
         # None: queue not read yet
@@ -164,10 +165,17 @@ class Dispatcher:
             self._repeats = {a: i for a, i in self._repeats.items() if i not in gone}
 
     def forget_queue(self) -> None:
-        """Forget what is known about the rows: the store has another database now."""
+        """Forget what is known about the rows: the store has another database now. Only
+        while no flush runs, so exchange the database and call this within paused():
+        flush() would remove the row it was sending from the new database, by an id that
+        means another alert there."""
         self._repeats = None
         self._sent.clear()
         self._added = False
+
+    def paused(self) -> asyncio.Lock:
+        """``async with`` this no flush runs: one in progress ends first."""
+        return self._flushing
 
     def backlog(self) -> int:
         return self._store.outbox_count()
@@ -261,6 +269,10 @@ class Dispatcher:
         """Deliver up to ROUND_MAX pending events, most urgent first; stop at the first
         failure. The next flush starts again with the most urgent, so a refused lower one
         does not hold it up."""
+        async with self._flushing:
+            return await self._flush()
+
+    async def _flush(self) -> int:
         delivered = 0
         queue = self._drop_stale(self._pending())
         while delivered < ROUND_MAX:

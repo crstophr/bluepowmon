@@ -117,7 +117,7 @@ class Rig:
     """A Service wired to fakes, a recording notifier and a mock HTTP client."""
 
     def __init__(self, clock, store, cfg, battery, charger=None, notifiers=None, status=None,
-                 driver_timeout_s=monitor.DRIVER_TIMEOUT_S):
+                 driver_timeout_s=monitor.DRIVER_TIMEOUT_S, **service):
         self.clock, self.store, self.battery = clock, store, battery
         self.requests = []
         self.http = mock_http(self.requests, status or (lambda req: 200))
@@ -132,7 +132,7 @@ class Rig:
             drivers["charger"] = charger
         self.svc = Service(cfg, drivers, store, dispatcher, mono=clock.mono,
                            wall=clock.wall, sleep=self.fake_sleep, http=self.http,
-                           driver_timeout_s=driver_timeout_s)
+                           driver_timeout_s=driver_timeout_s, **service)
         self.sleeps = []
         self.bat = self.svc.devices["battery"]
 
@@ -937,16 +937,58 @@ def test_battery_disabled_exits_78(tmp_path, monkeypatch, capsys):
     assert "battery.enabled" in capsys.readouterr().err
 
 
-def test_unopenable_database_exits_1(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
-    path = tmp_path / "config.toml"
-    path.write_text(
-        f'db_path = "{(tmp_path / "no" / "such" / "dir" / "x.db").as_posix()}"\n'
-        '[battery]\naddress = "AA:BB:CC:DD:EE:01"\n'
-        '[charger]\naddress = "AA:BB:CC:DD:EE:02"\n'
-    )
-    assert cli.main(["run", "--config", str(path)]) == 1
-    assert "cannot open database" in capsys.readouterr().err
+def test_the_service_runs_without_its_database(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    b = FakeBattery([bat(61, on=False, temp=1.0)])  # between trip and recover
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+        "battery": b, "charger": FakeCharger([chg()])})
+    monkeypatch.setattr(cli, "DATABASE_RETRY_S", 0)
+    tries, open_store, seen = [], cli.open_store, []
+    monkeypatch.setattr(cli, "open_store",
+                        lambda *args: tries.append(args) or open_store(*args))
+
+    async def run_once(self, stop):
+        seen.extend(json.loads(text) for _, text in self._store.outbox_pending())
+        await self.poll_once()
+        seen.append(self._store.latest_battery("battery").soc)
+
+    monkeypatch.setattr(Service, "run", run_once)
+    path = write_config(tmp_path)
+    missing = tmp_path / "no" / "x.db"
+    text = open(path).read().replace((tmp_path / "x.db").as_posix(), missing.as_posix())
+    with open(path, "w") as f:
+        f.write(text)
+    assert cli.main(["run", "--config", path]) == 0
+    assert len(tries) == 2
+    alert, soc = seen
+    assert (alert["key"], alert["tier"], alert["kind"], alert["device"]) == (
+        "database_unavailable", "urgent", "raised", "")
+    assert alert["message"] == (
+        "History is not being saved: the database cannot be opened (unable to open database "
+        "file). The mode and the other options are those of the config file")
+    assert soc == 61
+    assert "mode storage (config file, the saved mode could not be read)" in caplog.text
+    assert b.writes == []  # also not at the end: a cold latch may have been saved
+    assert not missing.parent.exists()
+
+
+@pytest.mark.parametrize("lost", [{"database_error": "gone"}, {"saved_state_lost": True}])
+async def test_without_the_saved_state_a_cell_counts_as_cold(clock, store, lost):
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (1.0, 1.9, None, 2.0)])
+    rig = Rig(clock, store, config(), b, **lost)
+    await rig.polls(3)
+    assert b.writes == []
+    clock.advance(60)
+    await rig.polls(1)
+    assert b.writes == [True]
+
+
+async def test_a_dry_run_without_the_database_sends_nothing(clock, store):
+    b = FakeBattery([bat(45, on=False)])
+    rig = Rig(clock, store, config(allow_writes=False), b, database_error="gone")
+    await rig.polls(3)
+    await rig.svc.shutdown()
+    assert b.writes == []
 
 
 def test_build_drivers_passes_charger_device_id():

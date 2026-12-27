@@ -10,6 +10,7 @@ thread only.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -17,7 +18,7 @@ import os
 import socket
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import replace
 from typing import Any, cast
 
@@ -55,6 +56,7 @@ from bluepowmon.options import (
     valid_overrides,
 )
 from bluepowmon.radio import Radio
+from bluepowmon.service_alerts import ServiceAlerts
 from bluepowmon.settings import Value
 from bluepowmon.store import Store
 
@@ -63,6 +65,7 @@ log = logging.getLogger(__name__)
 PRUNE_EVERY_S = 3600
 INTERNAL_ERROR_AFTER = 3  # consecutive failures of one poll stage raise internal_error
 INTERNAL_ERROR_KEY = "internal_error"
+DATABASE_KEY = "database_unavailable"
 # systemd is told every HEARTBEAT_S that all is well. While starting and stopping,
 # which take longer the more devices there are, each heartbeat also asks for
 # EXTEND_S more, so the limits in deploy/bluepowmon.service fit any number of
@@ -130,8 +133,17 @@ class Service:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         http: httpx.AsyncClient | None = None,
         driver_timeout_s: float = DRIVER_TIMEOUT_S,
+        database_error: str | None = None,
+        saved_state_lost: bool = False,
     ) -> None:
-        """drivers: one per enabled device, by device name."""
+        """drivers: one per enabled device, by device name.
+        database_error: why the database could not be opened. ``store`` is then one in
+        memory, until database_returned().
+        saved_state_lost: the database is a new one in place of a damaged one."""
+        self.database_error = database_error
+        # the options in the database have not been seen in this run
+        self._saved_options_due = database_error is not None
+        self._changed: set[tuple[str, str]] = set()  # options changed while it is away
         self._file = cfg  # as in the config file; options are always applied to this
         self._store = store
         self._mono = mono
@@ -160,7 +172,8 @@ class Service:
         self._rt = Runtime(
             store=store, post=self.delivery.post, radio=Radio(cfg.poll.max_parallel),
             poll=cfg.poll, urgent_repeat_s=cfg.notify.urgent_repeat_s, mono=mono, wall=wall,
-            sleep=sleep, driver_timeout_s=driver_timeout_s, save_options=self._save_options)
+            sleep=sleep, driver_timeout_s=driver_timeout_s, save_options=self._save_options,
+            saved_state_lost=saved_state_lost or database_error is not None)
         # every enabled device by name, batteries first
         self.devices: dict[str, DeviceMonitor] = {}
         batteries, chargers = cfg.enabled("battery"), cfg.enabled("charger")
@@ -183,11 +196,14 @@ class Service:
         self._deadman_at: float | None = None
         self._internal_sent_at: float | None = None  # internal_error active since/last repeat
         self._stalled: frozenset[str] = frozenset()  # as last logged
+        self.alerts = ServiceAlerts(
+            self.post, mono, wall, lambda: self.config.notify.urgent_repeat_s)
+        if database_error is not None:
+            log.warning("the saved mode and options could not be read, the config file applies: "
+                        "the database cannot be opened: %s", database_error)
+            self.database_unavailable(database_error)
         if self._options_unread:
-            self.post(AlertEvent(
-                wall=wall(), key="options_unread", tier=Tier.WARNING, kind="note",
-                message="The saved options, such as the mode, could not be read; "
-                        "the values of the config file apply"))
+            self._post_options_unread()
 
     @property
     def batteries(self) -> list[BatteryMonitor]:
@@ -211,6 +227,12 @@ class Service:
         log.warning("saved options could not be read, the config file applies: %r", error)
         self._options_unread = True
         return {}
+
+    def _post_options_unread(self) -> None:
+        self.post(AlertEvent(
+            wall=self._wall(), key="options_unread", tier=Tier.WARNING, kind="note",
+            message="The saved options, such as the mode, could not be read; "
+                    "the values of the config file apply"))
 
     def _read_options(self) -> dict[str, Any]:
         """Raises only if the database does. In a text that is no table there is
@@ -260,6 +282,8 @@ class Service:
             except Exception as exc:
                 raise ValueError("the options saved earlier cannot be read, and saving this "
                                  "would overwrite them; nothing was changed") from exc
+            unused = {t: {k: v for k, v in o.items() if (t, k) not in self._changed}
+                      if isinstance(o, dict) else o for t, o in unused.items()}
         if isinstance(own := unused.get(target), dict):
             unused = {**unused, target: {k: v for k, v in own.items() if k != key}}
         text = {**unused, **self.option_overrides()}
@@ -300,19 +324,31 @@ class Service:
                     raise ValueError("charging: has no effect while allow_writes is false; "
                                      "the owner sets that in the config file")
                 options[key] = value
-        if monitor is None:
-            cfg = replace(apply_service(self._file, options), devices=self.config.devices)
-        else:
-            file = next(d for d in self._file.devices if d.name == target)
-            device = self._effective(file, monitor.driver, options)
-            cfg = replace(self.config, devices=tuple(
-                device if d.name == target else d for d in self.config.devices))
+        cfg = self._config_with(target, options)
         if check_only:
             return
         self._save_options(target, key, options)
         # nothing below can fail
+        if self.database_error is not None:
+            self._changed.add((target, key))
+        self._use(target, options, cfg)
+        log.info("%s: option %s: %s", target, key, "removed" if value is None else value)
+
+    def _file_device(self, name: str) -> Device:
+        return next(d for d in self._file.devices if d.name == name)
+
+    def _config_with(self, target: str, options: Mapping[str, Value]) -> Config:
+        """The config in force, with these as all the overrides of the target."""
+        if target == SERVICE:
+            return replace(apply_service(self._file, options), devices=self.config.devices)
+        device = self._effective(self._file_device(target), self.devices[target].driver, options)
+        return replace(self.config, devices=tuple(
+            device if d.name == target else d for d in self.config.devices))
+
+    def _use(self, target: str, options: dict[str, Value], cfg: Config) -> None:
+        """Put these overrides in force; ``cfg`` is what _config_with gives for them."""
         self.config = cfg
-        if monitor is None:
+        if target == SERVICE:
             self._options = options
             self._rt.poll = cfg.poll
             self._rt.urgent_repeat_s = cfg.notify.urgent_repeat_s
@@ -320,11 +356,92 @@ class Service:
                 m.reconfigure(m.device, m.options)
                 m.wake.set()  # it may be sleeping for the old interval
         else:
-            monitor.reconfigure(device, options)
+            monitor = self.devices[target]
+            monitor.reconfigure(next(d for d in cfg.devices if d.name == target), options)
             monitor.wake.set()
-        log.info("%s: option %s: %s", target, key, "removed" if value is None else value)
+
+    # --- without the database ------------------------------------------------------
+
+    @property
+    def database_note(self) -> str | None:
+        """While the database cannot be opened: what that means for the options."""
+        if self.database_error is None:
+            return None
+        return ("the database cannot be opened. The saved mode and options could not be read, "
+                "so those of the config file apply, except what has been changed since. Such "
+                "changes are kept in memory and saved when the database is back; a restart "
+                "before that loses them")
+
+    def database_unavailable(self, error: str) -> None:
+        """It (still) cannot be opened: raise or repeat the alert."""
+        self.database_error = error
+        since = ", except those changed since" if self._changed else ""
+        self.alerts.set(
+            DATABASE_KEY, Tier.URGENT, "database unavailable",
+            f"History is not being saved: the database cannot be opened ({error}). The mode "
+            f"and the other options are those of the config file{since}")
+
+    @contextlib.asynccontextmanager
+    async def quiet(self) -> AsyncIterator[None]:
+        """For exchanging the database: no alert is being sent and no operation runs. Both
+        hold ids of rows while they wait for something."""
+        while True:
+            while self._operations:
+                await asyncio.wait(set(self._operations))
+            async with self._dispatcher.paused():
+                if not self._operations:
+                    yield
+                    return
+
+    def database_returned(self) -> None:
+        """The store has the database again (call this within quiet(), right after
+        Store.attach). Take over what was saved in it before and is not known here, and
+        write what this run knows. Does not raise if the database fails."""
+        self.database_error = None
+        self._dispatcher.forget_queue()
+        if self._saved_options_due:
+            try:
+                self._use_saved_options()
+            except Exception:
+                log.exception("the saved options could not be applied")
+        for m in self.devices.values():
+            m.state_lost()
+        for b in self.batteries:
+            b.adopt_saved()
+        for b in self.batteries[:1]:  # there always is one, see cli
+            b.save_options()
+        self._report_cut_off()  # no operation runs, so these are from an earlier run
+        self.alerts.set(DATABASE_KEY, Tier.URGENT, "database unavailable", None)
+
+    def _use_saved_options(self) -> None:
+        """Put the saved options in force that were not changed since the start."""
+        saved = self._load_options()
+        if self._options_unread:
+            self._post_options_unread()
+            return
+        for target in (SERVICE, *self.devices):
+            found = saved.pop(target, None)
+            if not isinstance(found, dict):
+                continue
+            present = self._options if target == SERVICE else self.devices[target].options
+            # those in force first: valid_overrides drops the later of two that contradict
+            # each other
+            found = {**present, **{k: v for k, v in found.items()
+                                   if (target, k) not in self._changed}}
+            options = (valid_overrides(self._file, found) if target == SERVICE else
+                       self._usable(self._file_device(target), self.devices[target].driver, found))
+            if options != present:
+                self._use(target, options, self._config_with(target, options))
+                log.info("%s: saved options in force again: %s", target, options)
+        self._unused_options = saved
+        self._saved_options_due = False
+        self._changed.clear()
 
     # --- for the control API -------------------------------------------------------
+
+    def now(self) -> float:
+        """The wall clock."""
+        return self._wall()
 
     @property
     def file_config(self) -> Config:

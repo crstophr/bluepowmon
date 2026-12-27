@@ -145,6 +145,7 @@ def _avg(col: str) -> str:
 
 class Store:
     def __init__(self, path: str) -> None:
+        self.in_memory = path == ":memory:"
         self._db = sqlite3.connect(path)
         try:
             self._db.execute("PRAGMA busy_timeout=2000")
@@ -162,6 +163,36 @@ class Store:
 
     def close(self) -> None:
         self._db.close()
+
+    # --- exchanging the database --------------------------------------------
+
+    def attach(self, other: Store) -> None:
+        """Go on with the database of ``other``, which cannot be used afterwards. The own
+        one is closed. Row ids from before mean nothing after this: see Service.quiet."""
+        self._db, other._db = other._db, self._db
+        self.in_memory = other.in_memory
+        other.close()
+
+    def add_rows_of(self, other: Store) -> None:
+        """Copy the readings, events, changes and outbox of ``other``, the last three with
+        new ids: all or, on a failure, nothing. Not the state."""
+        with self._durable():
+            # a write even if there is nothing to copy: a read-only file must fail here
+            self._db.execute("DELETE FROM outbox WHERE id < 0")
+            for table, columns in (
+                ("battery", _columns_of("battery")), ("charger", _columns_of("charger")),
+                ("events", _EVENT_NAMES), ("changes", _CHANGE_NAMES), ("outbox", ("event",)),
+            ):
+                names, marks = ", ".join(columns), ", ".join("?" * len(columns))
+                self._db.executemany(
+                    f"INSERT OR REPLACE INTO {table} ({names}) VALUES ({marks})",
+                    other._db.execute(f"SELECT {names} FROM {table} ORDER BY rowid"))
+
+    def trim(self, before: float) -> None:
+        """Drop readings and events older than ``before`` without a summary."""
+        with self._db:
+            for table in ("battery", "charger", "events"):
+                self._db.execute(f"DELETE FROM {table} WHERE ts < ?", (before,))
 
     @contextlib.contextmanager
     def _durable(self) -> Iterator[None]:

@@ -19,13 +19,13 @@ from typing import Any
 import httpx
 
 from bluepowmon import demo, lockfile
-from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, load_config
 from bluepowmon.control_api import PROPOSAL_S, ControlApi
 from bluepowmon.delivery import Delivery
 from bluepowmon.drivers import Driver, DriverError
 from bluepowmon.drivers.registry import load_driver
 from bluepowmon.drivers.scan import SharedScanner
+from bluepowmon.keeper import Keeper, reset_event
 from bluepowmon.listener import serve, unless_stopped
 from bluepowmon.notify import HTTP_TIMEOUT_S
 from bluepowmon.service import Service, build_dispatcher
@@ -36,6 +36,7 @@ from bluepowmon.store import Store, open_store
 EXIT_CONFIG = 78
 # sysexits EX_TEMPFAIL: the unit tries again until the other process has ended
 EXIT_IN_USE = 75
+DATABASE_RETRY_S = 5.0  # a database that cannot be opened at the start is tried once more
 NETWORK_END_S = 9.0  # for the listener to end by itself after everything else has ended...
 NETWORK_CANCEL_S = 1.0  # ...and then for its cancellation
 
@@ -185,8 +186,8 @@ async def _end_network(task: asyncio.Task[None] | None) -> None:
 
 
 async def _run_service(cfg: Config, service: Service, store: Store,
-                       proposal_s: float = PROPOSAL_S) -> None:
-    """The service with its network interface, until a signal ends it."""
+                       proposal_s: float = PROPOSAL_S, keeper: Keeper | None = None) -> None:
+    """The service with its network interface and keeper, until a signal ends it."""
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -196,6 +197,7 @@ async def _run_service(cfg: Config, service: Service, store: Store,
             pass  # not supported on this platform
     # no await between this and the try, so that shutdown() follows in any case
     network = _start_network(cfg, service, store, stop, proposal_s)
+    keeping = None if keeper is None else asyncio.create_task(keeper.run(stop), name="keeper")
     try:
         await service.run(stop)
     finally:
@@ -203,6 +205,9 @@ async def _run_service(cfg: Config, service: Service, store: Store,
         try:
             await service.shutdown()  # waits only for the device work of clients
         finally:
+            if keeping is not None:
+                keeping.cancel()  # it may be waiting for an alert to be sent
+                await asyncio.gather(keeping, return_exceptions=True)
             await _end_network(network)
 
 
@@ -215,28 +220,36 @@ def warn_insecure(cfg: Config) -> None:
                         "the address and what is sent to it", key)
 
 
+async def _open_database(path: str) -> tuple[Store, str | None, str | None]:
+    """The store, where a damaged file was moved to, and why the store is one in memory:
+    the batteries must be looked after also without a database."""
+    for last in (False, True):
+        try:
+            return *open_store(path, time.time()), None
+        except (sqlite3.Error, OSError) as exc:
+            error = str(exc)
+            log.error("cannot open database %s: %s", path, error)
+        if not last:
+            await asyncio.sleep(DATABASE_RETRY_S)
+    log.error("going on without the database; it is tried again while the service runs")
+    return Store(":memory:"), None, error
+
+
 async def _run(cfg: Config) -> int:
     if not cfg.enabled("battery"):
         print("error: every battery.enabled is false; the service needs a battery",
               file=sys.stderr)
         return EXIT_CONFIG
     warn_insecure(cfg)
+    store, moved, database_error = await _open_database(cfg.db_path)
     try:
-        store, moved = open_store(cfg.db_path, time.time())
-    except (sqlite3.Error, OSError) as exc:
-        print(f"error: cannot open database {cfg.db_path}: {exc}", file=sys.stderr)
-        return 1
-    try:
-        reset = [] if moved is None else [AlertEvent(
-            wall=time.time(), key="database_reset", tier=Tier.URGENT, kind="note",
-            message=f"Database was unreadable; moved to {moved}, started a fresh one "
-                    "(saved state and history lost)",
-        )]
+        reset = [] if moved is None else [reset_event(time.time(), moved)]
         http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         dispatcher = build_dispatcher(cfg, store, http)
         try:
             drivers = build_drivers(cfg)
-            service = Service(cfg, drivers, store, dispatcher, http=http)
+            service = Service(cfg, drivers, store, dispatcher, http=http,
+                              database_error=database_error, saved_state_lost=moved is not None)
         except Exception as exc:
             Delivery(dispatcher, store).post(reset)  # sent by the next start that works
             await http.aclose()
@@ -249,12 +262,14 @@ async def _run(cfg: Config) -> int:
         saved = service.option_overrides()
         for d in service.config.enabled("battery"):  # with the saved options, unlike cfg
             source = "saved option" if "mode" in saved.get(d.name, {}) else "config file"
+            if database_error is not None:
+                source += ", the saved mode could not be read"
             log.info("battery %s (%s): mode %s (%s), allow_writes %s", d.name,
                      d.config.driver, d.control.mode, source, d.control.allow_writes)
         for d in cfg.enabled("charger"):
             log.info("charger %s (%s), charges battery: %s",
                      d.name, d.config.driver, d.battery or "not set")
-        await _run_service(cfg, service, store)
+        await _run_service(cfg, service, store, keeper=Keeper(service, store, cfg))
         return 0
     finally:
         store.close()

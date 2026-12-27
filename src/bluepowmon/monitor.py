@@ -156,6 +156,8 @@ class Runtime:
     sleep: Callable[[float], Awaitable[None]]
     driver_timeout_s: float = DRIVER_TIMEOUT_S
     save_options: Callable[[], None] = lambda: None  # write all present overrides
+    # what earlier runs saved could not be read, or was lost, when this one started
+    saved_state_lost: bool = False
     # set when the service is stopping: no operation starts any more
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     clock: ClockWatch = field(init=False)  # whether ``wall`` can be trusted
@@ -429,6 +431,10 @@ class DeviceMonitor(ABC):
         self._rt.store.set_state(key, text, durable=durable)
         self._saved_state[key] = text
 
+    def state_lost(self) -> None:
+        """The store has another database now: write every state again."""
+        self._saved_state.clear()
+
     # --- settings copy --------------------------------------------------------
 
     def _settings_due(self) -> bool:
@@ -647,7 +653,7 @@ class BatteryMonitor(DeviceMonitor):
             if new is not None:
                 self._rt.store.add_battery(self.name, new)
         if self._options_unsaved:
-            self._save_options()
+            self.save_options()
         if new is not None and new.soc <= max(self.control.low_soc, CHARGING_OFF_MIN_SOC):
             self._end_charging_off(f"at {new.soc}% state of charge")
 
@@ -715,14 +721,16 @@ class BatteryMonitor(DeviceMonitor):
             wall=self._rt.wall(), key="charging_resumed", tier=Tier.WARNING, kind="note",
             message=f'Charging option returned from "off" to "auto" {reason}')])
         self._options_unsaved = True
-        self._save_options()
+        self.save_options()
 
-    def _save_options(self) -> None:
+    def save_options(self) -> None:
+        """Save the options of all devices; if that fails, again at each poll."""
         try:
             self._rt.save_options()
         except Exception:
             log.warning("%s: options not saved, trying again at the next poll", self.name,
                         exc_info=True)
+            self._options_unsaved = True
         else:
             self._options_unsaved = False
 
@@ -745,17 +753,65 @@ class BatteryMonitor(DeviceMonitor):
 
     def _load_controller(self) -> tuple[dict[str, str] | None, bool]:
         """The saved state of the controller, None if there is none, and whether it was
-        readable: if not, a cold latch may have been in it. Values that are not text are
+        readable: if not, a cold latch may have been in it. That is also so if there is
+        none because it was lost (Runtime.saved_state_lost). Values that are not text are
         left out, so the controller uses its defaults for them."""
         try:
             text = self._rt.store.get_state(self._state_key("controller"))
             if text is None:
-                return None, True
+                return None, not self._rt.saved_state_lost
             saved = {k: v for k, v in json.loads(text).items() if isinstance(v, str)}
         except Exception as exc:  # the database, or nonsense in it
             log.debug("%s: controller state: %r", self.name, exc)
             return None, False
         return saved, saved.get("cold_latched") in ("0", "1")
+
+    def state_lost(self) -> None:
+        super().state_lost()
+        self._latch_synced = self._refused_saved = False
+        self._cold_saved = math.inf
+
+    def adopt_saved(self) -> None:
+        """After state_lost: take over from the database what an earlier run saved there and
+        this one could not know, then save what holds now, before anything else can end this
+        run. Of the cold side the more careful of the two holds. What cannot be read counts
+        as cold and refused. Call it with the options of the database in force."""
+        try:
+            self._max_full_ah = max(
+                self._max_full_ah or 0.0, self._rt.store.max_full_ah(self.name) or 0.0) or None
+        except Exception:
+            log.warning("%s: could not load the best full capacity", self.name, exc_info=True)
+        if not self.driver.controls_charge:
+            return
+        try:
+            coldest = self._load_cold_seen()
+        except Exception:
+            log.warning("%s: saved cold temperature not read", self.name, exc_info=True)
+            coldest = -math.inf
+        self._cold_saved = coldest
+        self._coldest_before = min(self._coldest_before, coldest)
+        try:
+            refused = self._load_refused()
+        except Exception:
+            log.warning("%s: saved refusal of the cold limits not read", self.name, exc_info=True)
+            refused = UNKNOWN_LIMITS
+        self._refused_saved = refused is not None
+        # limits accepted or refused in this run are newer than that
+        if refused is not None and self.limits_refused is None and self._limits_at is None:
+            self.limits_refused, self._refused_before = refused, True
+            if self.controller is not None:
+                self.controller.refuse_limits()
+        if self.controller is not None:
+            self.controller.note_cold(coldest)
+            saved, readable = self._load_controller()
+            if not readable:
+                self.controller.note_cold(-math.inf)
+            if saved is not None:
+                if saved.get("mode") != self.mode.value:  # changed since: a new band
+                    saved.pop("storage_on", None)
+                self.controller.adopt(saved)
+        self._save_controller()
+        self._save_limits()
 
     def _load_cold_seen(self) -> float:
         """What _save_cold_seen saved in an earlier run; inf if nothing. A value that makes
