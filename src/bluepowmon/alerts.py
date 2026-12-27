@@ -470,7 +470,8 @@ RULES: list[Rule] = [
                     + " path without being asked"),
     _rule("discharge_guard", "Discharge guard", W, _flag("guard_active"),
           _not(_flag("guard_active")),
-          lambda v: "Discharge guard on: charging allowed while drawing current"),
+          lambda v: "Discharge guard on: charging stays allowed until the loads "
+                    "have been off for some hours"),
     _rule("mos_warm_charge_off", "MOS warm with charge off", W,
           _when_battery(_mos_warm_charge_off), _cmp(MOS_T, le, "mos_warm_charge_off_clear"),
           lambda v: f"MOS temperature {MOS_T(v):.1f} C "

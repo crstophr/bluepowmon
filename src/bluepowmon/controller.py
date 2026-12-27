@@ -29,6 +29,7 @@ Rules, in priority order (spec section 6):
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 
@@ -46,6 +47,7 @@ MIN_PLAUSIBLE_WALL = 1_700_000_000.0  # earlier than this, the clock is not set
 TEMP_RANGE_C = (-40.0, 100.0)  # outside this a cell temperature is nonsense
 LOW_CELL_READINGS = 3  # in a row, to ride out a short load
 FULL_CELL_V = 3.50  # a LiFePO4 cell at this voltage is full
+GUARD_DOUBLINGS = 3  # of the guard's release time: at most 8 times
 
 
 class Mode(Enum):
@@ -142,7 +144,11 @@ class ChargeController:
         # monotonic, never persisted
         self._guard_active = False
         self._guard_since: float | None = None
-        self._release_since: float | None = None
+        self._last_load = -math.inf  # last reading at or beyond discharge_guard_a
+        self._calm_since: float | None = None  # discharge below discharge_release_a
+        self._positive_since: float | None = None  # current above 0
+        self._charger_releases: deque[float] = deque(
+            maxlen=GUARD_DOUBLINGS)  # when a charger ended the guard
         self._attempts = 0
         self._last_send: float | None = None
         self._write_failed = False
@@ -228,28 +234,67 @@ class ChargeController:
             self._cold_latched = False
 
     def _update_guard(self, mono: float, r: BatteryReading, events: list[str]) -> None:
+        """The discharge guard: with Charge MOS off, a load's current runs through the
+        body diode of that MOSFET and heats it, so a load switches charging on.
+
+        It starts after discharge_guard_hold_s at discharge_guard_a or more with Charge
+        MOS off. It must not end in each pause of a load that comes and goes, or Charge
+        MOS switches all day. So it ends only when
+
+        - a charger is there: every reading has had a current above 0 for the release
+          time. That is discharge_release_s, doubled for each such end in the last
+          discharge_guard_linger_s (up to 8 times), so that weak solar between the
+          loads does not end it again and again; or
+        - the loads have gone: the last reading at discharge_guard_a or more is
+          discharge_guard_linger_s old, and the discharge has been below
+          discharge_release_a for discharge_release_s.
+
+        Until then charging stays allowed. Without a charger that changes nothing."""
         cfg = self._cfg
+        load = r.current <= -cfg.discharge_guard_a
         if not self._guard_active:
-            if not r.charge_mos_on and r.current <= -cfg.discharge_guard_a:
-                if self._guard_since is None:
-                    self._guard_since = mono
-                if mono - self._guard_since >= cfg.discharge_guard_hold_s:
-                    self._guard_active = True
-                    self._guard_since = None
-                    self._release_since = None
-                    events.append("guard_on")
-            else:
+            if r.charge_mos_on or not load:
                 self._guard_since = None
+                return
+            if self._guard_since is None:
+                self._guard_since = mono
+            if mono - self._guard_since >= cfg.discharge_guard_hold_s:
+                self._guard_active = True
+                self._guard_since = None
+                self._last_load = mono
+                self._calm_since = self._positive_since = None
+                events.append("guard_on")
             return
-        if r.current > -cfg.discharge_release_a:
-            if self._release_since is None:
-                self._release_since = mono
-            if mono - self._release_since >= cfg.discharge_release_s:
-                self._guard_active = False
-                self._release_since = None
-                events.append("guard_off")
-        else:
-            self._release_since = None
+        if load:
+            self._last_load = mono
+        if r.current <= -cfg.discharge_release_a:
+            self._calm_since = None
+        elif self._calm_since is None:
+            self._calm_since = mono
+        if r.current <= 0:
+            self._positive_since = None
+        elif self._positive_since is None:
+            self._positive_since = mono
+        charger = (
+            self._positive_since is not None
+            and mono - self._positive_since >= self._charger_release_s(mono)
+        )
+        loads_gone = (
+            self._calm_since is not None
+            and mono - self._calm_since >= cfg.discharge_release_s
+            and mono - self._last_load >= cfg.discharge_guard_linger_s
+        )
+        if charger:
+            self._charger_releases.append(mono)
+        if charger or loads_gone:
+            self._guard_active = False
+            events.append("guard_off")
+
+    def _charger_release_s(self, mono: float) -> float:
+        """How long the current must be positive to end the guard."""
+        linger = self._cfg.discharge_guard_linger_s
+        recent = sum(mono - t < linger for t in self._charger_releases)
+        return self._cfg.discharge_release_s * 2**recent
 
     def _update_calibration(
         self, wall: float, mode: Mode | None, r: BatteryReading, events: list[str]

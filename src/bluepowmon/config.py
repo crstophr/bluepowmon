@@ -36,6 +36,7 @@ class ControlConfig:
     discharge_guard_hold_s: int = 30
     discharge_release_a: float = 1.0
     discharge_release_s: int = 600
+    discharge_guard_linger_s: int = 21600  # the guard stays on this long after the last load
     temp_max_age_s: int = 300
     write_attempts: int = 3
     write_retry_s: int = 15

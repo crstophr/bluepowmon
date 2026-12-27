@@ -1002,6 +1002,20 @@ async def test_skipped_poll_keeps_last_decision_for_alerts(clock, store):
     assert [e.kind for e in guard] == ["raised"]
 
 
+async def test_a_cycling_load_gives_one_discharge_guard_message_a_day(clock, store):
+    # a fridge: 6 A for 12 minutes, 0.3 A for 18, no charger
+    b = FakeBattery([
+        replace(bat(58, on=False, current=-6.0 if n % 30 < 12 else -0.3), ts=WALL0 + 60 * n)
+        for n in range(24 * 60)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(24 * 60)
+    assert b.writes == [True]
+    [guard] = [e for e in rig.rec.events if e.key == "discharge_guard"]
+    assert guard.kind == "raised" and guard.message == (
+        "Discharge guard on: charging stays allowed until the loads have been off for "
+        "some hours")
+
+
 # --- a low cell --------------------------------------------------------------
 
 def low_cell(n, **kw):

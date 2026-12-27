@@ -174,6 +174,7 @@ OUT_OF_RANGE = [
     ("[control]\nwrite_attempts = 11\n", "control.write_attempts"),
     ("[control]\ndischarge_guard_hold_s = 0\n", "control.discharge_guard_hold_s"),
     ("[control]\ndischarge_release_s = 0\n", "control.discharge_release_s"),
+    ("[control]\ndischarge_guard_linger_s = 0\n", "control.discharge_guard_linger_s"),
     ("[control]\nwrite_retry_s = 0\n", "control.write_retry_s"),
     ("[control]\nwrite_failed_retry_s = 0\n", "control.write_failed_retry_s"),
     ("[control]\nwrite_failed_retry_max_s = 0\n", "control.write_failed_retry_max_s"),

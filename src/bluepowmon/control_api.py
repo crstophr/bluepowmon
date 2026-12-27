@@ -252,7 +252,8 @@ def _reason(d: Decision, m: BatteryMonitor) -> str:
         if m.charging == "off":
             why = "charging is switched off by the option charging"
     elif d.guard_active:
-        why = "a load is discharging the battery, so charging is allowed"
+        why = ("a load is discharging the battery or did so in the last hours, so charging "
+               "is allowed")
     elif m.charging == "on":
         why = "charging is switched on by the option charging"
     elif d.calibrating:

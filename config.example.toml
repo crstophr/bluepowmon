@@ -50,14 +50,26 @@ calibration_days = 30
 calibration_max_hours = 48
 # Allow shore power to charge in storage mode.
 shore_power_in_storage = true
+# The discharge guard: while charging is switched off, the current of a load heats the
+# battery's charge switch. So a load this large switches charging on (never while it is too
+# cold), also if the option charging is "off". The guard ends in one of two ways:
+# - A charger is there: the battery has been charging without a break for
+#   discharge_release_s. Each such end in the last discharge_guard_linger_s doubles that
+#   time, up to 8 times.
+# - The loads have gone: discharge_guard_linger_s has passed since the last load this
+#   large, and the current has been below discharge_release_a for discharge_release_s.
+# Then the state of charge decides again. A load that comes and goes, like a fridge, so
+# does not switch charging on and off all day.
 # Discharge current (A) that triggers the discharge guard.
 discharge_guard_a = 5.0
 # Seconds the guard current must be held before acting.
 discharge_guard_hold_s = 30
 # Discharge current (A) below which the guard may release.
 discharge_release_a = 1.0
-# Seconds below the release current before the guard releases.
+# Seconds of charging, or below the release current, before the guard may release.
 discharge_release_s = 600
+# Seconds the guard stays on after the last load, if no charger ends it earlier.
+discharge_guard_linger_s = 21600
 # Maximum age (s) of a temperature reading before it counts as unknown.
 temp_max_age_s = 300
 # Attempts per write before giving up.

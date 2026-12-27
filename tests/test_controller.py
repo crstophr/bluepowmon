@@ -387,21 +387,120 @@ def test_discharge_guard_timer_resets_on_break():
     assert step(c, 65, S, reading(soc=55, current=-6.0, charge_on=False)).guard_active
 
 
-def test_discharge_guard_releases_after_10min_under_1a():
+def on(cur, soc=55, **kw):
+    return reading(soc=soc, current=cur, charge_on=True, **kw)
+
+
+def simulate(c, hours, current, soc=58, start=0):
+    """A battery in storage mode, read once a minute, whose Charge MOS follows the
+    commands. current: of the time since the start, in minutes. The state of charge is
+    held, so that the band alone would leave charging off.
+    Returns the commands and the guard's events, each with its time in seconds."""
+    commands, events, charge_on = [], [], False
+    for minute in range(round(hours * 60)):
+        t = start + 60 * minute
+        amps = current(minute)
+        if not charge_on:
+            amps = min(amps, 0.0)  # no charge current without the Charge MOS
+        d = step(c, t, S, reading(soc=soc, current=amps, charge_on=charge_on, ts=t))
+        events += [(t, e) for e in d.events if e.startswith("guard")]
+        if d.command is not Command.NONE:
+            commands.append((t, d.command))
+            c.confirm_sent(t, d.command, ok=True)
+            charge_on = d.command is Command.CHARGE_ON
+    return commands, events
+
+
+def test_a_cycling_load_does_not_flap():
+    # a fridge: 6 A for 12 minutes, 0.3 A for 18, no charger
+    commands, events = simulate(ctl(), 48, lambda m: -6.0 if m % 30 < 12 else -0.3)
+    assert len(commands) <= 2, len(commands)
+    assert [e for _, e in events] == ["guard_on"]
+
+
+def test_a_cycling_load_on_weak_solar_is_bounded():
+    # the solar current shows for 15 minutes between the loads
+    commands, _ = simulate(ctl(), 24, lambda m: -6.0 if m % 27 < 12 else 2.0)
+    assert 2 <= len(commands) <= 24, len(commands)
+
+
+def test_with_a_charger_present_the_guard_ends_after_ten_minutes():
+    # 61 %: the band wants charging off, so the charger must not go on for hours
+    commands, events = simulate(ctl(), 24, lambda m: -6.0 if m < 5 else 8.0, soc=61)
+    assert commands == [(60, Command.CHARGE_ON), (300 + 600, Command.CHARGE_OFF)]
+    assert events == [(60, "guard_on"), (900, "guard_off")]
+
+
+def test_only_an_unbroken_positive_current_shows_a_charger():
     c = ctl()
     guarded(c)
+    assert step(c, 100, S, on(8.0)).guard_active
+    assert step(c, 600, S, on(0.0)).guard_active  # not above 0: starts again
+    assert step(c, 660, S, on(8.0)).guard_active
+    assert step(c, 1259, S, on(0.1)).guard_active
+    assert "guard_off" in step(c, 1260, S, on(8.0)).events
 
-    def on(cur):
-        return reading(soc=55, current=cur, charge_on=True)
 
-    assert step(c, 100, S, on(-0.5)).guard_active
-    assert step(c, 400, S, on(-1.0)).guard_active  # at the limit: release timer reset
-    assert step(c, 500, S, on(-0.5)).guard_active
-    assert step(c, 1099, S, on(-0.5)).guard_active
-    d = step(c, 1100, S, on(-0.5))
+def charger_release_s(c, start):
+    """Start the guard, connect a charger: how long until the guard ends."""
+    draw = reading(soc=61, current=-6.0, charge_on=False)
+    step(c, start, S, draw)
+    assert step(c, start + 30, S, draw).guard_active
+    for s in range(0, 20_000, 60):
+        if not step(c, start + 60 + s, S, on(8.0, soc=61)).guard_active:
+            return s
+    raise AssertionError("the guard did not end")
+
+
+def test_each_release_with_a_charger_doubles_the_time_to_the_next():
+    c, t, seen = ctl(), 0, []
+    for _ in range(5):
+        seen.append(charger_release_s(c, t))
+        t += 60 + seen[-1] + 60
+    assert seen == [600, 1200, 2400, 4800, 4800]  # at most 8 times
+    assert charger_release_s(c, t + 21600) == 600  # the releases are long ago
+
+
+def test_the_guard_ends_after_the_loads_have_been_gone_for_hours():
+    c = ctl()
+    guarded(c)
+    assert step(c, 1000, S, on(-5.0)).guard_active  # the last load at the guard current
+    for t in (1060, 2000, 1000 + 21599):
+        d = step(c, t, S, on(-0.5))
+        assert d.guard_active and d.wanted_on and d.command is Command.NONE
+    d = step(c, 1000 + 21600, S, on(-0.5))
     assert not d.guard_active and "guard_off" in d.events
     # back to band logic: the band last wanted off and 55 % keeps that state
     assert d.wanted_on is False and d.command is Command.CHARGE_OFF
+
+
+def test_a_small_steady_load_keeps_the_guard_on():
+    commands, events = simulate(ctl(), 24, lambda m: -6.0 if m < 5 else -3.0)
+    assert commands == [(60, Command.CHARGE_ON)] and events == [(60, "guard_on")]
+
+
+def test_discharge_guard_releases_after_10min_under_1a():
+    # once the loads have been gone for the linger time, the current must still have
+    # been below the release current for 10 minutes
+    c = ctl(discharge_guard_linger_s=1000)
+    guarded(c)  # the last load at 90 s
+    assert step(c, 100, S, on(-3.0)).guard_active
+    assert step(c, 700, S, on(-0.5)).guard_active
+    assert step(c, 1000, S, on(-1.0)).guard_active  # at the limit: release timer reset
+    assert step(c, 1100, S, on(-0.5)).guard_active
+    assert step(c, 1699, S, on(-0.5)).guard_active
+    d = step(c, 1700, S, on(-0.5))
+    assert not d.guard_active and "guard_off" in d.events
+    assert d.wanted_on is False and d.command is Command.CHARGE_OFF
+
+
+def test_a_low_cell_goes_on_charging_when_the_guard_ends():
+    c = ctl()
+    guarded(c)
+    for t in range(120, 780, 60):
+        d = step(c, t, S, on(8.0, cells=(3.3, 3.0, 3.3, 3.3), ts=t))
+    assert d.events == ("guard_off", "low_cell_on")
+    assert d.wanted_on and d.command is Command.NONE
 
 
 def test_discharge_guard_respects_cold_rule():
@@ -409,6 +508,34 @@ def test_discharge_guard_respects_cold_rule():
     *_, d = guarded(c, temp=-3.0)
     assert d.guard_active and d.wanted_on
     assert d.command is Command.NONE and d.cold_blocked
+
+
+@pytest.mark.parametrize("why", [
+    {"temp": -1.0}, {"temp": None}, {"temp": 200.0}, {"stale": True}])
+def test_a_lingering_guard_respects_the_cold_rule(why):
+    # the loads are gone, the guard still wants charging, and the MOS is off again
+    why = dict(why)
+    age = 301.0 if why.pop("stale", False) else 5.0
+    c = ctl()
+    guarded(c)
+    step(c, 120, S, on(-0.3))
+    for i in range(1, 30):
+        t = 120 + 600 * i  # every retry is due
+        r = reading(current=-0.3, charge_on=False, ts=t, **why)
+        d = step(c, t, S, r, age=age)
+        assert d.guard_active and d.command is Command.NONE
+        assert (d.wanted_on is None) if age > 300 else d.cold_blocked
+        assert c.shutdown_command(r, age) is Command.NONE
+
+
+def test_a_lingering_guard_waits_for_the_recover_temperature():
+    c = ctl()
+    guarded(c)
+    for t, temp in ((120, -1.0), (180, 1.0)):  # above the trip only is not enough
+        d = step(c, t, S, reading(current=-0.3, charge_on=False, temp=temp))
+        assert d.guard_active and d.cold_blocked and d.command is Command.NONE
+    d = step(c, 240, S, reading(current=-0.3, charge_on=False, temp=2.0))
+    assert d.command is Command.CHARGE_ON
 
 
 # --- calibration ------------------------------------------------------------
@@ -861,7 +988,8 @@ def test_discharge_guard_wins_over_charging_off():
     assert d.guard_active and d.command is Command.CHARGE_ON
     c.confirm_sent(30, d.command, True)
     step(c, 60, T, reading(current=0.0, charge_on=True))
-    d = step(c, 660, T, reading(current=0.0, charge_on=True))
+    assert step(c, 660, T, reading(current=0.0, charge_on=True)).guard_active
+    d = step(c, 30 + 21600, T, reading(current=0.0, charge_on=True))
     assert not d.guard_active and d.command is Command.CHARGE_OFF  # off again
 
 
