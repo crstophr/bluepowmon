@@ -107,6 +107,14 @@ BAD_FIELDS = {
         field(), field(key="p", source=("product", "a", "a")),
         field(key="q", source=("product", "p", "a"))),
     "not a field": ("soc",),
+    "states of a quantity": (field(states=((0, "Off"),)),),
+    "states without names": (field(stepped=True, states=(0, 1)),),
+    "states in a list": (field(stepped=True, states=[(0, "Off")]),),
+    "state twice": (field(stepped=True, states=((1, "On"), (1, "Off"))),),
+    "empty state name": (field(stepped=True, states=((1, " "),)),),
+    "state name no text": (field(stepped=True, states=((1, 2),)),),
+    "boolean state": (field(stepped=True, states=((True, "On"),)),),
+    "nan state": (field(stepped=True, states=((math.nan, "On"),)),),
     "zero scale": (field(scale=0.0),),
     "nan scale": (field(scale=math.nan),),
     "infinite scale": (field(scale=math.inf),),
@@ -122,6 +130,24 @@ BAD_FIELDS = {
 def test_bad_fields_are_refused(fields):
     with pytest.raises(ValueError):
         check_fields(fields)
+
+
+def test_states_of_numbers_and_texts_are_good():
+    check_fields((field(stepped=True, states=((0, "Off"), (2, "Boost"), ("idle", "Idle"))),))
+
+
+def test_states_are_named_where_their_meaning_is_known():
+    """As docs/protocols.md and docs/app-commands.md have them, and no others."""
+    battery, charger = (
+        {k: f.states for k, f in by_key(cls).items() if f.states}
+        for cls in (WattcycleBattery, RenogyCharger))
+    assert charger == {"charging_state": (
+        (0, "Not charging"), (2, "MPPT"), (3, "Equalization"), (4, "Boost"), (5, "Float"),
+        (6, "Output limited"), (8, "Alternator only"), (9, "Reverse charging"),
+        (10, "Hybrid"))}
+    switches = {"charge_mos_on", "discharge_mos_on",
+                *(f"cell_{n}_balancing" for n in range(1, 5))}
+    assert battery == dict.fromkeys(switches, ((0, "off"), (1, "on")))
 
 
 def test_good_paths_and_a_product_before_its_factors():

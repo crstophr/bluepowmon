@@ -149,7 +149,7 @@ _ORDER = (
 )
 
 
-def _column(key: str, title: str, unit: str, group: str, **kw: bool) -> Field:
+def _column(key: str, title: str, unit: str, group: str, **kw: Any) -> Field:
     return Field(key, title, unit, group, ("column", key), **kw)
 
 
@@ -189,11 +189,17 @@ def _register(index: int) -> Field:
                  scale=_REGISTER_SCALES.get(index, 1.0))
 
 
+# 0, 2 and 4 have been seen; the rest are from the app's code (docs/app-commands.md)
+_CHARGING_STATES = (
+    (0, "Not charging"), (2, "MPPT"), (3, "Equalization"), (4, "Boost"), (5, "Float"),
+    (6, "Output limited"), (8, "Alternator only"), (9, "Reverse charging"), (10, "Hybrid"))
+
 _FIELDS = (
     _column("battery_voltage", "Battery voltage", "V", "Charge"),
     _column("charge_current", "Charge current", "A", "Charge", overview=True),
     _product("output_power", "Charge power", "Charge", "battery_voltage", "charge_current"),
-    _column("charging_state", "Charging state", "", "Charge", stepped=True, overview=True),
+    _column("charging_state", "Charging state", "", "Charge", stepped=True, overview=True,
+            states=_CHARGING_STATES),
     _column("pv_voltage", "Solar voltage", "V", "Solar"),
     _column("pv_current", "Solar current", "A", "Solar"),
     _product("pv_power", "Solar power", "Solar", "pv_voltage", "pv_current", overview=True),

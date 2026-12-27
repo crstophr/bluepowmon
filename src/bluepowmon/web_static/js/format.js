@@ -4,7 +4,13 @@ import { recall } from "./storage.js";
 const DECIMALS = { "%": 0, W: 0, Wh: 0, A: 1, Ah: 1, C: 1, V: 2 };
 const SIGNED = new Set(["A", "W"]); // positive is into the battery
 
-/** A value of a field as [text, unit]. */
+/** A value of a field as [text, unit]. A state without a name is shown as it is. */
+export function fieldParts(field, value) {
+  const state = field.states.find((s) => s.value === value);
+  return state ? [state.name, ""] : parts(value, field.unit);
+}
+
+/** A value in a unit as [text, unit]. */
 export function parts(value, unit = "") {
   if (value === null || value === undefined) return ["–", ""];
   if (typeof value === "boolean") return [value ? "on" : "off", ""];

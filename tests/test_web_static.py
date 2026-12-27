@@ -44,7 +44,7 @@ def test_libraries_name_urls_in_comments_only(path):
 
 
 def test_the_libraries_are_the_ones_in_the_readme():
-    said = dict(re.findall(r"^  (\S+) = \S+\n    ([0-9a-f]{64})$", text(VENDOR / "README"), re.M))
+    said = dict(re.findall(r"^  (\S+) = .+\n    ([0-9a-f]{64})$", text(VENDOR / "README"), re.M))
     assert said == {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                     for p in VENDOR.iterdir() if p.name != "README"}
 
@@ -56,6 +56,8 @@ def test_index_refers_to_files_beside_it():
     for reference in references:
         assert not reference.startswith(("/", "data:")) and ":" not in reference
         assert (STATIC / reference).is_file()
+    # sets the global uPlot, so it runs before the modules
+    assert references.index("vendor/uPlot.iife.min.js") < references.index("js/app.js")
     # the Content-Security-Policy would block these
     assert not re.search(r"<script(?![^>]*\bsrc=)|\son\w+\s*=", page)
 

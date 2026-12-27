@@ -357,6 +357,18 @@ async def test_every_app_is_started_and_stopped():
     assert sorted(log[2:]) == ["a shutdown", "b shutdown"]
 
 
+async def test_nothing_is_left_running_after_the_stop():
+    """What is left would be cancelled at the end of the process, with a traceback."""
+    before, stop, port = asyncio.all_tasks(), asyncio.Event(), free_port()
+    task = asyncio.create_task(serve(ServerConfig(host="127.0.0.1", port=port),
+                                     {"/": named("web"), "/mcp": named("mcp")}, stop))
+    await accepting(port)
+    stop.set()
+    async with asyncio.timeout(10):
+        await task
+    assert asyncio.all_tasks() - before - {task} == set()
+
+
 async def test_an_app_without_a_lifespan_does_not_break_the_others():
     async def raises(scope, receive, send):
         assert scope["type"] == "http"

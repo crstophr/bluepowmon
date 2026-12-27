@@ -86,7 +86,7 @@ fields = (
 )
 ```
 
-A `Field` has a key (`a-z`, `0-9` and `_`, unique in the driver), a title, a unit (`""` for none), a group (the heading it appears under) and a source. `stepped=True` marks an on/off or state value, which is never averaged across a change. `overview=True` puts it on the Overview card.
+A `Field` has a key (`a-z`, `0-9` and `_`, unique in the driver), a title, a unit (`""` for none), a group (the heading it appears under) and a source. `stepped=True` marks an on/off or state value, which is never averaged across a change; `states=((0, "Off"), (2, "Boost"))` names its values, as far as you know them, and the page shows an unnamed one as it is. Give an on/off field `((0, "off"), (1, "on"))`. `overview=True` puts it on the Overview card.
 
 The source says where a stored reading holds the value. Readings are stored in the `battery` or `charger` table ([store.py](../src/bluepowmon/store.py)), with a column for each attribute of the reading type:
 

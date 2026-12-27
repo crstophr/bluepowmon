@@ -204,6 +204,10 @@ class _Lifespan:
         except TimeoutError:
             self.failure = f"no answer within {limit} s"
 
+    @property
+    def running(self) -> bool:
+        return not self._task.done()
+
     async def end(self) -> None:
         self._task.cancel()
         await asyncio.wait({self._task}, timeout=CANCEL_S)
@@ -274,12 +278,21 @@ class Apps:
             await send({"type": "lifespan.startup.complete"})
             await receive()
             await _cancel(retries)
+            retries = []
             await asyncio.gather(*(self._stop(prefix) for prefix in self._spans
                                    if prefix not in self._off))
+            await self._end_all()
+            # nothing may be left to do now: uvicorn does not wait for it
             await send({"type": "lifespan.shutdown.complete"})
         finally:
-            await _cancel(retries)
-            await asyncio.gather(*(span.end() for span in self._spans.values()))
+            if retries:
+                await _cancel(retries)
+            await self._end_all()
+
+    async def _end_all(self) -> None:
+        running = [span for span in self._spans.values() if span.running]
+        if running:
+            await asyncio.gather(*(span.end() for span in running))
 
     async def _start(self, prefix: str) -> None:
         span = self._spans[prefix]

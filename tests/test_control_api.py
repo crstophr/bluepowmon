@@ -1514,7 +1514,10 @@ async def test_catalogue(rig):
     assert second["battery"] is None
     assert (dcdc["kind"], dcdc["battery"], dcdc["controllable"]) == ("charger", "house", False)
     assert house["fields"][0] == {"key": "soc", "title": "State of charge", "unit": "%",
-                                  "group": "Charge", "stepped": False, "overview": True}
+                                  "group": "Charge", "stepped": False, "overview": True,
+                                  "states": []}
+    state = next(f for f in dcdc["fields"] if f["key"] == "charging_state")
+    assert {"value": 4, "name": "Boost"} in state["states"]
     assert [f["key"] for f in dcdc["fields"]] == [f.key for f in rig.dcdc.fields]
     live = await rig.api.device_settings("house", False)
     assert house["settings"] == [{k: v for k, v in s.items() if k != "value"}

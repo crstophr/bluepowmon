@@ -452,7 +452,8 @@ class ControlApi:
             "battery": (m.device.battery or None) if isinstance(m, ChargerMonitor) else None,
             "controllable": controllable, "allow_writes": m.allow_writes,
             "fields": [{"key": f.key, "title": f.title, "unit": f.unit, "group": f.group,
-                        "stepped": f.stepped, "overview": f.overview}
+                        "stepped": f.stepped, "overview": f.overview,
+                        "states": [{"value": v, "name": name} for v, name in f.states]}
                        for f in m.driver.fields],
             "settings": [s.describe() for s in m.driver.settings],
             "options": [s.describe() for s in device_settings(m.device, controllable)]}

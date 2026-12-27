@@ -1,7 +1,7 @@
 // The first screen: active alerts, and a card for every battery with its chargers.
 import { html, useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
 import { history } from "./api.js";
-import { age, estimate, parts, show, sign } from "./format.js";
+import { age, estimate, fieldParts, parts, show, sign } from "./format.js";
 
 const TIERS = ["urgent", "warning", "info"];
 const LINE_HOURS = 24;
@@ -87,7 +87,7 @@ function Facts({ device, fields }) {
   return html`
     <dl class="facts">
       ${fields.map((f) => {
-        const [text, unit] = parts(device.now.values[f.key], f.unit);
+        const [text, unit] = fieldParts(f, device.now.values[f.key]);
         return html`<div key=${f.key}><dt>${f.title}</dt><dd>${text} <small>${unit}</small></dd></div>`;
       })}
     </dl>`;

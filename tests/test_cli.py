@@ -392,6 +392,34 @@ def test_demo_flags(args, wanted, monkeypatch):
     assert got == [wanted]
 
 
+@pytest.mark.parametrize("args, full", [
+    (["run", "--config", "x.toml"], None), (["--config", "x.toml", "run"], None),
+    (["snapshot", "--config", "x.toml", "--full"], True),
+    (["--config", "x.toml", "snapshot", "--full"], True),
+])
+def test_config_goes_before_or_after_the_command(args, full, monkeypatch):
+    got = []
+    monkeypatch.setattr(cli, "load_config", lambda path: got.append(path) or "cfg")
+
+    async def ran(*with_args):
+        got.append(with_args)
+        return 0
+
+    monkeypatch.setattr(cli, "_run", ran)
+    monkeypatch.setattr(cli, "_snapshot", ran)
+    assert cli.main(args) == 0
+    assert got == ["x.toml", ("cfg",) if full is None else ("cfg", full)]
+
+
+@pytest.mark.parametrize("args", [["run"], ["snapshot"], ["--config", "x.toml"],
+                                  ["--config", "x.toml", "demo"]])
+def test_config_is_for_run_and_snapshot_only(args, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_run_demo", None)
+    with pytest.raises(SystemExit) as refused:
+        cli.main(args)
+    assert refused.value.code == 2 and "error:" in capsys.readouterr().err
+
+
 def no_bluetooth(*_args, **_kwargs):
     raise AssertionError("the demonstration must not use Bluetooth")
 

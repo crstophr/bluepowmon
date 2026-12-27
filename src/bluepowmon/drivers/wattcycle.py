@@ -175,13 +175,16 @@ _SETTINGS = (
 # --- fields ---------------------------------------------------------------------
 
 
-def _column(key: str, title: str, unit: str, group: str, **kw: bool) -> Field:
+_ON_OFF = ((0, "off"), (1, "on"))
+
+
+def _column(key: str, title: str, unit: str, group: str, **kw: Any) -> Field:
     return Field(key, title, unit, group, ("column", key), **kw)
 
 
 def _detail(key: str, title: str, unit: str, group: str, path: str,
-            *, stepped: bool = False) -> Field:
-    return Field(key, title, unit, group, ("json", "details", path), stepped=stepped)
+            **kw: Any) -> Field:
+    return Field(key, title, unit, group, ("json", "details", path), **kw)
 
 
 def _reported(part: str, name: str, title: str, unit: str = "", *, code: bool = False) -> Field:
@@ -210,7 +213,7 @@ _FIELDS = (
     Field("cell_max", "Highest cell voltage", "V", "Cells", ("json_max", "cell_voltages")),
     Field("cell_spread", "Cell voltage spread", "V", "Cells", ("json_spread", "cell_voltages")),
     *(_detail(f"cell_{n + 1}_balancing", f"Cell {n + 1} balancing", "", "Cells",
-              f"$.warning.balance_states[{n}]", stepped=True) for n in _CELLS),
+              f"$.warning.balance_states[{n}]", stepped=True, states=_ON_OFF) for n in _CELLS),
     *(_detail(f"cell_{n + 1}_state", f"Cell {n + 1} state", "", "Cells",
               f"$.warning.cell_states[{n}]", stepped=True) for n in _CELLS),
     _column("cell_temp_c", "Coldest cell temperature", "C", "Temperatures", overview=True),
@@ -220,8 +223,10 @@ _FIELDS = (
               f"$.warning.cell_temperature_states[{n}]", stepped=True) for n in _CELL_SENSORS),
     _column("mos_temp_c", "MOS temperature", "C", "Temperatures"),
     _column("pcb_temp_c", "Board temperature", "C", "Temperatures"),
-    _column("charge_mos_on", "Charging switch", "", "Switches", stepped=True),
-    _column("discharge_mos_on", "Discharging switch", "", "Switches", stepped=True),
+    _column("charge_mos_on", "Charging switch", "", "Switches", stepped=True,
+            states=_ON_OFF),
+    _column("discharge_mos_on", "Discharging switch", "", "Switches", stepped=True,
+            states=_ON_OFF),
     _reported("analog", "design_capacity", "Design capacity", "Ah"),
     _reported("analog", "cycle_number", "Charge cycles"),
     _reported("analog", "cell_count", "Cell count"),

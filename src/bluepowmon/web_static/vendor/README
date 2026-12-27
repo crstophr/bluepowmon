@@ -1,4 +1,4 @@
-Copied unchanged from npm packages, 2026-12-26. Plain ES modules, no build step.
+Copied unchanged from npm packages, 2026-12-26. No build step.
 Below each file is its SHA-256.
 
 htm 3.1.1 (Apache-2.0), one file that also holds Preact (MIT)
@@ -15,8 +15,8 @@ preact 10.7.1 (MIT): only its licence text, for the copy inside htm
 
 uplot 1.6.32 (MIT)
   https://registry.npmjs.org/uplot/-/uplot-1.6.32.tgz
-  uPlot.esm.js = dist/uPlot.esm.js
-    5dd9b3281aa64b461b42d9945f6adb2649d346502b12281a9ae0d46599a80eba
+  uPlot.iife.min.js = dist/uPlot.iife.min.js (no module: sets the global uPlot)
+    19c8d4c6ad88929a79f4ae49d6f7161566dfd0ba3d15cc495e974f787eb78f1f
   uPlot.min.css = dist/uPlot.min.css
     df630c6a8d6f8eeaff264b50f73ce5b114f646ffd9a0bb74f049b0a00135fa04
   uPlot-LICENSE.txt = LICENSE

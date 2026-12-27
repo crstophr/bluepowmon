@@ -83,6 +83,9 @@ class Field:
     stepped: bool = False  # on/off and state values: never averaged across a change
     overview: bool = False  # belongs on the Overview card
     scale: float = 1.0  # not for a product or a stepped field
+    # a stepped field's (value, name) pairs, as far as the meanings are known; an on/off
+    # field has ((0, "off"), (1, "on")), as history and status give 0 and 1 for a boolean
+    states: tuple[tuple[int | str, str], ...] = ()
 
 
 # keys, column names and paths are put into SQL
@@ -105,11 +108,29 @@ def _finite_nonzero(value: object) -> bool:
         return False
 
 
+def _check_states(f: Field) -> None:
+    if not (isinstance(f.states, tuple)
+            and all(isinstance(state, tuple) and len(state) == 2 for state in f.states)):
+        raise ValueError(f"field {f.key}: states must be (value, name) pairs in a tuple")
+    if f.states and not f.stepped:
+        raise ValueError(f"field {f.key}: only a stepped field has states")
+    seen = set()
+    for value, name in f.states:
+        if isinstance(value, bool) or not isinstance(value, int | str):
+            raise ValueError(f"field {f.key}: state {value!r} is no whole number or text")
+        if value in seen:
+            raise ValueError(f"field {f.key}: state {value!r} is declared twice")
+        seen.add(value)
+        if not (isinstance(name, str) and name.strip()):
+            raise ValueError(f"field {f.key}: state {value!r} has no name")
+
+
 def check_fields(fields: Sequence[Field]) -> None:
     """Raise ValueError unless every field is safe to build a query from: unique
     well-formed keys, known source forms, well-formed column names and JSON
     paths, products of two fields that are not products themselves, and finite
-    non-zero scales, only 1 on a product or a stepped field."""
+    non-zero scales, only 1 on a product or a stepped field. States only on a
+    stepped field, each value once and with a name."""
     forms: dict[str, str] = {}
     for f in fields:
         if not isinstance(f, Field):
@@ -132,6 +153,7 @@ def check_fields(fields: Sequence[Field]) -> None:
             raise ValueError(f"field {f.key}: scale {f.scale!r} is not a finite non-zero number")
         if f.scale != 1 and (f.stepped or source[0] == "product"):
             raise ValueError(f"field {f.key}: a product or stepped field cannot be scaled")
+        _check_states(f)
     for f in fields:
         if f.source[0] != "product":
             continue

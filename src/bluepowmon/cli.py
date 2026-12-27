@@ -279,13 +279,15 @@ def _whole(lo: int, hi: int) -> Callable[[str], int]:
     return parse
 
 
-def _parser() -> argparse.ArgumentParser:
+def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="bluepowmon")
+    parser.add_argument("--config", help="path of config.toml; for run and snapshot")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="the service")
     snapshot = commands.add_parser("snapshot", help="read every device once and print it")
     for command in (run, snapshot):
-        command.add_argument("--config", required=True, help="path of config.toml")
+        # without a default, which would replace one given before the command
+        command.add_argument("--config", default=argparse.SUPPRESS, help="path of config.toml")
     snapshot.add_argument("--full", action="store_true",
                           help="also print every setting, decoded where known")
     # no option for the address: a demonstration is not for the network
@@ -296,11 +298,16 @@ def _parser() -> argparse.ArgumentParser:
                        help=f"this device stops answering after {demo.OFFLINE_AFTER_S} s")
     shown.add_argument("--proposal-ttl", type=_whole(1, 86400), default=PROPOSAL_S,
                        metavar="SECONDS", help="how long a proposed change can be applied")
-    return parser
+    args = parser.parse_args(argv)
+    if args.command == "demo" and args.config is not None:
+        parser.error("demo has no --config")
+    if args.command != "demo" and args.config is None:
+        parser.error("the following arguments are required: --config")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = _arguments(argv)
     logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
     if args.command == "demo":
