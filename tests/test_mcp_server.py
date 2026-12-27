@@ -350,6 +350,19 @@ async def test_texts_explain_every_result():
         assert result in text
 
 
+@pytest.mark.parametrize("tool, phrases", [
+    ("get_changes", ['"started" means the outcome is not known', "still running",
+                     "power was cut"]),
+    ("get_options", ['"override", "config file" or "default"']),
+    ("apply_change", ["third value, given as actual", "also_changed lists other settings"]),
+    ("refresh", ["error if the device sent no new reading"]),
+])
+async def test_texts_match_the_control_api(tool, phrases):
+    text = (await descriptions())[tool]
+    for phrase in phrases:
+        assert phrase in text
+
+
 async def test_history_text_gives_the_unit_of_every_field():
     text = (await descriptions())["get_history"]
     units = {"voltage": "V", "current": "A", "soc": "%", "cell_spread": "V", "remaining_ah": "Ah",

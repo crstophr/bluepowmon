@@ -211,8 +211,8 @@ def build_server(api: ControlApi) -> MCPServer:
         return await _answer(api.status)
 
     @tool("Read one device over Bluetooth now, then return the status as get_status does. Can "
-          "take a minute or more; get_status is enough unless its reading is too old. device: a "
-          "name listed by get_status.")
+          "take a minute or more; get_status is enough unless its reading is too old. Gives an "
+          "error if the device sent no new reading. device: a name listed by get_status.")
     async def refresh(device: str) -> str:
         return await _answer(api.refresh, device)
 
@@ -238,7 +238,7 @@ def build_server(api: ControlApi) -> MCPServer:
         return await _answer(api.device_settings, device, live)
 
     @tool("The options of this service, listed by target: key, value, unit, range, default, and "
-          "whether the config file or an override sets it. Target \"service\" has only "
+          "source: \"override\", \"config file\" or \"default\". Target \"service\" has only "
           "poll_interval_s and urgent_repeat_s. A battery's name has its alert thresholds and, "
           "if its charging can be switched, mode, charging, the state-of-charge limits, "
           "calibration and shore power. A charger's name has its alert thresholds.")
@@ -260,15 +260,18 @@ def build_server(api: ControlApi) -> MCPServer:
     @tool("Step 2 of 2: carries out a change from propose_change. Call it only after the user has "
           "seen that proposal with its warnings and explicitly said yes to it. Each change_id "
           "works once and for 10 minutes. The result for a device setting: confirmed (read back "
-          "with the new value), not_changed (read back without it), unverified (sent, but could "
-          "not be read back) or refused (nothing was sent). For an option: applied. Report it to "
-          "the user, and do not repeat the change on your own.",
+          "with the new value), not_changed (read back without it: the old value, or a third "
+          "value, given as actual), unverified (sent, but could not be read back) or refused "
+          "(nothing was sent). For an option: applied. also_changed lists other settings that "
+          "moved with it. Report the result to the user, and do not repeat the change on your "
+          "own.",
           read_only=False, destructive=True)
     async def apply_change(change_id: str) -> str:
         return await _answer(api.apply, change_id)
 
     @tool("Log of the changes made through these tools, at most `limit`: time, target, key, old "
-          "and new value, result.")
+          "and new value, result. A result \"started\" means the outcome is not known: still "
+          "running, or the power was cut.")
     async def get_changes(limit: int = 20) -> str:
         return await _answer(api.changes, limit, wrap="changes")
 
