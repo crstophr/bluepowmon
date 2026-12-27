@@ -100,8 +100,17 @@ export function freshness({ status, askedAt, lost }, name) {
 export function connect(changed) {
   let state = { catalogue: null, status: null, askedAt: 0, lost: null, token: null };
   let timer, failures = 0, busy = false;
+  // Status requests in the order they were made. Not by the clock: it can be set back
+  let asked = 0, applied = 0;
   const visible = () => document.visibilityState === "visible";
   const set = (change) => changed(state = { ...state, ...change });
+
+  /** Takes the answer of status request `turn`, unless a later one is there already. */
+  function apply(turn, askedAt, status, change = {}) {
+    const later = turn > applied;
+    if (later) applied = turn;
+    set({ ...change, ...(later && { status, askedAt }), lost: null });
+  }
 
   async function poll() {
     clearTimeout(timer);
@@ -109,7 +118,7 @@ export function connect(changed) {
     set({}); // the page may have been hidden or asleep: its values have aged
     if (busy) return;
     busy = true;
-    const began = Date.now();
+    const turn = ++asked, askedAt = Date.now(), began = performance.now();
     const options = { timeout: POLL_TIMEOUT_MS };
     try {
       const status = await send("/api/status", options);
@@ -119,9 +128,7 @@ export function connect(changed) {
         catalogue = await send("/api/catalogue", options);
       }
       failures = 0;
-      // refresh() may have brought a later one meanwhile
-      set(began < state.askedAt ? { catalogue, lost: null }
-        : { catalogue, status, askedAt: began, lost: null });
+      apply(turn, askedAt, status, { catalogue });
     } catch (error) {
       if (error.status !== 401 && visible()) { // a hidden page may have had no network
         failures += 1;
@@ -129,7 +136,7 @@ export function connect(changed) {
       }
     } finally {
       busy = false;
-      timer = setTimeout(poll, Math.max(1000, POLL_MS - (Date.now() - began)));
+      timer = setTimeout(poll, Math.max(1000, POLL_MS - (performance.now() - began)));
     }
   }
 
@@ -143,9 +150,10 @@ export function connect(changed) {
       await request(`/api/devices/${encodeURIComponent(device)}/refresh`,
         { method: "POST", timeout: REFRESH_TIMEOUT_MS });
       // That answer has the status too, but its age is unknown if the page slept
-      const askedAt = Date.now();
-      const status = await request("/api/status", { timeout: POLL_TIMEOUT_MS });
-      if (askedAt >= state.askedAt) set({ status, askedAt, lost: null });
+      const turn = ++asked, askedAt = Date.now();
+      try {
+        apply(turn, askedAt, await request("/api/status", { timeout: POLL_TIMEOUT_MS }));
+      } catch { /* the device was read; the poll brings it, or says what is wrong */ }
     },
     useToken(text) {
       // a header cannot hold anything else, and no token of the service does

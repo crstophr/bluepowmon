@@ -109,7 +109,7 @@ button[aria-pressed="true"] { background: var(--track); color: var(--text); font
 .read { display: flex; align-items: center; gap: 12px; }
 .read button { flex: none; }
 .read .error { min-height: 0; overflow-wrap: anywhere; }
-button:enabled { color: var(--text); border-color: var(--dim); cursor: pointer; }
+.read button:enabled { color: var(--text); border-color: var(--dim); cursor: pointer; }
 .hint { font-size: .8rem; color: var(--dim); }
 .live > .hint { margin: 14px 0 8px; }
 .group h3 { margin-bottom: 8px; }

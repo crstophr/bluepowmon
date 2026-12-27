@@ -98,7 +98,10 @@ function series(fields) {
 function Group({ title, fields, device, lines }) {
   const { values } = device.now;
   const isNumber = (f) => !f.stepped && typeof values[f.key] === "number";
-  const bars = series(fields.filter(isNumber));
+  // the declared sets, as in useLines, so that a field without a value now changes nothing
+  const bars = series(device.fields)
+    .map((set) => set.filter((f) => fields.includes(f) && isNumber(f)))
+    .filter((set) => set.length);
   const barred = new Set(bars.flat());
   const tiles = fields.filter((f) => isNumber(f) && !barred.has(f));
   const states = fields.filter((f) => !isNumber(f));
@@ -145,7 +148,8 @@ function Bars({ fields, device }) {
   const name = title.replace(new RegExp(`\\s*\\b${number}\\b`), "").trim();
   return html`
     <div class="set">
-      <h4>${name}<span>spread ${difference(lowest, highest, unit)}</span></h4>
+      <h4>${name}${fields.length > 1
+        && html`<span>spread ${difference(lowest, highest, unit)}</span>`}</h4>
       <div class="bars">
         ${fields.map((f) => html`
           <a key=${f.key} class=${mark(value(f))} href=${deviceLink(device.name, "charts", f.key)}
@@ -158,6 +162,6 @@ function Bars({ fields, device }) {
       </div>
       <p class="hint">${margin
         ? `In ${parts(lowest, unit)[1]}. The bars start just below the lowest value, not at 0.`
-        : `In ${parts(lowest, unit)[1]}. All the same.`}</p>
+        : `In ${parts(lowest, unit)[1]}.${fields.length > 1 ? " All the same." : ""}`}</p>
     </div>`;
 }
