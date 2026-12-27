@@ -94,6 +94,11 @@ A driver can declare settings that MCP clients may change, after `allow_writes =
 - `check_setting(key, value, current)`: raise `ValueError` with a reason the user can understand. Optional.
 - `write_setting(key, value)`: send once, and return only after the device has acknowledged. Raise `WriteRejected` for a refusal, `DriverError` otherwise. Do not repeat a write. The service reads back and compares by itself.
 
+A battery driver must use these two keys if it declares such a setting, because the service acts on them by name:
+
+- `charge_low_temp` for the battery's own charge low-temperature limit, the trip value that `read_cold_limits()` returns. When it is changed, the service forgets the limits it knows and reads them again. Under another key it would go on with the old limit for up to a day, and could switch charging on in the cold.
+- `discharge` for the switch of the discharge path, a `switch` with `live=True`. When it is switched off on request, the service does not raise the urgent alert that the battery switched off without being asked. Under another key you would get that alert.
+
 A key may not be the name of an option of the service, such as `mode` or `charging`, or begin with `alert.`. The driver is then refused.
 
 Declare only settings whose exact frames you have recorded, with the device's answer. The two built-in drivers do the same.

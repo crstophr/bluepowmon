@@ -26,6 +26,35 @@ It also needs:
 
 See [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/bluepowmon.service`; it expects the install in `/opt/bluepowmon` and the config in `/etc/bluepowmon/config.toml`.
 
+## Upgrading
+
+1. Stop the service and back up its database:
+
+   ```
+   sudo systemctl stop bluepowmon
+   sudo cp -a /var/lib/bluepowmon /var/lib/bluepowmon.backup
+   ```
+
+2. Get the new code and its packages. Use the same `uv sync` options as when you installed it. A 32-bit Pi needs [an extra step](docs/mcp.md#installing-on-a-32-bit-pi) first.
+
+   ```
+   cd /opt/bluepowmon
+   git pull
+   uv sync --no-dev --python /usr/bin/python3
+   sudo cp deploy/bluepowmon.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   ```
+
+3. Coming from a version without MCP? Set a token or turn MCP off **before** you start the service: see [Control through an LLM](#control-through-an-llm-mcp).
+4. Start it and look at the log:
+
+   ```
+   sudo systemctl start bluepowmon
+   journalctl -u bluepowmon -f
+   ```
+
+To go back, stop the service, restore the backup and the old code, run `uv sync` again and start the service. Delete the backup when you no longer need it.
+
 ## Configuration
 
 Copy [config.example.toml](config.example.toml) to `config.toml` and edit it. Every key is shown with its default. The keys in `[battery]` and `[charger]` depend on the driver chosen there.
@@ -45,7 +74,7 @@ The service contains an MCP server, so that an LLM program such as Claude Code c
 
 **It is on by default. After an upgrade from a version without it, the service opens port 8765 without a password**, also if your config file does not mention it. Anyone who can reach that port, including any device on the same Wi-Fi, can then read your data and change options. If your config has `allow_writes = true`, they can also change battery and charger settings and cut the battery's output. The confirmation in chat does not stop them.
 
-So do one of these before you upgrade, or right after:
+So do one of these when you [upgrade](#upgrading), before you start the new version:
 
 - Set a password. Make one with `openssl rand -hex 32` and add it to the config:
 

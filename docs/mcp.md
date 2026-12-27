@@ -13,7 +13,7 @@ It is on by default, on port 8765, without a password. Read [Security](#security
 - Change how the service works: storage or travel mode, the charge band, alert limits, the time between polls.
 - Change settings of the batteries and chargers themselves, but only with `allow_writes = true` in the config file.
 
-It cannot reset a device to factory settings, restart or calibrate it, change passwords or short-circuit settings, clear the charger's history or update firmware. There are no tools for these. It also cannot change `allow_writes`, device addresses, notification settings, or its own network settings.
+It cannot reset a device to factory settings, restart or calibrate it, change passwords or short-circuit settings, clear the charger's history or update firmware. There are no tools for these. It also cannot change `allow_writes`, device addresses, where alerts are sent, or its own network settings. Of the notification settings it can change only `urgent_repeat_s`, the time between repeats of an urgent alert.
 
 ## Connecting
 
@@ -75,7 +75,9 @@ When a device setting is applied, the service reads the present value first and 
 
 A changed option gives `applied`.
 
-Each applied change is written to the [change log](#change-log) and sent as a warning, so it reaches your phone if you have set up ntfy.
+At most 10 changes can be applied in 10 minutes, for all devices and options together. After that the service refuses and says when to try again. The proposal is not used up by this, but it still expires. A change that was refused before anything was sent does not count.
+
+Each applied change is written to the [change log](#change-log) and sent as a warning, so it reaches your phone if you have set up ntfy. Urgent alerts are sent before these.
 
 ## Tools
 
@@ -84,10 +86,10 @@ You do not need to know these to use the server.
 | Tool | Does |
 |---|---|
 | `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed |
-| `refresh` | Reads one device now, then returns the status. Can take a minute or more |
+| `refresh` | Reads one device now, then returns the status. Can take a minute or more. A reading less than 10 s old is not repeated |
 | `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. After `keep_days` only some values are left, one point an hour |
 | `get_events` | Past alerts and notes. They are kept for `keep_days` |
-| `get_device_settings` | The settings of one device, from the last daily copy or read now |
+| `get_device_settings` | The settings of one device, from the last daily copy or read now. What was read less than 10 s ago is not read again |
 | `get_options` | The options of the service, their values, and where each value comes from |
 | `propose_change` | Step 1 of a change |
 | `apply_change` | Step 2 of a change |
@@ -170,6 +172,8 @@ Options belong to bluepowmon, not to a device. They do not need `allow_writes`, 
 
 The battery options other than alert limits exist only if its driver can switch charging. The WattCycle driver can. [config.example.toml](../config.example.toml) explains those that are also in the config file.
 
+An alert limit can be from -1000 to 1000. A time, such as `alert.battery_silent` or a name that ends in `_s`, can be at most 604800 s (7 days), so that an alert cannot be switched off this way. The config file accepts other values.
+
 An alert limit that would cross its own clear value is refused, because the alert would come and go all the time. The message says which of the two to change first.
 
 ### The `charging` option
@@ -192,7 +196,7 @@ If you edit the config file so that an override no longer fits, the service igno
 
 `get_changes` lists the changes made through MCP: time, device, setting, old and new value, result, and what was read back. The log is kept for good.
 
-A device change is written to the log before anything is sent, because the change could cut the Pi's power. An entry that still says `started` was interrupted, and its outcome is not known.
+A device change is written to the log before anything is sent, because the change could cut the Pi's power. If the service ended before the result was known, the entry says `started`. At its next start the service changes that to `unverified` and sends a warning, so that you can look in the phone app.
 
 ## Security
 
@@ -265,6 +269,7 @@ See what the service says with `journalctl -u bluepowmon`. Lines about the conne
 | The service stops with status 78 after you edited the config | The config has an error, and the log names the key. `token`, `host`, `port` and `allowed_hosts` belong under `[server]`, not `[mcp]` |
 | `is busy with another operation` | Another request is using this device. Wait for it to end |
 | `was not free within 60 s` | The device was being polled, or others were using Bluetooth. Try again |
+| `at most 10 changes can be made in 10 minutes` | Wait for the time given in the message. If you did not make these changes, look at the change log and set a token |
 | `allow_writes is false` | Device settings are locked. Only you can change that, in the config file |
 | `unknown or already used change_id` | A proposal works once and is lost when the service restarts. Ask for a new one |
 | A device gives no new reading | It is out of range or off, or the phone app is connected to it |

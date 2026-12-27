@@ -150,13 +150,20 @@ A device's options and its own settings share the target name, so a driver may n
 
 ## Database
 
-New tables: `events` (every alert and note with its device, pruned with the readings) and `changes` (time, target, key, old, new, result, detail; written as `started` before a device write and completed afterwards; kept for good).
+New tables: `events` (every alert and note with its device, pruned with the readings) and `changes` (time, target, key, old, new, result, detail; written as `started` before a device write and completed afterwards; kept for good). A row still `started` when the service starts was cut off: it is marked `unverified` and announced once.
 
 A change's `detail` holds the value read back and every other setting that moved.
 
 ## Text from and to clients
 
 Anyone who reaches the port can send text, so texts over 100 characters are refused before any work, request bodies are limited to 64 KB, and texts that leave are cut at 1500 characters. Redaction patterns take linear time. Until a device's private settings have been read once, its error texts are replaced by a general message, because they could hold a serial number that is not known yet. Settings whose meaning is unknown are left out.
+
+What clients can cause is limited too, because every change is an alert and a row that is kept for good:
+
+- At most 10 changes are applied in 10 minutes, all targets together. The refusal says when to try again and does not use up the proposal. An apply that sent or changed nothing does not count.
+- Pending alerts are sent urgent first, then warnings, then info, oldest first within each; the events of one alert keep their order.
+- `refresh` answers from a reading younger than 10 s, and a live read of settings is reused for 10 s, unless something was written since. `propose_change` and `apply_change` always read.
+- Alert limits set as overrides are capped: times at 7 days, others at -1000 to 1000. The config file is not.
 
 ## Not included
 
