@@ -59,6 +59,9 @@ _SERVICE_SETTINGS = (
     Setting(key="urgent_repeat_s", title="Time between repeats of an urgent alert",
             kind="number", unit="s", lo=60, step=1),
 )
+# For alert thresholds as overrides. Beyond these an alert would in effect be off.
+_ALERT_TIME_MAX_S = 7 * 86400
+_ALERT_LIMIT = 1000
 _CONTROL = tuple(s.key for s in _CONTROL_SETTINGS if s.key != CHARGING)
 _SILENCE = frozenset({"battery_silent", "battery_silent_urgent", "charger_silent"})
 # (raise value, clear value) -> whether the raise value is the upper one, as in
@@ -77,9 +80,11 @@ ALERT_PAIRS = {
 
 def _alert_setting(name: str) -> Setting:
     # Limits for overrides only: a config file with other values still loads.
-    lo = 1 if name in _SILENCE else 0 if name.endswith("_s") else None
+    is_time = name in _SILENCE or name.endswith("_s")
     return Setting(key=ALERT_PREFIX + name, title=f"Alert threshold: {name.replace('_', ' ')}",
-                   kind="number", unit="" if lo is None else "s", lo=lo)
+                   kind="number", unit="s" if is_time else "",
+                   lo=(1 if name in _SILENCE else 0) if is_time else -_ALERT_LIMIT,
+                   hi=_ALERT_TIME_MAX_S if is_time else _ALERT_LIMIT)
 
 
 _ALERT_SETTINGS = {

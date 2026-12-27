@@ -297,6 +297,14 @@ class Store:
         if cur.rowcount == 0:
             raise ValueError(f"no change with id {change_id}")
 
+    def unfinished_changes(self) -> list[tuple[int, dict[str, str]]]:
+        """Those still "started", with their ids, oldest first."""
+        rows = self._db.execute(
+            "SELECT rowid, target, key, old, new FROM changes WHERE result = 'started' "
+            "ORDER BY rowid").fetchall()
+        return [(r[0], dict(zip(("target", "key", "old", "new"), r[1:], strict=True)))
+                for r in rows]
+
     def changes(self, limit: int = 50) -> list[dict[str, object]]:
         """Newest first."""
         rows = self._db.execute(
@@ -369,10 +377,9 @@ class Store:
             raise RuntimeError("outbox insert returned no row id")
         return cur.lastrowid
 
-    def outbox_pending(self, limit: int = 50) -> list[tuple[int, str]]:
-        rows = self._db.execute(
-            "SELECT id, event FROM outbox ORDER BY id LIMIT ?", (limit,)
-        ).fetchall()
+    def outbox_pending(self) -> list[tuple[int, str]]:
+        """Every row, oldest first."""
+        rows = self._db.execute("SELECT id, event FROM outbox ORDER BY id").fetchall()
         return [(r[0], r[1]) for r in rows]
 
     def outbox_count(self) -> int:

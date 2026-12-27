@@ -397,6 +397,7 @@ class Service:
         """Poll every device until stop is set. Polls and deliveries in progress go
         on; shutdown() waits for them."""
         self._rt.stop = stop
+        self._report_cut_off()  # before anything is awaited, so no new change has begun
         now = self._delivered_at = self._mono()
         for name, monitor in self.devices.items():
             monitor.progress_at = now
@@ -408,6 +409,32 @@ class Service:
         finally:
             stop.set()  # also when cancelled: the loops end after their round
             await asyncio.gather(beat, return_exceptions=True)
+
+    def _report_cut_off(self) -> None:
+        """Changes whose outcome was never recorded, probably because they cut the Pi's
+        power. Marked before they are announced: at most one alert for each."""
+        try:
+            for row_id, change in self._store.unfinished_changes():
+                try:
+                    self._store.finish_change(row_id, change["old"], "unverified",
+                                              "the service ended before the result was known")
+                    self.post(self._cut_off_event(change))
+                except Exception:
+                    log.warning("change %d was cut off; not reported", row_id, exc_info=True)
+        except Exception:
+            log.warning("changes that were cut off could not be looked up", exc_info=True)
+
+    def _cut_off_event(self, change: Mapping[str, str]) -> AlertEvent:
+        target, title = change["target"], change["key"]
+        if target in self.devices:
+            title = next((s.title for s in self.devices[target].driver.settings
+                          if s.key == title), title)
+        return AlertEvent(
+            wall=self._wall(), key="setting_changed", tier=Tier.WARNING, kind="note",
+            device=target,
+            message=f"Changed on request: {target}: {title}: {change['old']} -> "
+                    f"{change['new']}: the service ended before the result was known, so it is "
+                    "not known whether it took effect")
 
     async def _delivery_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():

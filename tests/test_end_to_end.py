@@ -204,6 +204,9 @@ async def test_reading(tmp_path, monkeypatch, caplog):
         assert (await ask("get_changes")) == {"changes": []}
         reads = system.house.reads
         await ask("refresh", device="house")
+        assert system.house.reads == reads  # the first poll was a moment ago
+        monkeypatch.setattr(control_api, "YOUNG_S", 0)
+        await ask("refresh", device="house")
         assert system.house.reads > reads
         texts = json.dumps([status, history, events, options, settings, live])
         assert "AA:BB:CC" not in texts and SERIAL not in texts

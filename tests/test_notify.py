@@ -2,7 +2,14 @@ import httpx
 import pytest
 
 from bluepowmon.alerts import AlertEvent, Tier
-from bluepowmon.notify import LATE_AFTER_S, Dispatcher, LogNotifier, NtfyNotifier, deadman_ping
+from bluepowmon.notify import (
+    LATE_AFTER_S,
+    ROUND_MAX,
+    Dispatcher,
+    LogNotifier,
+    NtfyNotifier,
+    deadman_ping,
+)
 from bluepowmon.store import Store
 
 URL = "https://ntfy.example/test-topic"
@@ -319,3 +326,105 @@ async def test_dispatcher_no_drop_recorded_for_retryable_failure(store):
     await d.flush()
     assert await d.send_now(ev()) is False
     assert d.last_drop_at is None
+
+
+# --- urgent first --------------------------------------------------------------
+
+class Phone:
+    """Takes ``limit`` messages, then answers False like a server with 429."""
+
+    name = "phone"
+
+    def __init__(self, limit=1000):
+        self.limit, self.got, self.tried, self.hook = limit, [], [], None
+
+    async def send(self, event):
+        self.tried.append(event.message)
+        if self.hook is not None:
+            self.hook(event)
+        if len(self.got) >= self.limit:
+            return False
+        self.got.append(event.message)
+        return True
+
+
+async def test_flush_sends_urgent_then_warning_then_info(store):
+    p = Phone()
+    d = Dispatcher(store, [p], wall=lambda: NOW)
+    d.enqueue([ev(Tier.INFO, "note", "a", "i1"), ev(Tier.WARNING, "note", "b", "w1"),
+               ev(Tier.URGENT, key="c", msg="u1"), ev(Tier.INFO, "note", "d", "i2"),
+               ev(Tier.WARNING, "note", "e", "w2"), ev(Tier.URGENT, key="f", msg="u2")])
+    assert await d.flush() == 6
+    assert p.got == ["u1", "u2", "w1", "w2", "i1", "i2"]
+    assert store.outbox_count() == 0
+
+
+async def test_an_urgent_event_behind_a_long_refused_queue_goes_next(store):
+    p = Phone(limit=5)
+    d = Dispatcher(store, [p], wall=lambda: NOW)
+    d.enqueue([ev(Tier.WARNING, "note", "setting_changed", f"w{i}") for i in range(200)])
+    assert await d.flush() == 5
+    d.enqueue([ev(key="cell_high", msg="cell too high")])
+    p.limit = 6
+    assert await d.flush() == 1
+    assert p.got[-1] == "cell too high"
+    p.limit = 1000
+    while store.outbox_count():
+        assert await d.flush() > 0
+    assert p.got == [f"w{i}" for i in range(5)] + ["cell too high"] + [
+        f"w{i}" for i in range(5, 200)]  # each once, in order
+
+
+async def test_an_urgent_event_posted_during_a_flush_goes_next(store):
+    p = Phone()
+    d = Dispatcher(store, [p], wall=lambda: NOW)
+
+    def post(event):
+        if event.message == "w1":
+            d.enqueue([ev(msg="urgent")])
+
+    p.hook = post
+    d.enqueue([ev(Tier.WARNING, "note", "k", f"w{i}") for i in range(4)])
+    assert await d.flush() == 5
+    assert p.got == ["w0", "w1", "urgent", "w2", "w3"]
+
+
+async def test_the_events_of_one_alert_keep_their_order(store):
+    """Its tier can rise. Another device's alert with the same key is another alert."""
+    def of(device, tier, kind, msg):
+        return AlertEvent(wall=NOW, key="k", tier=tier, kind=kind, message=msg, device=device)
+
+    p = Phone()
+    d = Dispatcher(store, [p], wall=lambda: NOW)
+    d.enqueue([of("b", Tier.WARNING, "raised", "b raised"),
+               ev(Tier.WARNING, "note", "other", "other"),
+               of("a", Tier.WARNING, "raised", "a raised"),
+               of("a", Tier.URGENT, "raised", "a urgent"),
+               of("a", Tier.URGENT, "repeat", "a repeat"),
+               of("a", Tier.WARNING, "cleared", "a cleared")])
+    await d.flush()
+    assert p.got == ["a raised", "a urgent", "a repeat", "b raised", "other", "a cleared"]
+
+
+async def test_a_refused_urgent_event_stops_the_round_and_is_not_repeated_elsewhere(store):
+    first, p = Phone(), Phone(limit=0)
+    p.name = "second"
+    d = Dispatcher(store, [first, p], wall=lambda: NOW)
+    d.enqueue([ev(Tier.WARNING, "note", "k", "w"), ev(msg="u")])
+    assert await d.flush() == 0
+    assert p.tried == ["u"]
+    p.limit = 9
+    assert await d.flush() == 2
+    assert first.got == ["u", "w"] and p.got == ["u", "w"]
+    assert d._sent == {}
+
+
+async def test_a_round_is_limited_and_what_is_dropped_does_not_count(store):
+    p = Phone()
+    d = Dispatcher(store, [p], wall=lambda: NOW + LATE_AFTER_S + 1)
+    d.enqueue([ev(kind="repeat", msg="old") for _ in range(60)])
+    store.outbox_add("not json")
+    d.enqueue([ev(Tier.WARNING, "note", "k", f"w{i}", wall=NOW + 300) for i in range(60)])
+    assert await d.flush() == ROUND_MAX == 50
+    assert store.outbox_count() == 10
+    assert p.got == [f"w{i}" for i in range(50)]

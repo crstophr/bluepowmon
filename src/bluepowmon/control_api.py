@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import secrets
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -48,6 +50,9 @@ log = logging.getLogger(__name__)
 
 PROPOSAL_S = 600  # how long a proposal can be applied
 MAX_PROPOSALS = 20
+MAX_CHANGES = 10  # applied within CHANGES_S, all targets together; each one is an alert too
+CHANGES_S = 600
+YOUNG_S = 10  # what was read from a device less than this ago is not read again on request
 READING_MAX_AGE_S = 180  # an older reading does not count as the present state
 MAX_HOURS = 10 * 366 * 24
 MAX_ROWS = 500
@@ -314,6 +319,11 @@ class ControlApi:
         self._mono = mono
         self._sleep = sleep
         self._proposals: dict[str, _Proposal] = {}  # by id, oldest first
+        self._applied: deque[float] = deque()  # monotonic times of the last changes
+        self._applying = 0  # to a device, not yet known whether they count
+        self._written_at: dict[str, float] = {}  # by device: monotonic time of the last write
+        # by device: the last read on request, with its monotonic and wall time
+        self._live: dict[str, tuple[float, float, dict[int, bytes], Any]] = {}
         self._history_turn = asyncio.Lock()
         self._config_secrets = _config_secrets(service.file_config)
         # by device name and private setting, as far as known; old ones stay, as old
@@ -452,9 +462,14 @@ class ControlApi:
         return out
 
     async def refresh(self, device: str) -> dict:
-        """Poll a device now, then the status."""
+        """Poll a device now, then the status. A young reading is good enough, unless
+        something was written since."""
         with self._errors():
-            if not await self._monitor(device).request_poll():
+            m = self._monitor(device)
+            age = m.age(self._mono())
+            young = (age is not None and age < YOUNG_S and m.reading_at is not None
+                     and m.reading_at > self._written_at.get(device, float("-inf")))
+            if not young and not await m.request_poll():
                 raise ApiError(f"{device} gave no new reading; the status has the last one "
                                "and its age")
             return self.status()
@@ -520,14 +535,17 @@ class ControlApi:
             return self._clean([_with_time(row) for row in self._store.changes(int(limit))])
 
     async def device_settings(self, device: str, live: bool) -> dict:
-        """From the last daily copy, or read now. A read on request is not stored: the
-        daily check compares with the last copy and must still find what has changed."""
+        """From the last daily copy, or read now, at most every YOUNG_S. A read on request
+        is not stored: the daily check compares with the last copy and must still find what
+        has changed."""
         with self._errors():
             m = self._monitor(device)
             if live:
-                raw, reading = await self._on_device(m, self._read_all(m))
-                as_of: float | None = self._wall()
-                self._learn_private(device, raw)
+                last = self._live.get(device)
+                if last is None or self._mono() - last[0] >= YOUNG_S:
+                    last = await self._on_device(m, self._read_all(m))
+                as_of: float | None
+                _, as_of, raw, reading = last
             else:
                 as_of = self._store.settings_time(device)
                 raw, reading = self._stored_settings(device), self._recent_reading(m)
@@ -542,12 +560,17 @@ class ControlApi:
                             for name, value in m.driver.describe_settings(public)
                             if not _undecoded(value, public.values())]})
 
-    async def _read_all(self, m: DeviceMonitor) -> tuple[dict[int, bytes], Any]:
+    async def _read_all(self, m: DeviceMonitor) -> tuple[float, float, dict[int, bytes], Any]:
         async with m.operation():
             raw = await m.call(m.driver.read_settings())
+            self._learn_private(m.name, raw)
             if any(s.live for s in m.driver.settings):
-                return raw, await m.call(m.driver.read())  # type: ignore[attr-defined]
-        return raw, self._recent_reading(m)
+                reading = await m.call(m.driver.read())  # type: ignore[attr-defined]
+            else:
+                reading = self._recent_reading(m)
+            # kept before the device is free, so that a write after this drops it
+            found = self._live[m.name] = self._mono(), self._wall(), raw, reading
+        return found
 
     # --- options ----------------------------------------------------------------------
 
@@ -663,18 +686,36 @@ class ControlApi:
     # --- applying -------------------------------------------------------------------------
 
     async def apply(self, change_id: str) -> dict:
-        """Carry out a proposal. Its id is used up, whatever comes of it."""
+        """Carry out a proposal. Its id is used up, whatever comes of it, except when
+        there were too many changes."""
         with self._errors():
             _check_text("change_id", change_id)
-            p = self._proposals.pop(change_id, None)  # before anything is awaited
+            p = self._proposals.get(change_id)
             if p is None:
                 raise ApiError("unknown or already used change_id; make a new proposal")
-            if self._mono() >= p.expires:
+            expired = self._mono() >= p.expires
+            if not expired:
+                self._check_rate()
+            del self._proposals[change_id]  # before anything is awaited
+            if expired:
                 raise ApiError("this proposal has expired; make a new one")
             if p.option:
                 return self._clean(self._apply_option(p))
-            return self._clean(await self._on_device(
-                self._monitor(p.target), self._apply_setting(p)))
+            m = self._monitor(p.target)
+            self._applying += 1  # _apply_setting takes it back, and always runs unless stopping
+            return self._clean(await self._on_device(m, self._apply_setting(p)))
+
+    def _check_rate(self) -> None:
+        """Changes in progress count, or many at once could pass the limit."""
+        now = self._mono()
+        while self._applied and now - self._applied[0] >= CHANGES_S:
+            self._applied.popleft()
+        if len(self._applied) + self._applying >= MAX_CHANGES:
+            wait = CHANGES_S - (now - self._applied[0]) if self._applied else CHANGES_S
+            raise ApiError(
+                f"at most {MAX_CHANGES} changes can be made in {CHANGES_S // 60} minutes; nothing "
+                f"was changed, try again in {math.ceil(wait)} s. The proposal can still be used "
+                "until it expires")
 
     def _apply_option(self, p: _Proposal) -> dict[str, Any]:
         key, setting = p.setting.key, p.setting
@@ -684,6 +725,7 @@ class ControlApi:
                            f"{setting.show(p.old)} as in the proposal; nothing was changed, "
                            "make a new proposal")
         self._service.set_option(p.target, key, p.value)
+        self._applied.append(self._mono())
         notes = ["the override was removed"] if p.value is None else []
         with self._noting(notes, "the change was not added to the log of changes"):
             self._store.add_change(self._wall(), p.target, key, setting.show(p.old),
@@ -707,6 +749,10 @@ class ControlApi:
                 log.exception("control API: applying %s to %s failed", p.setting.key, p.target)
             attempt.notes.append(
                 str(exc) if isinstance(exc, OperationTimeout) else self._driver_text(m, exc))
+        finally:
+            self._applying -= 1
+            if attempt is not None and attempt.sent:
+                self._applied.append(self._mono())
         # No await from here on, so no poll comes between
         result = self._finish(m, p, attempt)
         if isinstance(m, BatteryMonitor) and attempt.flag_before is not None and (
@@ -767,6 +813,8 @@ class ControlApi:
 
         async def write() -> None:
             attempt.sent = True  # not before: call() may refuse to start this
+            self._written_at[m.name] = self._mono()
+            self._live.pop(m.name, None)
             await m.driver.write_setting(key, new)
 
         if isinstance(m, BatteryMonitor):
@@ -838,8 +886,8 @@ class ControlApi:
             a, b = old.get(key), new.get(key)
             if key == setting.key or _unchanged(a, b):
                 continue
-            if (a is None or b is None) and not same_blocks:
-                continue  # not read, which is no change
+            if b is None or (a is None and not same_blocks):
+                continue  # not known, or not read before, which is no change
             declared = _find(m.driver.settings, key) or Setting(
                 key=key, title=key.replace("_", " "), kind="number")
             moved.append({"key": key, "title": declared.title,

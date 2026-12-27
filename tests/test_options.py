@@ -46,6 +46,7 @@ CONTROL_CHANGES = {
 ALERT_CHANGES = {name: round(value + 0.001, 3) for name, value in DEFAULT_THRESHOLDS.items()}
 for _name in ("no_charge_current", "above_band_clear"):  # up would cross the other half
     ALERT_CHANGES[_name] = DEFAULT_THRESHOLDS[_name] - 0.25
+ALERT_CHANGES["above_band_hold_s"] = 86400  # its default is the longest allowed
 BATTERY_ALERT_CHANGES = {f"alert.{name}": value for name, value in ALERT_CHANGES.items()
                          if name not in CHARGER_ALERTS}
 CHARGER_ALERT_CHANGES = {f"alert.{name}": ALERT_CHANGES[name] for name in CHARGER_ALERTS}
@@ -414,3 +415,26 @@ def test_saved_non_dict_is_ignored_with_a_warning(saved, caplog):
 def test_nothing_saved_is_no_warning(caplog):
     assert valid_overrides(BASE, None) == valid_overrides(BASE, {}) == {}
     assert not caplog.records
+
+
+@pytest.mark.parametrize("setting", [
+    s for device in (BATTERY, CHARGER) for s in device_settings(device, False)],
+    ids=lambda s: s.key)
+def test_alert_thresholds_are_bounded(setting):
+    name = setting.key.removeprefix("alert.")
+    is_time = name.endswith("_s") or name in (
+        "battery_silent", "battery_silent_urgent", "charger_silent")
+    assert setting.hi == (7 * 86400 if is_time else 1000)
+    assert setting.unit == ("s" if is_time else "")
+    if not is_time:
+        assert setting.lo == -1000
+    for value in (1e300, -1e300, setting.hi + 1, setting.lo - 1):
+        with pytest.raises(ValueError):
+            setting.parse(value)
+    assert setting.parse(DEFAULT_THRESHOLDS[name]) == DEFAULT_THRESHOLDS[name]
+
+
+def test_the_config_file_may_go_beyond_the_bounds_of_an_override():
+    device = replace(BATTERY, alerts={"battery_silent": 1e7, "temp_high": 2000.0})
+    values = option_values(apply_device(device, {}, True)[0])
+    assert values["alert.battery_silent"] == 1e7 and values["alert.temp_high"] == 2000.0

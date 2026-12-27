@@ -288,9 +288,8 @@ async def test_the_steps_of_a_change(rig):
     assert result == {
         "target": "house", "key": "charge_voltage_limit", "title": "Charge voltage limit",
         "result": "confirmed", "old": "14.6 V", "new": "14.4 V", "actual": "14.4 V",
-        "also_changed": [{"key": "parallel_mode", "title": "Parallel mode",
-                          "old": "off", "new": None}],
-        "detail": ""}
+        # parallel mode is no longer known with this limit, which is not a change of it
+        "also_changed": [], "detail": ""}
     # recorded first, and the settling wait between the write and the read-back
     assert seen == [("read_settings", "started", []), ("write", "started", []),
                     ("read_settings", "started", [3.0])]
@@ -299,6 +298,7 @@ async def test_the_steps_of_a_change(rig):
     [event] = rig.announced()
     assert (event["device"], event["tier"], event["kind"]) == ("house", "warning", "note")
     assert "14.6 V" in event["message"] and "14.4 V" in event["message"]
+    assert "Parallel" not in event["message"] and "Parallel" not in rig.store.changes()[0]["detail"]
     # the read-back is the new copy, so the daily check has nothing to report
     assert rig.store.settings_time("house") == WALL0 + 5
     assert rig.store.latest_settings("house")[70] == rig.house.raw_settings[70].hex()
@@ -491,6 +491,7 @@ async def test_a_busy_device(rig):
 async def test_a_stopping_service_takes_no_changes(rig):
     p = await rig.api.propose(*VOLTS)
     rig.svc._rt.stop.set()
+    rig.clock.advance(10)
     for work in (rig.api.apply(p["change_id"]), rig.api.refresh("house")):
         with pytest.raises(ApiError, match="stopping|no new reading"):
             await work
@@ -754,6 +755,7 @@ async def test_refresh(rig):
     run = asyncio.create_task(rig.svc.run(stop))
     await asyncio.sleep(0.05)
     reads = rig.house.reads
+    rig.clock.advance(10)
     assert "house" in (await rig.api.refresh("house"))["devices"]
     assert rig.house.reads == reads + 1
 
@@ -761,6 +763,7 @@ async def test_refresh(rig):
         raise DriverError("away")
 
     rig.house.hook = away
+    rig.clock.advance(10)
     with pytest.raises(ApiError, match="no new reading"):
         await rig.api.refresh("house")
     stop.set()
@@ -1208,3 +1211,200 @@ async def test_many_long_events_do_not_hold_up_the_service(rig):
     began = time.perf_counter()
     assert len(rig.api.events(24, 500)) == 500
     assert time.perf_counter() - began < 1.5
+
+
+# --- limits on what clients can cause ---------------------------------------------
+
+async def ten_changes(rig):
+    for i in range(10):
+        await rig.change("service", "poll_interval_s", 50 + i)
+
+
+async def test_at_most_ten_changes_in_ten_minutes(rig):
+    await ten_changes(rig)
+    rig.clock.advance(60)
+    option = await rig.api.propose("house", "low_soc", 40)
+    setting = await rig.api.propose(*VOLTS)
+    for p in (option, setting):
+        with pytest.raises(ApiError, match=r"10 changes.*try again in 540 s"):
+            await rig.api.apply(p["change_id"])
+    assert len(rig.log()) == len(rig.announced()) == 10 and not rig.house.setting_writes
+    rig.clock.advance(539)
+    with pytest.raises(ApiError, match="try again in 1 s"):
+        await rig.api.apply(option["change_id"])
+    rig.clock.advance(1)  # the same proposals still work
+    assert (await rig.api.apply(option["change_id"]))["result"] == "applied"
+    assert (await rig.api.apply(setting["change_id"]))["result"] == "confirmed"
+
+
+async def test_the_window_slides(rig):
+    for _ in range(2):
+        for i in range(5):
+            await rig.change("service", "poll_interval_s", 50 + i)
+        rig.clock.advance(300)
+    for i in range(5):  # the first five are ten minutes old
+        await rig.change("service", "poll_interval_s", 60 + i)
+    with pytest.raises(ApiError, match="try again in 300 s"):
+        await rig.change("service", "poll_interval_s", 70)
+
+
+async def test_only_what_was_sent_or_changed_counts(rig, monkeypatch):
+    for _ in range(11):  # read, found changed, nothing sent
+        put(rig.house.raw_settings, 70, 30, 1460)
+        p = await rig.api.propose(*VOLTS)
+        put(rig.house.raw_settings, 70, 30, 1450)
+        assert (await rig.api.apply(p["change_id"]))["result"] == "refused"
+    with monkeypatch.context() as m:
+        m.setattr(rig.store, "set_state", broken)
+        for _ in range(11):
+            with pytest.raises(ApiError, match="database"):
+                await rig.change("house", "low_soc", 40)
+    with pytest.raises(ApiError, match="unknown"):
+        await rig.api.apply("unknown")
+    await ten_changes(rig)  # all ten are still free
+
+
+async def test_a_rejected_or_failed_write_counts(rig):
+    for _ in range(10):
+        rig.house.write_setting = failing_write
+        assert (await rig.change(*VOLTS))["result"] == "not_changed"
+    with pytest.raises(ApiError, match="10 changes"):
+        await rig.change("house", "low_soc", 40)
+
+
+async def failing_write(key, value):
+    raise DriverError("no answer")
+
+
+async def test_changes_in_progress_take_a_place(rig):
+    for i in range(9):
+        await rig.change("service", "poll_interval_s", 50 + i)
+    one = await rig.api.propose(*VOLTS)
+    two = await rig.api.propose("second", *VOLTS[1:])
+    put(rig.house.raw_settings, 70, 30, 1450)  # so the first will send nothing
+    results = await asyncio.gather(rig.api.apply(one["change_id"]),
+                                   rig.api.apply(two["change_id"]), return_exceptions=True)
+    assert results[0]["result"] == "refused"
+    assert isinstance(results[1], ApiError) and "10 changes" in str(results[1])
+    # the place is free again
+    assert (await rig.api.apply(two["change_id"]))["result"] == "confirmed"
+    with pytest.raises(ApiError, match="10 changes"):
+        await rig.change("house", "low_soc", 40)
+
+
+async def test_refresh_answers_from_a_young_reading(rig, monkeypatch):
+    polls = []
+
+    async def request_poll():
+        polls.append(1)
+        return True
+
+    monkeypatch.setattr(rig.svc.devices["house"], "request_poll", request_poll)
+    rig.clock.advance(9.9)
+    for _ in range(50):
+        assert (await rig.api.refresh("house"))["devices"]["house"]["age_s"] == 9.9
+    assert polls == []
+    rig.clock.advance(0.1)
+    await rig.api.refresh("house")
+    assert polls == [1]
+
+
+async def test_refresh_after_a_change_reads_again(rig, monkeypatch):
+    """The reading is young, but from before the change."""
+    polls = []
+
+    async def request_poll():
+        polls.append(1)
+        return True
+
+    monkeypatch.setattr(rig.svc.devices["house"], "request_poll", request_poll)
+    await rig.change(*VOLTS)
+    await rig.api.refresh("house")
+    assert polls == [1]
+
+
+async def test_a_live_read_is_reused_for_ten_seconds(rig):
+    first = await rig.api.device_settings("house", True)
+    calls = list(rig.house.calls)
+    rig.clock.advance(9.9)
+    assert await rig.api.device_settings("house", True) == first  # with its time
+    assert rig.house.calls == calls
+    await rig.api.device_settings("second", True)
+    assert rig.second.calls == ["read_settings", "read"]  # each device by itself
+    rig.clock.advance(0.1)
+    again = await rig.api.device_settings("house", True)
+    assert rig.house.calls == calls * 2 and again["as_of"] != first["as_of"]
+
+
+async def test_a_live_read_from_before_a_change_is_not_reused(rig):
+    await rig.api.device_settings("house", True)
+    await rig.change(*VOLTS)
+    live = await rig.api.device_settings("house", True)
+    [limit] = [s for s in live["writable"] if s["key"] == VOLTS[1]]
+    assert limit["value"] == 14.4
+
+
+async def test_proposing_and_applying_always_read(rig):
+    await rig.api.device_settings("house", True)
+    rig.house.calls = []
+    p = await rig.api.propose(*VOLTS)
+    assert rig.house.calls == ["read_settings"]
+    await rig.api.apply(p["change_id"])
+    assert rig.house.calls == ["read_settings", "read_settings", "write", "read_settings"]
+
+
+# --- changes cut off by the end of the service -------------------------------------
+
+async def start(rig):
+    stop = asyncio.Event()
+    stop.set()
+    await rig.svc.run(stop)
+
+
+async def test_a_change_cut_off_is_reported_once_at_the_next_start(rig):
+    rig.store.add_change(WALL0, *LOGGED, "started", "")
+    rig.store.add_change(WALL0, "gone", "k", "1", "2", "started", "")
+    rig.store.add_change(WALL0, *LOGGED, "confirmed", "fine")
+    await start(rig)
+    ended = "the service ended before the result was known"
+    assert [(c["target"], c["old"], c["new"], c["result"], c["detail"])
+            for c in rig.store.changes()] == [
+        ("house", "14.6 V", "14.4 V", "confirmed", "fine"),
+        ("gone", "1", "2", "unverified", ended),
+        ("house", "14.6 V", "14.4 V", "unverified", ended)]
+    events = sorted(rig.announced(), key=lambda e: e["device"], reverse=True)
+    assert [(e["device"], e["tier"], e["kind"]) for e in events] == [
+        ("house", "warning", "note"), ("gone", "warning", "note")]
+    assert "house: Charge voltage limit: 14.6 V -> 14.4 V" in events[0]["message"]
+    assert "not known whether it took effect" in events[0]["message"]
+    assert "gone: k: 1 -> 2" in events[1]["message"]
+    rig.build()
+    await start(rig)
+    assert len(rig.announced()) == 2
+
+
+@pytest.mark.parametrize("name", ["unfinished_changes", "finish_change"])
+async def test_a_failure_to_report_does_not_stop_the_start(rig, monkeypatch, name):
+    rig.store.add_change(WALL0, *LOGGED, "started", "")
+    with monkeypatch.context() as m:
+        m.setattr(rig.store, name, broken)
+        await start(rig)
+    assert rig.svc._tasks and rig.announced() == []  # not said before it is marked
+    rig.build()
+    await start(rig)
+    assert len(rig.announced()) == 1
+
+
+async def test_one_row_that_cannot_be_marked_does_not_hide_the_others(rig, monkeypatch):
+    bad = rig.store.add_change(WALL0, *LOGGED, "started", "")
+    rig.store.add_change(WALL0, "dcdc", "boost_voltage", "14.2 V", "14.0 V", "started", "")
+    real = rig.store.finish_change
+
+    def finish(row_id, *args):
+        if row_id == bad:
+            raise sqlite3.OperationalError("disk I/O error")
+        real(row_id, *args)
+
+    monkeypatch.setattr(rig.store, "finish_change", finish)
+    await start(rig)
+    assert [e["device"] for e in rig.announced()] == ["dcdc"]

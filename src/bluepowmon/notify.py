@@ -23,10 +23,12 @@ HTTP_TIMEOUT_S = 10
 # On a whole send. httpx's limit is per read or write, so a server that answers in
 # drips could otherwise hold it up for ever.
 SEND_LIMIT_S = 30
+ROUND_MAX = 50  # events per flush, so that a long queue does not hold up the rest of a round
 # ntfy answers these when the request itself is wrong; retrying cannot help.
 PERMANENT_STATUS = frozenset({400, 401, 403, 404, 413})
 
 _PRIORITY = {Tier.URGENT: "5", Tier.WARNING: "3"}
+_ORDER = {Tier.URGENT: 0, Tier.WARNING: 1, Tier.INFO: 2}
 _TAGS = {Tier.URGENT: "rotating_light", Tier.WARNING: "warning"}
 
 
@@ -126,6 +128,7 @@ class Dispatcher:
         self.last_drop_at: float | None = None
         # row id -> names of notifiers that already accepted it (memory only)
         self._sent: dict[int, set[str]] = {}
+        self._added = False  # rows were added since _pending() last looked
 
     async def _send_one(self, n: Notifier, event: AlertEvent) -> bool:
         """One notifier's attempt. A permanent rejection counts as accepted
@@ -152,6 +155,7 @@ class Dispatcher:
     def enqueue(self, events: list[AlertEvent]) -> None:
         for e in events:
             self._store.outbox_add(_to_json(e))
+            self._added = True
 
     async def send_now(self, event: AlertEvent) -> bool:
         """Send to every notifier without touching the store (for when the
@@ -162,16 +166,39 @@ class Dispatcher:
             ok = ok and accepted
         return ok
 
-    async def flush(self) -> int:
-        """Deliver pending rows oldest first; stop at the first failure."""
-        delivered = 0
+    def _pending(self) -> list[tuple[int, AlertEvent]]:
+        """The queue in reverse: the last one is to be sent next. Urgent goes before
+        warning before info, and oldest first within a tier. The events of one alert keep
+        their order: if its tier rose, the older ones go along with the urgent one."""
+        self._added = False
+        events = []
         for row_id, text in self._store.outbox_pending():
             try:
-                event = _from_json(text)
+                events.append((row_id, _from_json(text)))
             except (ValueError, KeyError, TypeError) as exc:
                 log.error("dropping malformed outbox row %d: %r", row_id, exc)
                 self._done(row_id)
-                continue
+        first: dict[tuple[str, str], int] = {}  # by alert: the best place of this or a later row
+        ranked = []
+        for row_id, event in reversed(events):
+            alert = event.device, event.key
+            first[alert] = min(_ORDER[event.tier], first.get(alert, _ORDER[event.tier]))
+            ranked.append((first[alert], row_id, event))
+        ranked.sort(key=lambda r: r[:2], reverse=True)
+        return [(row_id, event) for _, row_id, event in ranked]
+
+    async def flush(self) -> int:
+        """Deliver up to ROUND_MAX pending events, most urgent first; stop at the first
+        failure. The next flush starts again with the most urgent, so a refused lower one
+        does not hold it up."""
+        delivered = 0
+        queue = self._pending()
+        while delivered < ROUND_MAX:
+            if self._added:  # during the last send: it may be more urgent than the rest
+                queue = self._pending()
+            if not queue:
+                break
+            row_id, event = queue.pop()
             age = self._wall() - event.wall
             if age > LATE_AFTER_S:
                 if event.kind == "repeat":

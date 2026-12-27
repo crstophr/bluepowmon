@@ -106,7 +106,7 @@ def test_outbox(store):
     b = store.outbox_add("two")
     c = store.outbox_add("three")
     assert store.outbox_pending() == [(a, "one"), (b, "two"), (c, "three")]
-    assert store.outbox_pending(limit=2) == [(a, "one"), (b, "two")]
+    assert store.outbox_pending()[:2] == [(a, "one"), (b, "two")]
     store.outbox_done(a)
     assert store.outbox_pending() == [(b, "two"), (c, "three")]
 
@@ -762,3 +762,14 @@ def test_add_change_restores_normal_sync_when_the_insert_fails(tmp_path):
         assert s.changes() == []
     finally:
         s.close()
+
+
+def test_changes_without_an_outcome(store):
+    first = store.add_change(10.0, "house", "k", "1", "2", "started", "")
+    store.add_change(20.0, "service", "k", "1", "2", "applied", "")
+    second = store.add_change(5.0, "dcdc", "j", "3", "4", "started", "")
+    assert store.unfinished_changes() == [
+        (first, {"target": "house", "key": "k", "old": "1", "new": "2"}),
+        (second, {"target": "dcdc", "key": "j", "old": "3", "new": "4"})]
+    store.finish_change(first, "1", "unverified", "")
+    assert [row_id for row_id, _ in store.unfinished_changes()] == [second]
