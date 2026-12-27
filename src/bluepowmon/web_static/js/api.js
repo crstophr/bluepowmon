@@ -4,6 +4,7 @@ import { recall, remember } from "./storage.js";
 const POLL_MS = 5000;
 const POLL_TIMEOUT_MS = 5000;
 const TIMEOUT_MS = 60000; // for a long history on a small Pi
+const REFRESH_TIMEOUT_MS = 120000; // the service waits up to 100 s for the device
 const LOST_AFTER = 3; // failures in a row
 const MAX_OTHERS = 3; // requests at once beside the poll; the service has few connections
 
@@ -118,7 +119,9 @@ export function connect(changed) {
         catalogue = await send("/api/catalogue", options);
       }
       failures = 0;
-      set({ catalogue, status, askedAt: began, lost: null });
+      // refresh() may have brought a later one meanwhile
+      set(began < state.askedAt ? { catalogue, lost: null }
+        : { catalogue, status, askedAt: began, lost: null });
     } catch (error) {
       if (error.status !== 401 && visible()) { // a hidden page may have had no network
         failures += 1;
@@ -135,6 +138,15 @@ export function connect(changed) {
   poll();
 
   return {
+    /** Has the service read a device now, or throws a RequestError. */
+    async refresh(device) {
+      await request(`/api/devices/${encodeURIComponent(device)}/refresh`,
+        { method: "POST", timeout: REFRESH_TIMEOUT_MS });
+      // That answer has the status too, but its age is unknown if the page slept
+      const askedAt = Date.now();
+      const status = await request("/api/status", { timeout: POLL_TIMEOUT_MS });
+      if (askedAt >= state.askedAt) set({ status, askedAt, lost: null });
+    },
     useToken(text) {
       // a header cannot hold anything else, and no token of the service does
       if (!/^[!-~]+$/.test(text)) return set({ token: "refused" });

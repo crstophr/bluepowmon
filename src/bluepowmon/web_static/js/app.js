@@ -3,6 +3,7 @@ import {
   html, render, useEffect, useErrorBoundary, useRef, useState,
 } from "../vendor/htm-preact.module.js";
 import { connect } from "./api.js";
+import { Devices } from "./device.js";
 import { localTime } from "./format.js";
 import { Overview } from "./overview.js";
 
@@ -10,10 +11,10 @@ const Later = () => html`<p class="notice">This screen is coming in a later step
 
 // Every screen registers here: its hash is #/<id>, and what follows the id in the hash
 // is its `path`. A screen gets that and the state of connect() in api.js, in which
-// catalogue and status are there. `wide`: in the menu of a wide window only.
+// catalogue and status are there, and refresh(device) from there. `wide`: in the menu of a wide window only.
 const SCREENS = [
   { id: "overview", title: "Overview", view: Overview, icon: "M4 13h6V4H4zM14 9h6V4h-6zM4 20h6v-3H4zM14 20h6v-7h-6z" },
-  { id: "devices", title: "Devices", view: Later, icon: "M3 7h16v10H3zM22 10v4M7 10v4M11 10v4" },
+  { id: "devices", title: "Devices", view: Devices, icon: "M3 7h16v10H3zM22 10v4M7 10v4M11 10v4" },
   { id: "history", title: "History", view: Later, icon: "M3 3v18h18M7 15l4-5 4 3 5-7" },
   { id: "events", title: "Events", view: Later, wide: true, icon: "M6 17V11a6 6 0 0 1 12 0v6l2 1H4zM10 21h4" },
   { id: "settings", title: "Settings", view: Later, icon: "M4 7h9M19 7h1M4 17h1M11 17h9M13 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M5 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0" },
@@ -46,7 +47,8 @@ function App() {
       <div role="status">${state?.lost && html`<${Lost} state=${state} />`}</div>
       <h1>${screen.title}</h1>
       ${state?.status
-        ? html`<${Screen} key=${screen.id} view=${screen.view} path=${path} ...${state} />`
+        ? html`<${Screen} key=${screen.id} view=${screen.view} path=${path} ...${state}
+            refresh=${(name) => connection.current.refresh(name)} />`
         : html`<p class="notice">Loading…</p>`}
     </main>`;
 }

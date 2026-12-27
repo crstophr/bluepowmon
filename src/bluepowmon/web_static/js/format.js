@@ -4,14 +4,15 @@ import { recall } from "./storage.js";
 const DECIMALS = { "%": 0, W: 0, Wh: 0, A: 1, Ah: 1, C: 1, V: 2 };
 const SIGNED = new Set(["A", "W"]); // positive is into the battery
 
-/** A value of a field as [text, unit]. A state without a name is shown as it is. */
-export function fieldParts(field, value) {
+/** A value of a field as [text, unit]. A state without a name is shown as it is.
+ *  `fine` here and below: with the decimals that values to be compared need. */
+export function fieldParts(field, value, fine) {
   const state = field.states.find((s) => s.value === value);
-  return state ? [state.name, ""] : parts(value, field.unit);
+  return state ? [state.name, ""] : parts(value, field.unit, fine);
 }
 
 /** A value in a unit as [text, unit]. */
-export function parts(value, unit = "") {
+export function parts(value, unit = "", fine = false) {
   if (value === null || value === undefined) return ["–", ""];
   if (typeof value === "boolean") return [value ? "on" : "off", ""];
   if (typeof value !== "number") return [String(value), unit];
@@ -19,12 +20,21 @@ export function parts(value, unit = "") {
     const fahrenheit = recall("temperature") === "F";
     return [number(fahrenheit ? value * 1.8 + 32 : value, 1), fahrenheit ? "°F" : "°C"];
   }
-  const text = number(value, DECIMALS[unit] ?? 3, unit in DECIMALS && unit !== "Ah");
+  const decimals = fine && unit === "V" ? 3 : DECIMALS[unit] ?? 3;
+  const text = number(value, decimals, unit in DECIMALS && unit !== "Ah");
   return [SIGNED.has(unit) && sign(value, unit) > 0 ? `+${text}` : text, unit];
 }
 
-export function show(value, unit) {
-  return parts(value, unit).join(" ").trim();
+export function show(value, unit, fine) {
+  return parts(value, unit, fine).join(" ").trim();
+}
+
+/** How far apart two values are. Not the same as showing a value: 1 °C more is 1.8 °F
+ *  more, and there is no direction. */
+export function difference(low, high, unit) {
+  const [, shown] = parts(0, unit);
+  const apart = (high - low) * (shown === "°F" ? 1.8 : 1);
+  return `${number(apart, unit === "C" ? 1 : 3)} ${shown}`.trim();
 }
 
 /** 1, 0 or -1; 0 also for what would be shown as zero. */
