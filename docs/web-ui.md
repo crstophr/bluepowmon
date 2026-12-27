@@ -16,13 +16,13 @@ If a token is set, the page asks for it: it is the `token` under `[server]` in t
 
 | Screen | Shows |
 |---|---|
-| Overview | Active alerts, and a card for each battery with its chargers: charge, voltage, current, power, temperature, a line of the last 24 hours, roughly how long until full or empty, and the storage or travel switch |
+| Overview | Active alerts, and a card for each battery with its chargers (a charger linked to no battery has its own): charge, voltage, current, power, temperature, a line of the last 24 hours, roughly how long until full or empty, and the storage or travel switch |
 | Devices | For each device: **Live** (every value it captures), **Charts**, **Settings** and **Events** |
 | History | Up to 8 values of any devices on one chart, over 1 h to all of it. Drag or pinch to zoom |
 | Events | Alerts, notes and changes, newest first. On a narrow screen it is not in the menu: tap an alert, or open a device's Events and follow "Events of everything" |
 | Settings | Options of the service, a link to the settings of each device, the unit for temperatures and the remembered token |
 
-The page asks for the latest state every 5 seconds while it is visible. "Read now", under a device's Live, reads that device at once.
+The page asks for the latest state every 5 seconds while it is visible. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
 Where older readings have been reduced to hourly summaries (`keep_days`), some values are missing before that time and the chart says so. A long time range can take a while to load on a Pi.
 
@@ -69,7 +69,7 @@ token = "<token>"
 
 In all cases, requests are refused unless the address is an IP address or a local name (without dots, or ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`), so that web pages you visit cannot use it. Add other names to `allowed_hosts` under `[server]`.
 
-The browser remembers the token in its local storage. "Forget token" under Settings removes it from that browser. To lock out a browser you no longer have, change the token in the config.
+The browser remembers the token in its local storage. "Forget token" under Settings removes it from that browser. To lock out a browser you no longer have, change the token in the config and restart the service.
 
 **Never forward the port to the internet**, with or without a token. The connection is not encrypted. To reach the Pi from outside your network, use a VPN such as Tailscale.
 
@@ -95,7 +95,7 @@ Then open `http://127.0.0.1:8765/`. The demo has two made-up batteries (`house`,
 | `--port <port>` | Listen on another port |
 | `--offline <device>` | That device stops answering after 30 seconds |
 | `--proposal-ttl <seconds>` | How long a proposed change can be applied |
-| `--read-only <battery>` | Settings of that battery cannot be changed |
+| `--read-only <battery>` | The settings in that battery itself cannot be changed. The options of the service on the same screen still can, except `charging` |
 
 ## Not tested yet
 

@@ -103,7 +103,7 @@ The value shown is the stored one times `scale` (1 unless given), for a number s
 
 The [web page](web-ui.md) is built from what the driver declares (its fields and settings), so a new device needs no change to its JavaScript. What it makes of the declarations:
 
-- On a battery's Overview card, the first `overview` field with unit `%` is shown large, and the sign of the first one with unit `A` says whether it is charging or discharging.
+- On a battery's Overview card, the first `overview` field with unit `%` is shown large, and the sign of the first `overview` field with unit `A` says whether it is charging or discharging.
 - Numeric fields of one group and unit whose keys differ only in a number at the end (`cell_1`, `cell_2`) are shown as bars with their spread.
 - A value with unit `C` is shown in Fahrenheit if the user chooses that.
 
