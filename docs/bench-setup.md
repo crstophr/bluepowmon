@@ -2,7 +2,7 @@
 
 How to put bluepowmon on a Raspberry Pi for the first bench run. The bench run is the acceptance test described in section 12 of the design spec (`docs/superpowers/specs/2026-12-20-bluepowmon-design.md`). The commands assume a Debian-based Raspberry Pi OS and a user with `sudo`.
 
-Keep `allow_writes = false` in the config for the first runs. With it false the service logs what it would send and writes nothing to the battery.
+Keep `allow_writes = false` in the config for the first runs. With it false the service logs what it would send and writes nothing to any device.
 
 ## 1. Hardware
 
@@ -50,7 +50,7 @@ uv python install 3.11
 uv sync --no-dev --python 3.11
 ```
 
-`--no-dev` leaves out the test and lint tools. On a 32-bit Pi 2 check that the dependencies install; if one does not have a wheel for the platform, note it under Results.
+`--no-dev` leaves out the test and lint tools. On a 32-bit Pi 2 install `cffi` first, as described in [mcp.md](mcp.md#installing-on-a-32-bit-pi). If another dependency does not have a wheel for the platform, note it under Results.
 
 ## 4. Service user
 
@@ -71,7 +71,9 @@ sudo chmod 640 /etc/bluepowmon/config.toml
 sudo nano /etc/bluepowmon/config.toml
 ```
 
-Set the battery and charger addresses. The file may later hold the ntfy topic and access token, so it must be readable only by root and the service user (mode 640 as above). Leave `allow_writes = false`. Find the addresses with `bluetoothctl scan on` while the phone apps are closed.
+Set the battery and charger addresses. The file may hold the ntfy topic and the access tokens, so it must be readable only by root and the service user (mode 640 as above). Leave `allow_writes = false`. Find the addresses with `bluetoothctl scan on` while the phone apps are closed.
+
+The service opens port 8765 for MCP, without a password by default. Set `token` under `[server]` now, or `enabled = false` under `[mcp]`. The example file explains both, and [mcp.md](mcp.md) has the details.
 
 A config error stops the service with exit status 78, and the unit does not restart it. Read the journal for the reason.
 
@@ -94,7 +96,7 @@ sudo systemctl enable --now bluepowmon
 journalctl -u bluepowmon -f
 ```
 
-The unit is `Type=notify` with a watchdog (`WatchdogSec=510`). The service reports ready after its first poll and pings the watchdog after each poll. `TimeoutStartSec=390` covers the first poll, and `TimeoutStopSec=600` lets a poll in progress finish and the shutdown "charge on" attempt complete. The timings are checked in `tests/test_deploy.py`.
+The unit is `Type=notify` with a watchdog (`WatchdogSec=510`). The service reports ready once every device has been polled, and pings the watchdog every 30 s while polling works. `TimeoutStartSec=390` and `TimeoutStopSec=600` limit starting and stopping; the service asks for more time while it is making progress. The timings are checked in `tests/test_deploy.py`.
 
 ## 8. Hardware watchdog
 
@@ -114,7 +116,8 @@ Open items, not yet done:
 - Current sign. The battery driver multiplies the library's current by `CURRENT_SIGN` (1). Confirm that charging current reads positive and discharge negative, by watching a snapshot while a charger runs and while a load is on. If the sign is reversed, change the constant and its tests.
 - Charger live fields. The charge current, alternator, solar, charging state and fault fields of the charger are unverified (see `docs/protocols.md`). Check them with the charger connected to a source.
 - Dry run. Run the service with `allow_writes = false` for a day and read the journal for the commands it says it would send.
-- Writes. Only after the checks above, and with the cold rule in mind, set `allow_writes = true` for the supervised part of the 48-hour run.
+- Writes. Only after the checks above, and with the cold rule in mind, set `allow_writes = true` for the supervised part of the 48-hour run. This also allows changes to device settings through MCP, so set a token first.
+- MCP. Not yet tried on the Pi or with real devices. Connect a client, compare `get_status` with the phone apps, then change one harmless setting, such as the battery's charge current limit from 210 to 209 A, and change it back.
 
 The acceptance run itself (48 hours, phone app connecting in between, adapter unplugged and replugged, network dropped and restored, and a test charge band set close to the current charge level) is described in the design spec.
 

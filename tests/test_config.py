@@ -1,3 +1,4 @@
+import tomllib
 from dataclasses import fields, replace
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from bluepowmon.config import (
     load_config,
     validate_config,
 )
+from bluepowmon.drivers.registry import DEFAULT_DRIVER
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.toml"
 
@@ -48,6 +50,20 @@ def test_example_config_loads():
     assert cfg.notify.deadman_fail_after_s == 3600
     assert cfg.notify.deadman_fail_suffix == "/fail"
     assert cfg.keep_days == 90
+
+
+def test_example_config_shows_the_defaults():
+    cfg = load_config(EXAMPLE)
+    raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
+    for name, cls in (("control", ControlConfig), ("poll", PollConfig),
+                      ("notify", NotifyConfig), ("mcp", McpConfig), ("server", ServerConfig)):
+        assert getattr(cfg, name) == cls()
+        assert set(raw[name]) == {f.name for f in fields(cls)}  # none left out
+    assert cfg.alerts == {}
+    assert (cfg.db_path, cfg.keep_days) == (Config.db_path, Config.keep_days)
+    for d in cfg.devices:
+        assert d.config == type(d.config)(address=d.config.address, driver=DEFAULT_DRIVER[d.kind])
+        assert set(raw[d.name]) == {f.name for f in fields(d.config)}
 
 
 def test_deadman_fail_after_equal_to_interval_is_accepted(tmp_path):

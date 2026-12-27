@@ -6,7 +6,7 @@ Addresses in this document are placeholders: `AA:BB:CC:DD:EE:01` for the battery
 
 ## What the service writes
 
-The service writes exactly two frames to the battery, the Charge MOS off and Charge MOS on frames in section 1.4. It never writes anything to the charger. Every other write in this document (battery settings, charger settings, clock set, firmware update) was seen in the phone apps' traffic and is recorded for reference only. None of it is implemented in the service. The complete list of settings, with captured frames, is in [app-commands.md](app-commands.md).
+On its own, the service writes exactly two frames, to the battery: Charge MOS off and Charge MOS on (section 1.4). When a client asks for it through MCP and `allow_writes` is true, it also writes the battery and charger settings listed in [mcp.md](mcp.md#device-settings). Their frames are built as captured from the phone apps. Sending them from the service has been tested with simulated devices only. Every other write in this document (clock set, firmware update, restart, factory reset and so on) is recorded for reference and is not implemented. The complete list of settings, with captured frames, is in [app-commands.md](app-commands.md).
 
 Three charger registers have been written from the bench Pi with one-off scripts in `spike/`, each echoed and read back: the boost voltage (`0xE008`, 2026-12-25), and for a test on 2026-12-26 the charge current limit (`0xE001`) and the low solar current shutdown (`0xE038`), both put back.
 
@@ -92,7 +92,7 @@ The third status register in DP 141 carries the MOS state:
 
 Both on reads `0x06`. Turning Charge MOS off in the phone app changed it to `0x04`; turning it back on restored `0x06`. This confirms the charge bit. The discharge bit was confirmed on 2026-12-26: turning Discharge MOS off in the app changed the register to `0x02`, and back on restored `0x06`. Turning Charge MOS off set no protection or warning flag, left the battery mode unchanged, and Bluetooth kept working. The byte after this register (reserved in the library) read `0x29` in both states.
 
-The two frames the service writes, both with function `0x06`, DP 130 (`0x82`), payload length 1, payload `0x00` (off) or `0x01` (on):
+The two frames the service writes on its own, both with function `0x06`, DP 130 (`0x82`), payload length 1, payload `0x00` (off) or `0x01` (on):
 
 ```
 Charge MOS off: 1e 00 01 06 00 82 00 01 00 1e b2 0d
@@ -111,11 +111,11 @@ Observed behaviour, from the phone app and from a PC sending the same frames to 
 - After the on frame, it changed back from 4 to 6 immediately.
 - One send is enough. The phone app sends each write twice about 0.4 s apart; the second is not needed.
 - The acknowledgement is the same for on and off, so it does not say which state was applied. The service confirms by reading DP 141 afterwards.
-- The discharge MOS has its own data point, 131. Captured 2026-12-26 (frames in [app-commands.md](app-commands.md)); not used by the service. Switching it off cuts power to everything on the battery, including the charger and its Bluetooth module.
+- The discharge MOS has its own data point, 131. Captured 2026-12-26 (frames in [app-commands.md](app-commands.md)). The service switches it only on request through MCP. Switching it off cuts power to everything on the battery, including the charger and its Bluetooth module.
 
 The service never re-sends a command that has been acknowledged.
 
-### 1.5 Sleep Timeout (documented, not implemented)
+### 1.5 Sleep Timeout
 
 The app has a Sleep Timeout setting (30 minutes on the unit tested). It is written to DP `0x38` (56), payload length 2, the value in minutes, big-endian:
 
@@ -124,7 +124,7 @@ The app has a Sleep Timeout setting (30 minutes on the unit tested). It is writt
 30 min: 1e 00 01 06 00 38 00 02 00 1e a6 37 0d
 ```
 
-What the timeout does to Bluetooth when the battery is idle is not established. A passive watch of the advertisements was started to find out; no result is recorded here. The service does not write this setting.
+What the timeout does to Bluetooth when the battery is idle is not established. A passive watch of the advertisements was started to find out; no result is recorded here. The service writes this setting only on request through MCP.
 
 ### 1.5a Full charge (bench, 2026-12-21)
 
@@ -221,9 +221,9 @@ Located from the app's code on 2026-12-26 ([app-commands.md](app-commands.md)): 
 
 `0xE01B` can change by itself. In the 2026-12-20 capture (before the charger's firmware update) it read 0 after the battery type went from Gel back to Lithium, and 1 again after the boost voltage was written. Read it back after any battery type or voltage write. On 2026-12-26 (firmware 1.2.3) it read 0 in every other battery type and 1 again in Lithium.
 
-### 2.5 Setting writes (documented, not implemented)
+### 2.5 Setting writes
 
-The service never writes to the charger. For reference, the phone app used function 06 (write single register; the device echoes the frame) and one function 16 (`0x10`):
+The service writes to the charger only on request through MCP, with function 06, and never sets its clock. The phone app used function 06 (write single register; the device echoes the frame) and one function 16 (`0x10`):
 
 | Setting | Register | Frame (device address `0x60`) |
 |---|---|---|
@@ -258,7 +258,7 @@ Every poll: every battery value and status bit (the `battery` table, with the fu
 
 Once a day (and an hour after a failed attempt): a settings snapshot of each device into `device_settings` (`ts`, `device`, `address`, `raw` hex; the address is the data point for the battery and the start register for the charger). The battery rows are DP 1, 30, 50, 70 and 146 (DP 140 and 141 are kept raw in the `details` column every poll); the charger rows are the five blocks in 2.4. Rows are kept and never pruned (about ten a day). A failed settings read never blocks control or alerts. When a watched setting differs from the previous snapshot the service raises an INFO `settings_changed` note. Watched: battery DP 1 and 70, charger `0x000C`, `0x0014`, `0xE001` (without its clock) and `0xE034`. Battery DP 50 is stored but not watched.
 
-Read-only throughout: battery function `0x03` and charger Modbus function 03, and only data points and registers the phone apps were seen reading. Serial numbers and identity strings go into the local database and the owner's terminal only.
+Recording only reads: battery function `0x03` and charger Modbus function 03, and only data points and registers the phone apps were seen reading. Serial numbers and identity strings go into the local database and the owner's terminal only.
 
 ## 4. Where the original observations and the code differ
 

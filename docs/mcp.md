@@ -1,0 +1,270 @@
+# Control through an LLM (MCP)
+
+bluepowmon contains an MCP server. MCP is the protocol that lets an LLM program such as Claude Code use tools. Through it you can ask about your batteries and chargers in plain language, and change their settings.
+
+It is on by default, on port 8765, without a password. Read [Security](#security) before you put the Pi on a network that other people use.
+
+**Tested so far:** with simulated devices, and with messages recorded from the phone apps. It has not yet changed a setting on a real battery or charger, and it has not yet run on the Pi. Keep the phone apps at hand, and start with a harmless change, such as the battery's charge current limit from 210 to 209 A.
+
+## What it can do
+
+- Show the latest values, active alerts, and why charging is on or off at the moment.
+- Show history, past alerts and the settings of each device.
+- Change how the service works: storage or travel mode, the charge band, alert limits, the time between polls.
+- Change settings of the batteries and chargers themselves, but only with `allow_writes = true` in the config file.
+
+It cannot reset a device to factory settings, restart or calibrate it, change passwords or short-circuit settings, clear the charger's history or update firmware. There are no tools for these. It also cannot change `allow_writes`, device addresses, notification settings, or its own network settings.
+
+## Connecting
+
+The address is `http://<pi>:8765/mcp`, where `<pi>` is the Pi's IP address or its name in your network, such as `raspberrypi.local`. The computer must be on the same network as the Pi, or connected to it by a VPN such as Tailscale.
+
+### Claude Code
+
+Without a token:
+
+```
+claude mcp add --scope user --transport http bluepowmon http://<pi>:8765/mcp
+```
+
+With a token:
+
+```
+claude mcp add --scope user --transport http bluepowmon http://<pi>:8765/mcp --header "Authorization: Bearer <token>"
+```
+
+`--scope user` makes it available in every folder. Without it, only the folder you run the command in has it. The token is saved in Claude Code's own config file on that computer.
+
+`claude mcp list` shows whether the connection works, and so does `/mcp` inside Claude Code. To change the address or token, run `claude mcp remove bluepowmon` and add it again.
+
+### Other programs
+
+Any MCP client that runs on your own computer and supports "Streamable HTTP" should work. Give it the address above. If you set a token, also give it the header `Authorization` with the value `Bearer <token>`.
+
+### Claude's web and phone apps
+
+These cannot connect. Their custom connectors are contacted from Anthropic's servers, not from your device, so they need a public HTTPS address. The same goes for custom connectors in Claude Desktop. Do not forward the port to make this work: see [Security](#security).
+
+## How a change is made
+
+Every change takes two steps.
+
+1. The LLM proposes the change. The service checks it and returns the old value, the new value and any warnings. Nothing has changed yet.
+2. The LLM shows you this and asks. After your yes it applies the change.
+
+A proposal works once, for 10 minutes. For example:
+
+> **You:** Lower the charger's boost voltage to 14.0 V.
+>
+> **LLM:** This would change the boost voltage of `charger` from 14.2 V to 14.0 V. Warning: with battery type lithium the charger moves other voltages along with it: over voltage protection, equalization, float and boost return. Shall I do it?
+>
+> **You:** Yes.
+>
+> **LLM:** Done. The charger now reads 14.0 V. Float voltage, equalization voltage and over voltage protection moved from 14.2 V to 14.0 V with it.
+
+The service tells the LLM to ask you, but it cannot check that it did. If your client can ask for permission before it uses a tool, leave that on for `apply_change`.
+
+When a device setting is applied, the service reads the present value first and stops if it is no longer the one in the proposal. It writes once, waits 3 seconds and reads the value back:
+
+| Result | Meaning |
+|---|---|
+| `confirmed` | The device reads back the new value |
+| `not_changed` | The device reads back another value, given as `actual` |
+| `unverified` | The change was sent, but the value could not be read back or is not clear. Look in the phone app |
+| `refused` | Nothing was sent. The reason is given |
+
+A changed option gives `applied`.
+
+Each applied change is written to the [change log](#change-log) and sent as a warning, so it reaches your phone if you have set up ntfy.
+
+## Tools
+
+You do not need to know these to use the server.
+
+| Tool | Does |
+|---|---|
+| `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed |
+| `refresh` | Reads one device now, then returns the status. Can take a minute or more |
+| `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. After `keep_days` only some values are left, one point an hour |
+| `get_events` | Past alerts and notes. They are kept for `keep_days` |
+| `get_device_settings` | The settings of one device, from the last daily copy or read now |
+| `get_options` | The options of the service, their values, and where each value comes from |
+| `propose_change` | Step 1 of a change |
+| `apply_change` | Step 2 of a change |
+| `get_changes` | The change log |
+
+## Device settings
+
+These need `allow_writes = true`. For a battery the value in its own `control` section counts, or else the one in `[control]`. For chargers only the one in `[control]` counts.
+
+`allow_writes` is the same switch that allows charge control. If it is already `true`, the settings below can be changed as soon as MCP is on.
+
+The service checks every value, both when it is proposed and when it is applied. Values outside the range are refused.
+
+### WattCycle battery
+
+The ranges end at the factory value on the dangerous side, so protection can be made stricter but not looser.
+
+| Key | Range | Notes |
+|---|---|---|
+| `charge_voltage_limit` | 13.8 to 14.6 V, steps of 0.1 | |
+| `charge_current_limit` | 10 to 210 A | |
+| `discharge_current_limit` | 10 to 210 A | **Can cut the power.** Not below the present discharge current |
+| `discharge_cutoff_voltage` | 10.0 to 12.0 V, steps of 0.1 | **Can cut the power.** Must be below its recover value |
+| `charge_high_temp` | 40 to 55 C | Must be above its recover value |
+| `charge_low_temp` | 0 to 10 C | Must be at or below its recover value, and at most 10 C under it |
+| `discharge_high_temp` | 45 to 60 C | **Can cut the power.** Must be above its recover value |
+| `discharge_low_temp` | -20 to 5 C | **Can cut the power.** Must be at or below its recover value |
+| `sleep_timeout` | 5 to 60 min | |
+| `parallel_mode` | on, off | Writes several protection voltages, and resets the charge voltage limit to 14.6 V |
+| `discharge` | on, off | **Off cuts the power** |
+
+A recover value is the one at which the battery switches on again after a limit has stopped it. Recover values cannot be changed here.
+
+**Cutting the power** means that everything on the battery goes dark, including the charger and possibly the Pi. After `discharge` off only the phone app can switch it on again. The same may be true after the current limit has tripped. After a voltage or temperature limit has tripped, the power returns at the recover value. If the Pi loses its power, the LLM never gets an answer.
+
+If the latest measurement is already past a new limit, the proposal says that charging or discharging can stop at once. If there is no measurement from the last 3 minutes, it says that this is not known.
+
+There is no setting that switches charging. Use the option `charging` below. The service carries it out and keeps its cold rule: a battery that is too cold is not charged.
+
+### Renogy charger
+
+Some settings can be changed only while the charger is set to a certain battery type.
+
+| Key | Range | Battery type |
+|---|---|---|
+| `max_charging_current` | 10, 20 or 30 A | any |
+| `battery_type` | lithium, user | any |
+| `boost_voltage` | 12.0 to 14.6 V, steps of 0.1 | lithium, user |
+| `lithium_activation` | on, off | lithium |
+| `low_solar_cutoff` | 0 to 10 A, 0 = off | any |
+| `over_voltage_protection` | 14.0 to 16.0 V, steps of 0.1 | user |
+| `equalization_voltage` | 12.0 to 14.6 V, steps of 0.1 | user |
+| `float_voltage` | 12.0 to 14.6 V, steps of 0.1 | user |
+| `low_voltage_recover` | 10.0 to 13.5 V, steps of 0.1 | user |
+| `low_voltage_warning` | 10.0 to 13.5 V, steps of 0.1 | user |
+| `low_voltage_disconnect` | 10.0 to 13.5 V, steps of 0.1 | user |
+| `equalization_duration` | 10 to 180 min, steps of 10 | user |
+| `boost_duration` | 10 to 180 min, steps of 10 | user |
+| `equalization_interval` | 1 to 30 days | user |
+
+- **Battery type `user` loads the charger's own presets, including 14.8 V equalization. That is above the battery's limit of 14.6 V.** Check the voltages right after the change.
+- With type lithium, a new boost voltage moves other voltages with it. The result lists what moved.
+- With type user, these must stay in order: over voltage protection above equalization, equalization at or above boost, boost at or above float; and recover above warning above disconnect.
+
+## Options
+
+Options belong to bluepowmon, not to a device. They do not need `allow_writes`, except for `charging`.
+
+| Belongs to | Option | Values |
+|---|---|---|
+| `service` | `poll_interval_s` | 5 to 110 s |
+| `service` | `urgent_repeat_s` | 60 s or more |
+| each battery | `mode` | storage, travel |
+| each battery | `charging` | auto, on, off |
+| each battery | `low_soc`, `high_soc` | 0 to 100 %, low below high |
+| each battery | `calibration_days` | 0 or more, 0 = never |
+| each battery | `calibration_max_hours` | 0 or more, 0 = no limit |
+| each battery | `shore_power_in_storage` | on, off |
+| each battery and charger | `alert.<name>` | A limit for one of its alerts, such as `alert.soc_low` |
+
+The battery options other than alert limits exist only if its driver can switch charging. The WattCycle driver can. [config.example.toml](../config.example.toml) explains those that are also in the config file.
+
+An alert limit that would cross its own clear value is refused, because the alert would come and go all the time. The message says which of the two to change first.
+
+### The `charging` option
+
+- `auto` follows the mode. This is the normal value.
+- `on` charges in storage mode as in travel mode.
+- `off` stops charging in either mode. A forgotten `off` ends by itself: when the charge falls to `low_soc` or 20%, whichever is higher, the option returns to `auto` and you get a warning. If a load draws a lot of current, charging can come on before that (`discharge_guard_a`). Stopping the service also switches charging back on if the battery is warm enough.
+
+It needs `allow_writes = true`.
+
+### Options and the config file
+
+The service never writes to your config file. A changed option is stored in the database as an override. It wins over the config file and is still there after a restart.
+
+So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
+
+If you edit the config file so that an override no longer fits, the service ignores the override and logs a warning.
+
+## Change log
+
+`get_changes` lists the changes made through MCP: time, device, setting, old and new value, result, and what was read back. The log is kept for good.
+
+A device change is written to the log before anything is sent, because the change could cut the Pi's power. An entry that still says `started` was interrupted, and its outcome is not known.
+
+## Security
+
+**Without a token, everyone who can reach the port can use every tool.** That includes any phone, laptop or other device on the same Wi-Fi. They can read your data and change the options, including the charge band and the alert limits. With `allow_writes = true` they can also change battery and charger settings, and cut the battery's output.
+
+**The confirmation in chat does not protect against this.** It is up to the program that connects. Another program can propose and apply without asking anyone.
+
+To set a token:
+
+1. Make one: `openssl rand -hex 32`
+2. Put it in the config file:
+
+   ```toml
+   [server]
+   token = "<token>"
+   ```
+
+3. Restart the service: `sudo systemctl restart bluepowmon`
+4. Add the token to your client, as shown under [Connecting](#connecting).
+
+A token has at least 16 characters, without spaces. Keep the config file readable only by root and the service user, as in [bench-setup.md](bench-setup.md#5-config).
+
+- **Never forward the port to the internet**, with or without a token. The connection is not encrypted, so the token can be read on the way. To reach the Pi from elsewhere, use Tailscale or another VPN.
+- To let only programs on the Pi itself connect, set `host = "127.0.0.1"` under `[server]`.
+- Web pages you visit cannot use the server. Requests are refused unless they use an IP address or a local name (without dots, or ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`). Add other names to `allowed_hosts`.
+- Serial numbers, Bluetooth addresses, notification URLs and tokens are left out of the answers. Everything else the tools return goes to your LLM provider if you use a hosted LLM.
+
+## Turning it off
+
+```toml
+[mcp]
+enabled = false
+```
+
+Restart the service. The port is then closed. Overrides made earlier stay in force, so remove them first if you do not want them.
+
+## Installing on a 32-bit Pi
+
+MCP needs a package called `cffi`, and PyPI has no ready-made version of it for 32-bit Raspberry Pi OS. The normal install then tries to compile it. You can take it from piwheels instead, before `uv sync`:
+
+```
+cd /opt/bluepowmon
+grep -A 1 'name = "cffi"' uv.lock
+uv venv --python /usr/bin/python3
+uv pip install --index-url https://www.piwheels.org/simple --no-deps --only-binary cffi "cffi==<version>"
+uv sync --no-dev --python /usr/bin/python3
+```
+
+Use the version that the second line prints. Leave out `uv venv` if `/opt/bluepowmon/.venv` already exists. `uv sync` keeps a `cffi` of the right version. Adding piwheels to the `uv sync` command itself does not help, because the lock file names PyPI.
+
+piwheels has `cffi` for the system Python of Raspberry Pi OS Bookworm (3.11) and Trixie (3.13). If that does not work, install a compiler and run `uv sync` again:
+
+```
+sudo apt install -y build-essential python3-dev libffi-dev
+```
+
+None of this has been tried on a 32-bit Pi yet.
+
+## Troubleshooting
+
+See what the service says with `journalctl -u bluepowmon`. Lines about the connection contain `MCP`, lines about failed requests to a device contain `control API`.
+
+| Problem | Cause and remedy |
+|---|---|
+| Cannot connect | Look for `MCP: listening on` in the log. If it is there, check the address and that both are on the same network |
+| `cannot listen on` in the log | Another program uses the port. The service tries again every 60 s. Stop the other program, or set another `port` under `[server]` |
+| `its libraries cannot be loaded` in the log | The install is incomplete. Run `uv sync` again, then restart the service. Monitoring goes on without MCP |
+| 401 | The token is missing or wrong. Check the header for `Bearer`, one space, then the token |
+| 403 | The name in the address is not accepted. Use the IP address, or add the name to `allowed_hosts` under `[server]` |
+| The service stops with status 78 after you edited the config | The config has an error, and the log names the key. `token`, `host`, `port` and `allowed_hosts` belong under `[server]`, not `[mcp]` |
+| `is busy with another operation` | Another request is using this device. Wait for it to end |
+| `was not free within 60 s` | The device was being polled, or others were using Bluetooth. Try again |
+| `allow_writes is false` | Device settings are locked. Only you can change that, in the config file |
+| `unknown or already used change_id` | A proposal works once and is lost when the service restarts. Ask for a new one |
+| A device gives no new reading | It is out of range or off, or the phone app is connected to it |

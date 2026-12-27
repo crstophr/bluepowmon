@@ -67,11 +67,14 @@ The keys go directly in the device's section, such as `[battery]` or `[batteries
 | `describe_settings`, `describe_live` | Readable names in `snapshot --full` |
 | `alert_defaults` | Alert thresholds that suit the device. The defaults suit a 12 V LiFePO4 battery. Set a threshold and its `_clear` value together. A charger may set only the `charger_` and `voltage_mismatch` names, a battery none of those. The user's `[alerts]` section still wins |
 | `alert_rules` | An optional alert rule, such as `balancing`, which is inferred from how WattCycle's board warms up |
+| `settings`, `setting_values`, `write_setting` | Settings that can be changed through [MCP](mcp.md): see below |
+| `check_setting` | Rules between those settings, such as one voltage having to stay above another |
+| `private_settings` | Settings that hold a serial number or other identity kept out of what MCP returns. Name every one: the service cannot recognise them itself |
 | `close` | A connection held open between reads, ended cleanly at shutdown |
 
 ## A battery whose charging can be switched
 
-By default a battery is only monitored: nothing is ever sent to it, storage mode cannot hold the charge band, `allow_writes = true` is rejected, and alerts that compare the charging state with what was wanted stay quiet. A discharge path that switches off still raises one.
+By default a battery is only monitored: nothing is ever written to it, storage mode cannot hold the charge band, `allow_writes = true` is rejected, and alerts that compare the charging state with what was wanted stay quiet. A discharge path that switches off still raises one.
 
 To let the service control charging, set `controls_charge = True` and provide both:
 
@@ -82,10 +85,22 @@ To let the service control charging, set `controls_charge = True` and provide bo
 
 Prove the exact frames by hand on the real battery first, and run with `allow_writes = false` until the log shows sensible decisions.
 
+## Settings that can be changed
+
+A driver can declare settings that MCP clients may change, after `allow_writes = true`. A battery driver needs `controls_charge = True` for this too, because without it `allow_writes` is always false for the battery.
+
+- `settings`: a tuple of `Setting` ([settings.py](../src/bluepowmon/settings.py)), each with a key, a title, a kind (`number`, `choice` or `switch`), and for numbers the unit, range and step. The service refuses values outside the range. End the range where the device's own protection would become weaker. Add a `warning` if the change can do harm; it is shown with the proposal. With `limit` the service warns when the present measurement is already past the new value.
+- `setting_values(raw, reading)`: the present values by key, from what `read_settings` returned. Leave out what is missing or odd, and do not raise. A setting marked `live=True` is taken from the reading instead.
+- `check_setting(key, value, current)`: raise `ValueError` with a reason the user can understand. Optional.
+- `write_setting(key, value)`: send once, and return only after the device has acknowledged. Raise `WriteRejected` for a refusal, `DriverError` otherwise. Do not repeat a write. The service reads back and compares by itself.
+
+A key may not be the name of an option of the service, such as `mode` or `charging`, or begin with `alert.`. The driver is then refused.
+
+Declare only settings whose exact frames you have recorded, with the device's answer. The two built-in drivers do the same.
+
 ## Limits
 
 - When you replace a battery or charger with another, give the new one a new name (`[batteries.<name>]`). Under the old name its readings would be compared with the old device's, for example as a drop in capacity.
 - Batteries are controlled one by one. Nothing coordinates batteries in series or a parallel bank.
 - Devices that send their readings in Bluetooth advertisements, without a connection (such as Victron Instant Readout), do not fit yet: `find` returns the device, not its advertisement. That needs an addition to `drivers/scan.py`.
 - An alert rule of a new kind still has to be written in `alerts.py`, listed in `OPTIONAL_RULES`, and named by the driver in `alert_rules`.
-- Writing device settings is not part of the contract yet.
