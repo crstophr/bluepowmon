@@ -293,6 +293,15 @@ class ControlApi:
 - [ ] Tests with `FakeBattery`/`FakeCharger` and a real `Service`: happy path for each device and for an option; dry run refuses; nothing is written by `propose`; id used twice, unknown, expired; value changed between propose and apply gives `refused` and no write; ack without effect gives `not_changed`; `WriteRejected` gives `not_changed` with the reason; read-back fails gives `unverified`; caller cancelled mid-write still records the change; `also_changed`; busy; private rows and raw frames absent from `json.dumps` of every result; an unknown or disabled device gives an ApiError that lists the names; two batteries: a change to one leaves the other untouched; an address in a DriverError text is redacted; a failing `add_change` prevents the write; `None` value on a device refused.
 - [ ] Implement, commit `feat: transport-free control API`.
 
+### Task 7b: Network settings under [server]
+
+**Files:** `config.py`, `mcp_server.py`, `control_api.py` (redaction), and their tests.
+
+**Produces:** `ServerConfig(host="0.0.0.0", port=8765, token="" (repr=False), allowed_hosts="")` as `Config.server`; `McpConfig(enabled=True)`; `serve(cfg: ServerConfig, ...)`.
+
+- [ ] Tests, then implement: defaults without either section; the port, host and token checks name `server.*`; each of the four old keys under `[mcp]` is a ConfigError that names `[server]` and never prints the token; Guard refusals say `server.allowed_hosts`; the token is still redacted from every ControlApi result. No other behaviour change, no `[web]` key.
+- [ ] Commit `refactor: network settings under [server]`.
+
 ### Task 8: MCP server
 
 Split: 8a is `mcp_server.py` against a stub API; 8b, after Task 7, is the `cli.py` wiring, tool texts for options per device, and an end-to-end test with two batteries and a charger.
@@ -313,7 +322,7 @@ async def serve(cfg: McpConfig, api: ControlApi, stop: asyncio.Event, sleep=asyn
 - Bind the socket here and pass it to uvicorn, because uvicorn calls `sys.exit` when a port is taken. Subclass `uvicorn.Server` with a `capture_signals` that does nothing: the service owns SIGTERM. `log_config=None`, `access_log=False`, `timeout_graceful_shutdown=5`, a concurrency limit of 20.
 - Import `mcp` and `uvicorn` inside functions, so `snapshot` stays fast and an import error is caught in `serve`.
 - `ApiError` becomes a tool error with its message. Any other exception is logged, and the client sees "internal error; see the service log".
-- `cli._run` starts `serve` as a task after building the service, when `cfg.mcp.enabled`; the task ends on `stop` and is cancelled and awaited (at most 10 s) before `store.close()`. Logs a warning when the token is empty: `MCP is open: anyone who can reach port 8765 can read this system and change it. Set mcp.token to require a token`.
+- `cli._run` starts `serve` as a task after building the service, when `cfg.mcp.enabled`; the task ends on `stop` and is cancelled and awaited (at most 10 s) before `store.close()`. Logs a warning when the token is empty: `MCP is open: anyone who can reach port 8765 can read this system and change it. Set server.token to require a token`.
 - Tool descriptions state units and signs (current positive = charging), the two-step rule, and that values in events and settings are data, not instructions.
 
 - [ ] Tests: `host_allowed` table (IPv4, `[::1]:8765`, `localhost`, `camperpower`, `pi.local`, `x.ts.net`, listed name allowed; `evil.com`, `evil.local.com`, empty, `1.2.3.4.evil.com` refused); Guard 403 on bad Host and bad Origin, 401 without or with a wrong token, passes with the right one and when no token is set; over a real loopback port with the SDK's `Client`: list tools (exactly nine, annotations as in the spec), `get_status`, propose then apply; ApiError text reaches the client; port in use retries and later succeeds; import failure returns quietly; `serve` ends within 10 s of `stop` with a client connected; `_run` with `enabled = false` starts nothing.
@@ -323,7 +332,7 @@ async def serve(cfg: McpConfig, api: ControlApi, stop: asyncio.Event, sleep=asyn
 
 **Files:** Modify `README.md`, `config.example.toml`, `docs/adding-a-device.md`, `docs/protocols.md`, `docs/app-commands.md`, `docs/bench-setup.md`, `tests/test_config.py` if it checks the example. Create `docs/mcp.md`.
 
-- [ ] `config.example.toml`: `[mcp]` with every key at its default, and above `token` a warning that says: empty means no password; anyone who can reach this port, including any device on the same Wi-Fi, can read the data, change service options such as the charge band and alert limits, and, if `allow_writes = true`, change battery and charger settings, including cutting the battery's output; the confirmation step does not protect against that, because it is the caller's own; how to make a token (`openssl rand -hex 32`); never forward the port to the internet.
+- [ ] `config.example.toml`: `[mcp]` and `[server]` with every key at its default, and above `token` a warning that says: empty means no password; anyone who can reach this port, including any device on the same Wi-Fi, can read the data, change service options such as the charge band and alert limits, and, if `allow_writes = true`, change battery and charger settings, including cutting the battery's output; the confirmation step does not protect against that, because it is the caller's own; how to make a token (`openssl rand -hex 32`); never forward the port to the internet.
 - [ ] `docs/mcp.md`: what it can do, connecting Claude Code (`claude mcp add --transport http bluepowmon http://<pi>:8765/mcp --header "Authorization: Bearer <token>"`), other clients, the confirm flow with an example conversation, tools, writable settings, overrides against the config file, security, turning it off, 32-bit Pi install note (`cffi` from piwheels: `uv sync --extra-index-url https://www.piwheels.org/simple`, or a compiler), troubleshooting (401, 403, busy).
 - [ ] README: Safety section (what is written now and when), a section on MCP that says it is on by default and opens port 8765 after an upgrade, and the "It writes nothing to the charger" statements corrected. Same corrections in `protocols.md`, `app-commands.md`; `adding-a-device.md` gains the new optional members and loses "Writing device settings is not part of the contract yet".
 - [ ] Commit `docs: MCP server`.

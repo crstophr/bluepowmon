@@ -16,7 +16,7 @@ The owner wants to connect LLMs to the Pi and talk to it: ask for values and his
 ## Rules that must hold
 
 1. **Two steps for every change.** `propose_change` writes nothing. It returns old value, new value, warnings and an id. `apply_change(id)` performs it, once, within 10 minutes. The tool texts tell the LLM to show the proposal and get the user's explicit yes in between. The Pi cannot prove the user was asked, so rules 2 to 5 do not depend on it.
-2. **Device writes need `allow_writes = true`** in the config file: for a battery its own effective value (`[control]`, or its `[batteries.<name>.control]`), for a charger the one in `[control]`. MCP cannot change `allow_writes`, addresses, notification URLs or tokens, or its own section.
+2. **Device writes need `allow_writes = true`** in the config file: for a battery its own effective value (`[control]`, or its `[batteries.<name>.control]`), for a charger the one in `[control]`. MCP cannot change `allow_writes`, addresses, notification URLs or tokens, or the `[mcp]` and `[server]` sections.
 3. **The cold rule always holds.** Charging is never switched on directly by MCP. It is an option (`charging` = auto, on, off) that the existing controller carries out, with its cold rule, retries and checks. The battery's own charge low-temperature trip cannot be set below 0 C.
 4. **The Pi checks every value** against fixed ranges at proposal and again when applying.
 5. **Every applied change is recorded** in the database and sent as a WARNING alert (so it reaches the phone if ntfy is set up).
@@ -38,6 +38,8 @@ The service runs any number of batteries and chargers, each with a unique name. 
 ```toml
 [mcp]
 enabled = true
+
+[server]
 host = "0.0.0.0"
 port = 8765
 token = ""
@@ -45,7 +47,8 @@ allowed_hosts = ""
 ```
 
 - Streamable HTTP at `http://<pi>:8765/mcp`, stateless, JSON replies. Official SDK `mcp` 2.4 or later, a normal dependency because MCP is on by default. 32-bit ARM wheels exist for its compiled parts, except `cffi`, which comes from piwheels or a compiler.
-- A config without `[mcp]` gets these defaults, so an upgrade opens the port. The README says so.
+- `[server]` is the listener's own section because a planned web page will share it; `[mcp]` only switches MCP on or off (owner's decision). `host`, `port`, `token` or `allowed_hosts` under `[mcp]` is a config error that names `[server]`.
+- A config without these sections gets these defaults, so an upgrade opens the port. The README says so.
 - **Token empty: open to everyone who can reach the port.** The config file carries a warning at that key, and the service logs one at start. With a token, requests need `Authorization: Bearer <token>`, compared in constant time; otherwise 401. A token must be 16 or more printable ASCII characters without spaces, else config error.
 - No TLS: the token crosses the network readable. For access from outside, use Tailscale or another VPN, never a forwarded port.
 - **Web page protection (builder).** Without it, any web page opened on the home network could reach an open server through DNS rebinding. Requests are refused with 403 unless the Host header (and the Origin, if sent) is an IP address, `localhost`, a name without dots, a name ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`, or listed in `allowed_hosts` (comma separated).
