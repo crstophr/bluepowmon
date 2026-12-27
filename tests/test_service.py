@@ -2,6 +2,7 @@ import asyncio
 import gc
 import json
 import logging
+import shutil
 import sqlite3
 from dataclasses import replace
 
@@ -518,6 +519,144 @@ async def test_restart_with_charge_off_sends_nothing(clock, tmp_path):
         await rig2.http.aclose()
     finally:
         s2.close()
+
+
+# --- saved options ---------------------------------------------------------------
+
+@pytest.mark.parametrize(("in_file", "chosen"), [("travel", "storage"), ("storage", "travel")])
+async def test_the_mode_survives_without_a_clean_close(clock, tmp_path, in_file, chosen):
+    db, copy = tmp_path / "x.db", tmp_path / "after the power cut"
+    copy.mkdir()
+    s1 = Store(str(db))
+    try:
+        rig1 = Rig(clock, s1, config(mode=in_file), FakeBattery([bat(55)]))
+        rig1.svc.set_option("battery", "mode", chosen)
+        for suffix in ("", "-wal", "-shm"):
+            shutil.copy(f"{db}{suffix}", copy)
+    finally:
+        s1.close()
+    s2 = Store(str(copy / "x.db"))
+    try:
+        rig2 = Rig(clock, s2, config(mode=in_file), FakeBattery([bat(55)]))
+        assert rig2.bat.mode.value == rig2.bat.control.mode == chosen
+    finally:
+        s2.close()
+
+
+async def test_a_changed_option_is_synced_to_the_disk(clock, tmp_path):
+    s = Store(str(tmp_path / "x.db"))
+    try:
+        rig = Rig(clock, s, config(), FakeBattery([bat(55)]))
+        seen = []
+        s._db.set_trace_callback(seen.append)
+        rig.svc.set_option("battery", "mode", "travel")
+        s._db.set_trace_callback(None)
+        assert seen[0] == "PRAGMA synchronous=FULL" and "COMMIT" in seen
+    finally:
+        s.close()
+
+
+SAVED = {"battery": {"mode": "travel", "low_soc": 40}, "service": {"poll_interval_s": 30},
+         "gone": {"low_soc": 1}}
+
+
+def fail_reading_options(store, times):
+    """The next ``times`` reads of the saved options fail."""
+    real, left = store.get_state, [times]
+
+    def get_state(key):
+        if key == "options" and left[0]:
+            left[0] -= 1
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(key)
+
+    store.get_state = get_state
+
+
+def options_unread(rig):
+    return [e for e in rig.rec.events if e.key == "options_unread"]
+
+
+async def test_saved_options_are_read_at_the_second_attempt(clock, store):
+    store.set_state("options", json.dumps(SAVED))
+    fail_reading_options(store, 1)
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    assert rig.bat.mode.value == "travel" and rig.svc.config.poll.interval_s == 30
+    await rig.polls(1)
+    assert options_unread(rig) == []
+
+
+async def test_options_that_could_not_be_read_are_not_overwritten(clock, store):
+    store.set_state("options", json.dumps(SAVED))
+    fail_reading_options(store, 3)
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    assert rig.bat.mode.value == "storage" and rig.svc.option_overrides() == {}
+    await rig.polls(2)
+    [note] = options_unread(rig)
+    assert (note.tier, note.kind, note.device) == (Tier.WARNING, "note", "")
+    assert note.message == ("The saved options, such as the mode, could not be read; "
+                            "the values of the config file apply")
+
+    with pytest.raises(ValueError, match="nothing was changed"):  # the third failure
+        rig.svc.set_option("battery", "high_soc", 70)
+    assert rig.svc.option_overrides() == {} and rig.bat.control.high_soc == 60
+    assert json.loads(store.get_state("options")) == SAVED
+
+    rig.svc.set_option("battery", "high_soc", 70)
+    # what was saved applies after the next start, also when more is changed before that
+    assert rig.svc.option_overrides() == {"battery": {"high_soc": 70}}
+    rig.svc.set_option("service", "urgent_repeat_s", 600)
+    rig.svc.set_option("battery", "low_soc", 45)
+    assert json.loads(store.get_state("options")) == {
+        "battery": {"mode": "travel", "low_soc": 45, "high_soc": 70},
+        "service": {"poll_interval_s": 30, "urgent_repeat_s": 600}, "gone": {"low_soc": 1}}
+    again = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    assert again.bat.mode.value == "travel"
+    assert (again.bat.control.low_soc, again.bat.control.high_soc) == (45, 70)
+
+
+async def test_an_unread_option_can_be_removed(clock, store):
+    store.set_state("options", json.dumps(SAVED))
+    fail_reading_options(store, 2)
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    rig.svc.set_option("battery", "mode", None)
+    assert json.loads(store.get_state("options")) == {**SAVED, "battery": {"low_soc": 40}}
+
+
+async def test_a_new_option_wins_over_an_unread_one_that_contradicts_it(clock, store):
+    store.set_state("options", json.dumps({"battery": {"low_soc": 55}}))
+    fail_reading_options(store, 2)
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    rig.svc.set_option("battery", "high_soc", 54)
+    again = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    assert again.svc.option_overrides() == {"battery": {"high_soc": 54}}
+
+
+async def test_a_change_that_is_not_saved_leaves_the_options_unread(clock, store, monkeypatch):
+    store.set_state("options", json.dumps(SAVED))
+    fail_reading_options(store, 2)
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+
+    def broken(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "set_state", broken)
+        with pytest.raises(sqlite3.Error):
+            rig.svc.set_option("battery", "mode", None)  # must not remove it later
+    rig.svc.set_option("battery", "high_soc", 70)
+    assert json.loads(store.get_state("options"))["battery"] == {
+        "mode": "travel", "low_soc": 40, "high_soc": 70}
+
+
+@pytest.mark.parametrize("text", ["{", "[]"])
+async def test_saved_options_that_are_no_table_count_as_read(clock, store, text):
+    store.set_state("options", text)
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    await rig.polls(1)
+    assert options_unread(rig) == []
+    rig.svc.set_option("battery", "mode", "travel")
+    assert json.loads(store.get_state("options")) == {"battery": {"mode": "travel"}}
 
 
 async def test_active_alert_survives_restart(clock, store):

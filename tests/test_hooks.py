@@ -440,7 +440,7 @@ async def test_an_option_that_cannot_be_saved_changes_nothing(fleet, store, monk
         m = svc.devices["b"]
         before = svc.config
 
-        def broken(key, value):
+        def broken(key, value, **_how):
             raise sqlite3.OperationalError("disk I/O error")
 
         with monkeypatch.context() as patch:
@@ -571,10 +571,10 @@ async def test_return_to_auto_survives_a_database_that_cannot_be_written(store, 
     store.set_state("options", json.dumps({"b": OFF}))
     real, failing = store.set_state, [True]
 
-    def set_state(key, value):
+    def set_state(key, value, **how):
         if key == "options" and failing[0]:
             raise sqlite3.OperationalError("disk full")
-        real(key, value)
+        real(key, value, **how)
 
     monkeypatch.setattr(store, "set_state", set_state)
 

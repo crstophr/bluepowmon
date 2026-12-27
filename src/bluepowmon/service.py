@@ -145,7 +145,8 @@ class Service:
         for target, values in {SERVICE: self._options, **options}.items():
             if values:
                 log.info("%s: options changed from the config file: %s", target, values)
-        # those of devices that may come back
+        # saved but not in force: those of devices that may come back, and what could
+        # not be read at the start (see _save_options)
         self._unused_options = saved
         if saved:
             log.warning("saved options kept but not used, no such device enabled: %s",
@@ -182,6 +183,11 @@ class Service:
         self._deadman_at: float | None = None
         self._internal_sent_at: float | None = None  # internal_error active since/last repeat
         self._stalled: frozenset[str] = frozenset()  # as last logged
+        if self._options_unread:
+            self.post(AlertEvent(
+                wall=wall(), key="options_unread", tier=Tier.WARNING, kind="note",
+                message="The saved options, such as the mode, could not be read; "
+                        "the values of the config file apply"))
 
     @property
     def batteries(self) -> list[BatteryMonitor]:
@@ -194,9 +200,24 @@ class Service:
     # --- options -----------------------------------------------------------------
 
     def _load_options(self) -> dict[str, Any]:
-        """The saved overrides, unchecked. Without them the service still starts."""
+        """The saved overrides, unchecked. Without them the service still starts, but
+        must not overwrite them: ``_options_unread``."""
+        self._options_unread = False
+        for _ in range(2):
+            try:
+                return self._read_options()
+            except Exception as exc:
+                error = exc
+        log.warning("saved options could not be read, the config file applies: %r", error)
+        self._options_unread = True
+        return {}
+
+    def _read_options(self) -> dict[str, Any]:
+        """Raises only if the database does. In a text that is no table there is
+        nothing to lose."""
+        text = self._store.get_state(OPTIONS_KEY) or "{}"
         try:
-            saved = json.loads(self._store.get_state(OPTIONS_KEY) or "{}")
+            saved = json.loads(text)
         except Exception as exc:
             log.warning("saved options ignored, cannot be read: %r", exc)
             return {}
@@ -227,10 +248,31 @@ class Service:
         found = {SERVICE: self._options, **{m.name: m.options for m in self.devices.values()}}
         return {target: dict(options) for target, options in found.items() if options}
 
-    def _save_options(self, changed: Mapping[str, dict[str, Value]] | None = None) -> None:
-        """Save the overrides in force, with ``changed`` in place of a target's own."""
-        options = {**self._unused_options, **self.option_overrides(), **(changed or {})}
-        self._store.set_state(OPTIONS_KEY, json.dumps({t: o for t, o in options.items() if o}))
+    def _save_options(self, target: str = "", key: str = "",
+                      options: Mapping[str, Value] | None = None) -> None:
+        """Save the overrides in force; for a change of ``key``, with ``options`` in
+        place of the target's own. What is saved but not in force is kept, except that
+        key. If it could not be read at the start and still cannot, ValueError."""
+        unused = self._unused_options
+        if self._options_unread:
+            try:
+                unused = self._read_options()
+            except Exception as exc:
+                raise ValueError("the options saved earlier cannot be read, and saving this "
+                                 "would overwrite them; nothing was changed") from exc
+        if isinstance(own := unused.get(target), dict):
+            unused = {**unused, target: {k: v for k, v in own.items() if k != key}}
+        text = {**unused, **self.option_overrides()}
+        if options is not None:
+            text[target] = options
+        for name, kept in unused.items():
+            if isinstance(kept, dict) and text[name] is not kept:
+                # those in force first: valid_overrides drops the later of two that
+                # contradict each other
+                text[name] = {**text[name], **kept}
+        self._store.set_state(
+            OPTIONS_KEY, json.dumps({t: o for t, o in text.items() if o}), durable=True)
+        self._unused_options, self._options_unread = unused, False
 
     def set_option(self, target: str, key: str, value: Value | None, *,
                    check_only: bool = False) -> None:
@@ -267,7 +309,7 @@ class Service:
                 device if d.name == target else d for d in self.config.devices))
         if check_only:
             return
-        self._save_options({target: options})
+        self._save_options(target, key, options)
         # nothing below can fail
         self.config = cfg
         if monitor is None:

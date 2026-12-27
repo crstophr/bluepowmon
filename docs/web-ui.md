@@ -39,7 +39,7 @@ A proposal works once, for 10 minutes, and is lost when the service restarts. At
 
 For a device setting the service reads the present value first, writes once, and reads it back. This can take a minute or more. Closing the page does not stop it, and the result is in Events. The results are the same as for [MCP](mcp.md#how-a-change-is-made). Each applied change is logged and sent as a warning, so it reaches your phone if you have set up ntfy.
 
-What can be changed, and the ranges, are the same as for MCP: see [device settings](mcp.md#device-settings) and [options](mcp.md#options). Device settings and the `charging` option need `allow_writes`. An option changed on the page is stored as an override of the config file; "Back to the config file value" removes it.
+What can be changed, and the ranges, are the same as for MCP: see [device settings](mcp.md#device-settings) and [options](mcp.md#options). Device settings and the `charging` option need `allow_writes`. An option changed on the page is stored as an override of the config file; "Back to the config file value" removes it. A changed option, such as the mode, stays in force after a restart, a reboot or a power cut; see [options and the config file](mcp.md#options-and-the-config-file).
 
 ## Only in the config file
 

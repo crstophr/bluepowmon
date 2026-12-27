@@ -186,7 +186,16 @@ It needs `allow_writes = true`.
 
 ### Options and the config file
 
-The service never writes to your config file. A changed option is stored in the database as an override. It wins over the config file and is still there after a restart.
+The service never writes to your config file. A changed option is stored in the database as an override. It wins over the config file. It is written to the SD card at once, so it is still there after a restart, a reboot or a power cut.
+
+This decides which `mode` applies:
+
+- The mode last set on the web page or through MCP.
+- The mode in the config file, if none was set or the override was removed, if the database is new, or if the saved options cannot be read.
+
+If the mode is not known, the service charges as in travel mode.
+
+If the saved options cannot be read when the service starts, the config file applies and you get a warning (`options_unread`). They are not lost. The first option you change after that is saved together with them, and they apply again after the next restart. If they still cannot be read at that moment, the change is refused.
 
 So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
 

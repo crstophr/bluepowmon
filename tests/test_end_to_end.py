@@ -2,6 +2,7 @@
 batteries, a fake charger, and MCP on a loopback port with the SDK's own client."""
 import asyncio
 import json
+import shutil
 import signal
 import socket
 import sqlite3
@@ -25,7 +26,7 @@ TOKEN = "test-token-0123456789"
 CONFIG = """
 db_path = "{db}"
 [control]
-mode = "storage"
+mode = "{mode}"
 allow_writes = {writes}
 [batteries.house]
 address = "AA:BB:CC:DD:EE:01"
@@ -65,13 +66,14 @@ class System:
     """The running service. Its batteries are above the storage band, so charging has
     been switched off, and stopping must switch it on again."""
 
-    def __init__(self, tmp_path, monkeypatch, writes=True, enabled=True, token=""):
+    def __init__(self, tmp_path, monkeypatch, writes=True, enabled=True, token="",
+                 mode="storage"):
         self.port, self.db = free_port(), str(tmp_path / "x.db")
         self.url = f"http://127.0.0.1:{self.port}/mcp"
         path = tmp_path / "config.toml"
         path.write_text(CONFIG.format(
             db=(tmp_path / "x.db").as_posix(), writes=str(writes).lower(),
-            enabled=str(enabled).lower(), port=self.port, token=token))
+            enabled=str(enabled).lower(), port=self.port, token=token, mode=mode))
         self.cfg = load_config(str(path))
         self.log = []  # what matters about the order at the end
         self.house, self.trailer = (
@@ -378,3 +380,57 @@ async def test_cancelling_the_service_still_ends_it_well(tmp_path, monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await system.ended()
     system.assert_safe_end()
+
+
+@asynccontextmanager
+async def deciding(system):
+    """The running service with a client, once both batteries have a decision."""
+    system.start()
+    try:
+        async with client_of(system) as ask:
+            async with asyncio.timeout(LIMIT_S):
+                while None in [d["decision"] for d in (await batteries(ask)).values()]:
+                    await asyncio.sleep(0.02)
+            yield ask
+        system.stop()
+        assert await system.ended() == 0
+    finally:
+        system.task.cancel()
+        await asyncio.gather(system.task, return_exceptions=True)
+
+
+async def batteries(ask):
+    devices = (await ask("get_status"))["devices"]
+    return {name: devices[name] for name in ("house", "trailer")}
+
+
+@pytest.mark.parametrize(("in_file", "chosen"), [("storage", "travel"), ("travel", "storage")])
+@pytest.mark.parametrize("power_cut", [False, True])
+async def test_the_mode_holds_after_a_restart(tmp_path, monkeypatch, in_file, chosen, power_cut):
+    """Also when the power is cut right after the change: the second service then finds
+    the files as they were at that moment, with the database still open."""
+    first = System(tmp_path, monkeypatch, mode=in_file)
+    folder = tmp_path
+    async with deciding(first) as ask:
+        proposal = await ask("propose_change", target="house", key="mode", value=chosen)
+        assert (await ask("apply_change", change_id=proposal["change_id"]))["result"] == "applied"
+        if power_cut:
+            assert "store closed" not in first.log
+            folder = tmp_path / "after the power cut"
+            folder.mkdir()
+            for suffix in ("", "-wal", "-shm"):
+                shutil.copy(first.db + suffix, folder)
+
+    second = System(folder, monkeypatch, mode=in_file)
+    async with deciding(second) as ask:
+        found = await batteries(ask)
+        assert {name: b["mode"] for name, b in found.items()} == {
+            "house": chosen, "trailer": in_file}
+        # at 61 %, above the band, only storage mode stops charging
+        assert {name: b["decision"]["wanted_on"] for name, b in found.items()} == {
+            "house": chosen == "travel", "trailer": in_file == "travel"}
+        [mode] = [o for o in (await ask("get_options"))["house"] if o["key"] == "mode"]
+        assert (mode["value"], mode["source"]) == (chosen, "override")
+        switched = {"storage": [False], "travel": []}
+        assert (second.house.writes, second.trailer.writes) == (
+            switched[chosen], switched[in_file])

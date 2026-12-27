@@ -782,6 +782,37 @@ def test_add_change_restores_normal_sync_when_the_insert_fails(tmp_path):
         s.close()
 
 
+def test_durable_state_is_committed_with_full_sync(tmp_path):
+    s = Store(str(tmp_path / "c.db"))
+    seen = []
+    try:
+        s._db.set_trace_callback(seen.append)
+        s.set_state("k", "v", durable=True)
+        s.set_state("k", "w")
+        s._db.set_trace_callback(None)
+        words = [q.split()[0] if "synchronous" not in q else q for q in seen]
+        assert words == [
+            "PRAGMA synchronous=FULL", "BEGIN", "INSERT", "COMMIT", "PRAGMA synchronous=NORMAL",
+            "BEGIN", "INSERT", "COMMIT",
+        ]
+        assert s._db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert s.get_state("k") == "w"
+    finally:
+        s.close()
+
+
+def test_durable_state_restores_normal_sync_when_the_insert_fails(tmp_path):
+    s = Store(str(tmp_path / "c.db"))
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            s.set_state("k", None, durable=True)
+        assert s._db.execute("PRAGMA synchronous").fetchone()[0] == 1
+        assert not s._db.in_transaction
+        assert s.get_state("k") is None
+    finally:
+        s.close()
+
+
 def test_changes_without_an_outcome(store):
     first = store.add_change(10.0, "house", "k", "1", "2", "started", "")
     store.add_change(20.0, "service", "k", "1", "2", "applied", "")

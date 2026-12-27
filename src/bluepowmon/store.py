@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 from bluepowmon.readings import BatteryReading, ChargerReading
 
@@ -163,6 +163,18 @@ class Store:
     def close(self) -> None:
         self._db.close()
 
+    @contextlib.contextmanager
+    def _durable(self) -> Iterator[None]:
+        """One transaction whose commit is synced to disk: a power cut right after
+        it does not lose it."""
+        self._db.commit()  # the pragma is refused inside a transaction
+        self._db.execute("PRAGMA synchronous=FULL")
+        try:
+            with self._db:
+                yield
+        finally:
+            self._db.execute("PRAGMA synchronous=NORMAL")
+
     # --- readings ---------------------------------------------------------
 
     def add_battery(self, device: str, r: BatteryReading) -> None:
@@ -274,17 +286,12 @@ class Store:
         :meth:`finish_change`. The write can cut the Pi's own power, so this
         commit is synced to disk.
         """
-        self._db.commit()  # the pragma is refused inside a transaction
-        self._db.execute("PRAGMA synchronous=FULL")
-        try:
-            with self._db:
-                cur = self._db.execute(
-                    "INSERT INTO changes (ts, target, key, old, new, result, detail) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (ts, target, key, old, new, result, detail),
-                )
-        finally:
-            self._db.execute("PRAGMA synchronous=NORMAL")
+        with self._durable():
+            cur = self._db.execute(
+                "INSERT INTO changes (ts, target, key, old, new, result, detail) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ts, target, key, old, new, result, detail),
+            )
         if cur.lastrowid is None:
             raise RuntimeError("change insert returned no row id")
         return cur.lastrowid
@@ -367,8 +374,11 @@ class Store:
         row = self._db.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
 
-    def set_state(self, key: str, value: str) -> None:
-        with self._db:  # a value whose commit failed must not be kept by a later one
+    def set_state(self, key: str, value: str, *, durable: bool = False) -> None:
+        """``durable`` is for what must survive a power cut right after it. It costs
+        a sync of the SD card, so not for what is written often."""
+        # one transaction: a value whose commit failed must not be kept by a later one
+        with self._durable() if durable else self._db:
             self._db.execute(
                 "INSERT INTO state (key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
