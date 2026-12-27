@@ -164,6 +164,20 @@ async def test_read_connect_failure_is_driver_error():
     assert stub.disconnected
 
 
+async def test_the_connect_limit_is_passed_on(monkeypatch):
+    stub = StubClient({}, fail_connect=True)
+    built = []
+
+    def client(target, **kw):
+        built.append((target, kw))
+        return stub
+
+    monkeypatch.setattr("bluepowmon.drivers.renogy.BleakClient", client)
+    with pytest.raises(DriverError):
+        await RenogyCharger("AA:BB:CC:DD:EE:02").read()
+    assert built == [("AA:BB:CC:DD:EE:02", {"timeout": 10.0})]
+
+
 async def test_read_timeout_is_driver_error():
     stub = StubClient({})  # never replies
     charger = RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: stub, timeout=0.05)

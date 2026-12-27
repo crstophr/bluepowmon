@@ -54,8 +54,10 @@ SETTINGS_REFRESH_S = 86400  # each device's settings are snapshotted once a day
 SETTINGS_RETRY_S = 3600  # after a failed settings snapshot, try again this much later
 SHUTDOWN_WRITE_ATTEMPTS = 3  # tries for the shutdown "charge on"...
 SHUTDOWN_RETRY_S = 5.0  # ...this far apart
-# Overall limit on one driver call. bleak bounds connect() but not start_notify
-# or write_gatt_char; a hung BlueZ call must not stall a loop for ever.
+# Overall limit on one driver call: at most 20 s to find the device and 10 s to
+# connect (drivers/scan.py), which leaves 15 s for the exchange. bleak does not
+# bound start_notify or write_gatt_char; a hung BlueZ call must not stall a loop
+# for ever.
 DRIVER_TIMEOUT_S = 45.0
 # Driver calls in the longest poll: cold limits, reading, one write, settings.
 POLL_CALLS = 4

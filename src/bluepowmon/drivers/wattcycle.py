@@ -7,6 +7,7 @@ here before anything is parsed.
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import math
@@ -16,9 +17,12 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
+from bleak import BleakClient
 from wattcycle_ble import WattcycleClient
 from wattcycle_ble.models import AnalogQuantity, WarningInfo
 from wattcycle_ble.protocol import (
+    AUTH_KEY,
+    AUTH_UUID,
     DP_ANALOG_QUANTITY,
     DP_WARNING_INFO,
     FRAME_HEAD,
@@ -26,6 +30,7 @@ from wattcycle_ble.protocol import (
     FRAME_TAIL,
     FUNC_READ,
     MIN_FRAME_SIZE,
+    NOTIFY_UUID,
     build_read_frame,
     modbus_crc16,
     parse_analog_quantity,
@@ -44,6 +49,7 @@ from bluepowmon.drivers import (
     WriteRejected,
     check_cold_limits,
 )
+from bluepowmon.drivers.scan import CONNECT_TIMEOUT_S
 from bluepowmon.readings import BatteryReading, ColdLimits
 from bluepowmon.settings import NO_ANSWER, Limit, Setting, Value
 
@@ -430,6 +436,25 @@ async def _send_write(client: Any, frame: bytes, ack: bytes, what: str) -> None:
     raise DriverError(f"{what} write not acknowledged")
 
 
+class _Client(WattcycleClient):
+    """The library's client with a connect limit, which it offers no way to set."""
+
+    async def connect(self) -> None:
+        # as WattcycleClient.connect does it, apart from the timeout
+        self._client = BleakClient(self._address, timeout=CONNECT_TIMEOUT_S)
+        await self._client.connect()
+        await self._client.start_notify(NOTIFY_UUID, self._notification_handler)
+        await self._client.write_gatt_char(AUTH_UUID, AUTH_KEY, response=False)
+        await asyncio.sleep(0.5)
+
+
+async def _disconnect(client: Any) -> None:
+    try:
+        await client.disconnect()
+    except Exception:
+        log.debug("disconnect failed", exc_info=True)
+
+
 class WattcycleBattery(BatteryDriver):
     controls_charge = True
     # DP 1 temperature and DP 70 voltage protection; DP 50 carries live values
@@ -448,7 +473,7 @@ class WattcycleBattery(BatteryDriver):
         address: str,
         clock: Callable[[], float] = time.time,
         *,
-        client_factory: Callable[[Any], Any] = WattcycleClient,
+        client_factory: Callable[[Any], Any] = _Client,
         find: Callable[[str], Awaitable[Any]] | None = None,
     ):
         # find: how to look the device up before connecting (SharedScanner.find);
@@ -476,9 +501,14 @@ class WattcycleBattery(BatteryDriver):
             raise DriverError(f"battery I/O failed: {exc!r}") from exc
         finally:
             try:
-                await client.disconnect()
-            except Exception:
-                log.debug("disconnect failed", exc_info=True)
+                await _disconnect(client)
+            finally:  # also when cancelled meanwhile
+                # The library does nothing when the link has already dropped, but
+                # only BleakClient.disconnect() closes its D-Bus connection, and
+                # the bus allows 256. A second call returns at once.
+                inner = getattr(client, "_client", None)
+                if inner is not None:
+                    await _disconnect(inner)
 
     async def read(self) -> BatteryReading:
         async def work(client: Any) -> BatteryReading:

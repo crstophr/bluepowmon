@@ -28,6 +28,7 @@ from bluepowmon.drivers import (
     Rows,
     WriteRejected,
 )
+from bluepowmon.drivers.scan import CONNECT_TIMEOUT_S
 from bluepowmon.readings import ChargerReading
 from bluepowmon.settings import Limit, Setting, Value
 
@@ -353,7 +354,9 @@ class RenogyCharger(ChargerDriver):
         device_id: int = 0x60,
         clock: Callable[[], float] = time.time,
         *,
-        client_factory: Callable[[Any], Any] = BleakClient,
+        client_factory: Callable[[Any], Any] = lambda target: BleakClient(
+            target, timeout=CONNECT_TIMEOUT_S
+        ),
         timeout: float = 5.0,
         find: Callable[[str], Awaitable[Any]] | None = None,
         hold_open: bool = False,

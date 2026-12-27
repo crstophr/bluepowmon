@@ -1,10 +1,11 @@
+import asyncio
 import dataclasses
 import struct
 from types import SimpleNamespace
 
 import pytest
 from wattcycle_ble.models import AnalogQuantity, WarningInfo
-from wattcycle_ble.protocol import modbus_crc16
+from wattcycle_ble.protocol import AUTH_KEY, AUTH_UUID, NOTIFY_UUID, WRITE_UUID, modbus_crc16
 
 from bluepowmon.drivers.wattcycle import (
     CHARGE_MOS_OFF,
@@ -212,6 +213,116 @@ async def test_connect_failure_is_driver_error_and_disconnects():
     with pytest.raises(DriverError) as ei:
         await drv.read()
     assert isinstance(ei.value.__cause__, OSError)
+    assert stub.disconnects == 1
+
+
+class FakeBleak:
+    """Stands in for BleakClient underneath the library's client."""
+
+    def __init__(self, replies=None, connect_error=None, drops=False):
+        self.replies = replies or {}
+        self.connect_error = connect_error
+        self.drops = drops  # the link is lost during the first command
+        self.is_connected = False
+        self.built_with = None
+        self.connects = 0
+        self.disconnects = 0
+        self.calls = []
+
+    def __call__(self, target, **kw):  # patched in for the class itself
+        self.built_with = (target, kw)
+        return self
+
+    async def connect(self):
+        self.connects += 1
+        if self.connect_error is not None:
+            raise self.connect_error
+        self.is_connected = True
+
+    async def disconnect(self):
+        self.disconnects += 1
+        self.is_connected = False
+
+    async def start_notify(self, char, handler):
+        self.calls.append(("notify", char))
+        self.handler = handler
+
+    async def stop_notify(self, char):
+        self.calls.append(("stop", char))
+
+    async def write_gatt_char(self, char, data, response=True):
+        assert response is False
+        self.calls.append((char, bytes(data)))
+        if char != WRITE_UUID:
+            return
+        if self.drops:
+            self.is_connected = False
+            raise OSError("not connected")
+        self.handler(None, bytearray(self.replies[struct.unpack(">H", data[4:6])[0]]))
+
+
+def on_bleak(monkeypatch, bleak):
+    """A battery with its default client, on a fake Bluetooth stack."""
+    async def no_wait(_seconds):
+        pass
+
+    monkeypatch.setattr("bluepowmon.drivers.wattcycle.BleakClient", bleak)
+    monkeypatch.setattr("wattcycle_ble.client.BleakClient", bleak)  # never the real one
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+    return WattcycleBattery("AA:BB:CC:DD:EE:01")
+
+
+async def test_a_link_that_drops_mid_session_is_still_disconnected(monkeypatch):
+    bleak = FakeBleak(drops=True)
+    with pytest.raises(DriverError):
+        await on_bleak(monkeypatch, bleak).read()
+    assert bleak.connects == 1
+    assert bleak.disconnects >= 1
+
+
+async def test_a_failed_connect_is_disconnected(monkeypatch):
+    bleak = FakeBleak(connect_error=TimeoutError())
+    with pytest.raises(DriverError) as ei:
+        await on_bleak(monkeypatch, bleak).read()
+    assert isinstance(ei.value.__cause__, TimeoutError)
+    assert bleak.disconnects >= 1
+
+
+async def test_the_connect_limit_is_passed_on(monkeypatch):
+    bleak = FakeBleak(good_replies())
+    assert (await on_bleak(monkeypatch, bleak).read()).soc == 50
+    assert bleak.built_with == ("AA:BB:CC:DD:EE:01", {"timeout": 10.0})
+    # the same opening as the library's own connect
+    assert bleak.calls[:2] == [("notify", NOTIFY_UUID), (AUTH_UUID, AUTH_KEY)]
+    assert not bleak.is_connected
+
+
+@pytest.mark.parametrize("error", [OSError("bus gone"), asyncio.CancelledError()])
+async def test_a_failing_library_disconnect_does_not_skip_the_inner_one(error):
+    drv, stub = make(good_replies())
+    stub._client = FakeBleak()
+
+    async def disconnect():
+        raise error
+
+    stub.disconnect = disconnect
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await drv.read()
+    else:
+        await drv.read()
+    assert stub._client.disconnects == 1
+
+
+async def test_a_failing_inner_disconnect_does_not_spoil_the_reading():
+    drv, stub = make(good_replies())
+    stub._client = FakeBleak()
+
+    async def disconnect():
+        raise OSError("bus gone")
+
+    stub._client.disconnect = disconnect
+    assert (await drv.read()).soc == 50
     assert stub.disconnects == 1
 
 

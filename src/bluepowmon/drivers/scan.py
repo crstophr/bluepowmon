@@ -18,9 +18,11 @@ from bluepowmon.drivers import DriverError
 
 log = logging.getLogger(__name__)
 
-# with a connect (10 s) and the reads after it, inside the service's
-# DRIVER_TIMEOUT_S; a weak battery signal needs more than bleak's 10 s
+# A call takes at most this long to find the device and CONNECT_TIMEOUT_S to
+# connect, which leaves 15 s for the exchange before the service's
+# DRIVER_TIMEOUT_S. A weak battery signal needs more than bleak's 10 s scan.
 FIND_TIMEOUT_S = 20.0
+CONNECT_TIMEOUT_S = 10.0  # for the drivers' BleakClient; bleak's default is 30 s
 
 
 class SharedScanner:
