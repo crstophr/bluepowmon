@@ -5,11 +5,12 @@ here reaches a device or the database but through ControlApi.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import PurePosixPath
@@ -123,6 +124,26 @@ async def _change(request: Request) -> tuple[str, str, Any]:
     return target, key, value
 
 
+async def _while_connected(request: Request, work: Coroutine[Any, Any, Any]) -> Any:
+    """The result of ``work``, which is cancelled when the client goes away. Only for
+    what reads: nothing else watches for that."""
+    async def left() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    tasks = working, leaving = asyncio.create_task(work), asyncio.create_task(left())
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if not working.done():
+            leaving.result()  # raises if it failed
+            raise ClientDisconnect
+        return working.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 # --- the routes ---------------------------------------------------------------
 
 def _routes(api: ControlApi) -> list[Route]:
@@ -142,9 +163,9 @@ def _routes(api: ControlApi) -> list[Route]:
         points = _number(request, "points", 300, int)
         if not MIN_POINTS <= points <= MAX_ROWS:
             raise HTTPException(400, f"points: must be from {MIN_POINTS} to {MAX_ROWS}")
-        return api.history(request.path_params["name"], fields or None,
-                           _number(request, "hours", 24.0),
-                           _number(request, "end_hours_ago", 0.0), points)
+        return _while_connected(request, api.history(
+            request.path_params["name"], fields or None, _number(request, "hours", 24.0),
+            _number(request, "end_hours_ago", 0.0), points))
 
     def events(request: Request) -> Any:
         # device= without a name asks for the events of the service itself

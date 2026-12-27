@@ -12,11 +12,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-from test_control_api import SECRETS, SERVER_TOKEN, VOLTS, Rig
+from test_control_api import SECRETS, SERVER_TOKEN, VOLTS, Rig, SlowQuery, in_thread
 from test_mcp_server import accepting, free_port
 
 from bluepowmon import cli, web
 from bluepowmon.config import ServerConfig
+from bluepowmon.listener import serve
 
 ROOT = Path(__file__).parent.parent
 STATIC = ROOT / "src" / "bluepowmon" / "web_static"
@@ -409,6 +410,45 @@ def test_web_reaches_the_service_through_the_control_api_only():
             continue
         ours |= {n for n in names if n.startswith((".", "bluepowmon"))}
     assert ours == {"bluepowmon.control_api"}
+
+
+@pytest.fixture
+async def port(rig):
+    """The web app alone on a loopback port."""
+    stop, port = asyncio.Event(), free_port()
+    task = asyncio.create_task(serve(ServerConfig(host="127.0.0.1", port=port),
+                                     {"/": web.build_app(rig.api)}, stop))
+    await accepting(port)
+    yield port
+    stop.set()
+    await asyncio.wait_for(task, 10)
+
+
+async def test_a_history_query_ends_when_its_client_leaves(rig, port, monkeypatch, caplog):
+    query = SlowQuery(monkeypatch)
+
+    async def ask():
+        _, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /api/devices/house/history HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        await writer.drain()
+        return writer
+
+    async def asked(count):
+        async with asyncio.timeout(5):
+            while rig.api._history_asked != count:
+                await asyncio.sleep(0.01)
+
+    running = await ask()
+    await in_thread(query.began)
+    waiting = await ask()
+    await asked(2)
+    waiting.close()  # its query never begins
+    await asked(1)
+    running.close()
+    await in_thread(query.ended)  # by being told to, not by its own limit
+    await asked(0)
+    assert not query.began.acquire(blocking=False)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 async def test_beside_mcp_on_one_port_with_the_real_loaders(rig, caplog):

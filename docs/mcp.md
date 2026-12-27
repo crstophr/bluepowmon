@@ -268,6 +268,7 @@ See what the service says with `journalctl -u bluepowmon`. Lines about the conne
 | 403 | The name in the address is not accepted. Use the IP address, or add the name to `allowed_hosts` under `[server]` |
 | The service stops with status 78 after you edited the config | The config has an error, and the log names the key. `token`, `host`, `port` and `allowed_hosts` belong under `[server]`, not `[mcp]` |
 | `is busy with another operation` | Another request is using this device. Wait for it to end |
+| `busy with other history requests` | Eight history requests are running or waiting, from all clients together. Try again in a moment |
 | `was not free within 60 s` | The device was being polled, or others were using Bluetooth. Try again |
 | `at most 10 changes can be made in 10 minutes` | Wait for the time given in the message. If you did not make these changes, look at the change log and set a token |
 | `allow_writes is false` | Device settings are locked. Only you can change that, in the config file |

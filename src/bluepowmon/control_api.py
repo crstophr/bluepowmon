@@ -66,6 +66,7 @@ MAX_HOURS = 10 * 366 * 24
 MAX_ROWS = 500
 MAX_ARGUMENT = 100  # characters in a text from the client; longer ones are refused
 MAX_FIELDS = 50
+MAX_QUERIES = 8  # of the history, one running and the rest waiting, all clients together
 MAX_TEXT = 1500  # characters in any text that leaves; the rest is cut off
 MAX_ERROR_TEXT = 300  # likewise for the text of a driver's error
 NEXT_STEP = (
@@ -331,6 +332,7 @@ class ControlApi:
         # by device: the last read on request, with its monotonic and wall time
         self._live: dict[str, tuple[float, float, dict[int, bytes], Any]] = {}
         self._history_turn = asyncio.Lock()
+        self._history_asked = 0  # queries that run or wait
         self._config_secrets = _config_secrets(service.file_config)
         # by device name and private setting, as far as known; old ones stay, as old
         # texts can hold them
@@ -558,18 +560,22 @@ class ControlApi:
         """In a thread, and one at a time: the alerts need the same few threads to look
         up their server. The query ends when the caller goes away or the service stops,
         because the process waits for its threads before it ends."""
+        if self._history_asked >= MAX_QUERIES:
+            raise ApiError("busy with other history requests; try again in a moment")
         gone = threading.Event()
-        async with self._history_turn:
-            try:
+        self._history_asked += 1
+        try:
+            async with self._history_turn:
                 return await asyncio.to_thread(
                     query_history, self._db_path, *query,
                     stop=lambda: gone.is_set() or self._service.stopping)
-            except sqlite3.OperationalError:
-                if self._service.stopping:
-                    raise ApiError("the service is stopping") from None
-                raise
-            finally:
-                gone.set()
+        except sqlite3.OperationalError:
+            if self._service.stopping:
+                raise ApiError("the service is stopping") from None
+            raise
+        finally:
+            gone.set()
+            self._history_asked -= 1
 
     def events(self, hours: float, limit: int, device: str | None = None) -> list[dict]:
         """Past alerts and notes, newest first; with ``device`` those of one device,

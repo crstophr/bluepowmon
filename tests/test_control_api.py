@@ -898,6 +898,26 @@ async def test_a_history_query_ends_with_its_caller(rig, monkeypatch):
             await ask
 
 
+async def test_only_so_many_history_queries_wait(rig, monkeypatch):
+    query = SlowQuery(monkeypatch)
+    asks = [asyncio.create_task(rig.api.history("house", None, 1, 0, 1))
+            for _ in range(control_api.MAX_QUERIES)]
+    await in_thread(query.began)
+    with pytest.raises(ApiError, match="busy with other history requests"):
+        await asyncio.wait_for(rig.api.history("house", None, 1, 0, 1), 5)
+    asks[-1].cancel()  # one that waits makes room
+    with pytest.raises(asyncio.CancelledError):
+        await asks.pop()
+    asks.append(asyncio.create_task(rig.api.history("house", None, 1, 0, 1)))
+    await asyncio.sleep(0.05)
+    assert not asks[-1].done()
+    for ask in asks:
+        ask.cancel()
+    await asyncio.gather(*asks, return_exceptions=True)
+    await in_thread(query.ended)
+    assert rig.api._history_asked == 0
+
+
 async def test_a_history_query_ends_when_the_service_stops(rig, monkeypatch):
     query = SlowQuery(monkeypatch)
     ask = asyncio.create_task(rig.api.history("house", None, 1, 0, 1))
