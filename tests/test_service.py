@@ -1021,8 +1021,9 @@ async def test_a_cycling_load_gives_one_discharge_guard_message_a_day(clock, sto
         "charge_on_sent", "discharge_guard", "guard_on"]
     [guard] = [e for e in rig.rec.events if e.key == "discharge_guard"]
     assert guard.kind == "raised" and guard.message == (
-        "Discharge guard on: charging stays allowed until a charger has kept charging the "
-        "battery for a while, or the loads have been off for some hours")
+        "Discharge guard: a load drew a large current while charging was off. To protect the "
+        "battery's charge switch, charging is allowed when such a load comes and for some "
+        "time after it")
 
 
 async def test_a_cycling_load_on_weak_solar_gives_few_messages_a_day(clock, store):
@@ -1033,11 +1034,12 @@ async def test_a_cycling_load_on_weak_solar_gives_few_messages_a_day(clock, stor
 
 
 class CyclingBattery(FakeBattery):
-    """800 Ah, read once a minute. The state of charge follows the current, and there is
+    """Read once a minute. The state of charge follows the current, and there is
     no charge current while the Charge MOS is off."""
 
-    def __init__(self, soc, current):
+    def __init__(self, soc, current, capacity_ah):
         super().__init__([bat(int(soc), on=False)])
+        self.capacity_ah = capacity_ah
         self.soc = self.peak = soc
         self._current, self._minute = current, 0
 
@@ -1046,29 +1048,34 @@ class CyclingBattery(FakeBattery):
         amps = self._current(self._minute)
         if not r.charge_mos_on or self.soc >= 100:
             amps = min(amps, 0.0)
-        self.soc = min(100.0, self.soc + amps / 60 / 8)
+        self.soc = min(100.0, self.soc + amps / 60 / self.capacity_ah * 100)
         self.peak = max(self.peak, self.soc)
         r = replace(r, soc=int(self.soc), current=amps, ts=WALL0 + 60 * self._minute)
         self._minute += 1
         return r
 
 
-@pytest.mark.parametrize("current,soc,writes,alerts,notes", [
-    (lambda m: -6.0 if m % 30 < 12 else -0.3, 58, 1, 1, 2),  # a fridge
-    (lambda m: -6.0 if m % 27 < 12 else 2.0, 58, 24, 12, 24),  # weak solar, in the band all day
-    # a strong charger, above the band: two alerts and four notes for each load
-    (lambda m: -6.0 if m % 30 < 3 else 20.0, 65, 96, 97, 192),
+@pytest.mark.parametrize("current,soc,capacity_ah,writes", [
+    # large enough to stay in the band all day
+    pytest.param(lambda m: -6.0 if m % 30 < 12 else -0.3, 58, 800, 1, id="fridge"),
+    pytest.param(lambda m: -6.0 if m % 27 < 12 else 2.0, 58, 800, 9, id="weak solar"),
+    # above the band; the patterns (i) to (iii) of test_controller.py
+    pytest.param(lambda m: -6.0 if m < 5 or 30 <= m < 35 else 2.0 if m < 35 else 60.0,
+                 61, 100, 4, id="solar, then strong"),
+    pytest.param(lambda m: -6.0 if m % 30 < 3 else 20.0, 65, 100, 8, id="strong, with loads"),
+    pytest.param(lambda m: -6.0 if m < 5 else 0.0 if m % 9 == 0 else 60.0,
+                 65, 100, 2, id="strong, with gaps"),
 ])
 async def test_messages_and_writes_of_a_day_with_loads(
-        clock, store, current, soc, writes, alerts, notes):
-    b = CyclingBattery(soc, current)
+        clock, store, current, soc, capacity_ah, writes):
+    b = CyclingBattery(soc, current, capacity_ah)
     rig = Rig(clock, store, config(), b)
     await rig.polls(24 * 60)
-    sent = [(e.key, e.kind) for e in rig.rec.events]
-    raised = [e for e in sent if e[1] != "note"]
     assert len(b.writes) <= writes, len(b.writes)
-    assert len(raised) <= alerts, raised
-    assert len(sent) - len(raised) <= notes, len(sent) - len(raised)
+    # all alert keys; the notes are in the log and the history but are not sent out
+    sent = [(e.key, e.kind) for e in rig.rec.events if e.tier is not Tier.INFO]
+    assert len(sent) <= 4, sent
+    assert sent.count(("discharge_guard", "raised")) == 1
 
 
 # --- a low cell --------------------------------------------------------------

@@ -580,16 +580,86 @@ def strong_and_loads(m):
 
 
 def test_a_strong_charger_with_frequent_loads():
-    # The costly case, and there is no bound on the overshoot: each load starts the guard
-    # again, and each time the charger adds 10 minutes of charge. It fills the battery in
-    # some hours. What holds: that much per load at most, and one report.
+    # The loads win: after two early ends the battery charges until they stop, rather than
+    # the Charge MOS switching with every load.
     seen = []
-    commands, _ = simulate(ctl(), 24, strong_and_loads, soc=65, capacity_ah=100, seen=seen)
-    soc = [s for s, _ in seen]
-    assert all(b - a <= 4 for a, b in zip(soc, soc[30:], strict=False))
-    assert len(commands) <= 96
-    reported = [d.guard_above_soc is not None for _, d in seen]
-    assert reported == sorted(reported) and reported[-1]
+    commands, events = simulate(
+        ctl(), 24, strong_and_loads, soc=65, capacity_ah=100, seen=seen)
+    assert len(commands) <= 8, commands
+    assert commands[-1][1] is Command.CHARGE_ON and events[-1][1] == "guard_on"
+    # one report and one chain, from their start to the end of the day
+    for flags in ([d.guard_above_soc is not None for _, d in seen],
+                  [d.guard_chain for _, d in seen]):
+        assert flags == sorted(flags) and flags[-1]
+
+
+def early_end(c, t, soc=70):
+    """Start the guard and connect a charger, both at this state of charge: does the
+    guard end after 10 minutes? The time is the first of 120 s with a load."""
+    draw = reading(soc=soc, current=-6.0, charge_on=False)
+    for s in (0, 60):
+        step(c, t + s, S, draw)
+    step(c, t + 120, S, on(20.0, soc=soc))
+    return not step(c, t + 720, S, on(20.0, soc=soc)).guard_active
+
+
+def two_early_ends():
+    """A chain that began at 61 % and has had its two early ends, until 2660 s."""
+    c = ctl()
+    charger_release_s(c, 0)  # below the overshoot, so not one of them
+    assert early_end(c, 1000) and early_end(c, 2000)
+    return c
+
+
+def test_after_two_early_ends_only_the_end_of_the_loads_ends_the_guard():
+    c = two_early_ends()
+    assert not early_end(c, 3000)  # the last load at 3060 s
+    for t in range(3780, 3060 + 21600, 60):
+        d = step(c, t, S, on(20.0, soc=90))
+        assert d.guard_active and d.wanted_on and d.command is Command.NONE
+    d = step(c, 3060 + 21600, S, on(20.0, soc=90))
+    assert "guard_off" in d.events and d.command is Command.CHARGE_OFF
+
+
+def test_a_new_chain_has_its_early_ends_again():
+    c = two_early_ends()
+    d = step(c, 2720 + 21600, S, reading(soc=61, charge_on=False))
+    assert not d.guard_chain
+    charger_release_s(c, 25_000)
+    assert early_end(c, 26_000)
+
+
+def test_a_change_of_mode_ends_the_chain():
+    c = two_early_ends()
+    d = step(c, 2800, T, reading(soc=61, charge_on=True))
+    assert not d.guard_chain and d.guard_above_soc is None
+    step(c, 2860, S, reading(soc=61, charge_on=False))
+    charger_release_s(c, 2900)
+    # the early ends count anew, and the overshoot is from the 61 % of this chain
+    draw = reading(soc=61, current=-6.0, charge_on=False)
+    step(c, 9000, S, draw)
+    step(c, 9060, S, draw)
+    assert step(c, 9120, S, on(20.0, soc=63)).guard_above_soc is None
+    assert step(c, 9180, S, on(20.0, soc=64)).guard_above_soc == 60
+
+
+def test_a_change_of_mode_while_the_guard_is_on_begins_a_new_chain():
+    c = ctl()
+    for t in (0, 30):
+        step(c, t, T, reading(soc=90, current=-6.0, charge_on=False))
+    d = step(c, 60, S, on(-6.0, soc=70))  # not from the 90 % in travel mode
+    assert d.guard_active and d.guard_chain
+    assert step(c, 120, S, on(20.0, soc=72)).guard_above_soc is None
+    assert step(c, 180, S, on(20.0, soc=73)).guard_above_soc == 60
+
+
+def test_the_chain_lasts_until_the_guard_has_been_off_for_hours():
+    c = ctl()
+    assert not step(c, 0, S, reading(soc=61, charge_on=False)).guard_chain
+    off = 1000 + 60 + charger_release_s(c, 1000)
+    for t, chain in ((off, True), (off + 21599, True), (off + 21600, False)):
+        d = step(c, t, S, reading(soc=61, charge_on=False))
+        assert not d.guard_active and d.guard_chain is chain
 
 
 def test_the_guard_ends_after_the_loads_have_been_gone_for_hours():
@@ -646,6 +716,22 @@ def test_a_guard_above_the_band_respects_the_cold_rule(why):
     for i in range(1, 30):  # a load again, and the battery has switched charging off
         t = 60 + 600 * i
         r = reading(soc=70, current=-6.0, charge_on=False, ts=t, **why)
+        d = step(c, t, S, r, age=age)
+        assert d.guard_active and d.command is Command.NONE
+        assert (d.wanted_on is None) if age > 300 else d.cold_blocked
+        assert c.shutdown_command(r, age) is Command.NONE
+
+
+@pytest.mark.parametrize("why", [
+    {"temp": -1.0}, {"temp": None}, {"temp": 200.0}, {"stale": True}])
+def test_a_guard_without_early_ends_respects_the_cold_rule(why):
+    why = dict(why)
+    age = 301.0 if why.pop("stale", False) else 5.0
+    c = two_early_ends()
+    assert not early_end(c, 3000)
+    for i in range(1, 30):  # the battery has switched charging off
+        t = 3720 + 600 * i
+        r = reading(soc=90, current=-6.0, charge_on=False, ts=t, **why)
         d = step(c, t, S, r, age=age)
         assert d.guard_active and d.command is Command.NONE
         assert (d.wanted_on is None) if age > 300 else d.cold_blocked

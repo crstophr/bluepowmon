@@ -63,8 +63,10 @@ shore_power_in_storage = true
 #   large, and the current has been below discharge_release_a for discharge_release_s.
 # Then the state of charge decides again. A load that comes and goes, like a fridge, so
 # does not switch charging on and off all day.
-# A strong charger with frequent large loads can still charge the battery far above
-# high_soc, 10 minutes for each load. The alert guard_above_band then warns.
+# With a strong charger and frequent large loads the loads win: after two of those ends
+# above the band only the second way is left, so the battery charges, up to full, until
+# the loads have gone. The alert guard_above_band warns about it. The count starts again
+# when the guard has been off for discharge_guard_linger_s, or the mode changes.
 # Discharge current (A) that triggers the discharge guard.
 discharge_guard_a = 5.0
 # Seconds the guard current must be held before acting.

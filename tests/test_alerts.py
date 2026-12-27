@@ -118,7 +118,7 @@ ROWS = [
      {"mode": S, "battery": bat(soc=50, charge_mos_on=False), "decision": dec(wanted_on=False),
           "soc_24h_ago": 51}),
     ("unrequested_mos_off", Tier.WARNING, {"battery": bat(discharge_mos_on=False)}, {}),
-    ("discharge_guard", Tier.WARNING, {"decision": dec(guard_active=True)}, {}),
+    ("discharge_guard", Tier.WARNING, {"decision": dec(guard_chain=True)}, {}),
     ("guard_above_band", Tier.WARNING, {"mode": S, "decision": dec(guard_above_soc=60)}, {}),
     ("mos_warm_charge_off", Tier.WARNING,
      {"battery": bat(charge_mos_on=False, mos_temp_c=61.0), "decision": dec(wanted_on=False)},
@@ -438,13 +438,22 @@ def test_loads_above_the_band_show_the_present_state_of_charge():
     assert kinds(run(eng, [0], battery=None, **above), "guard_above_band") == []
     [ev] = [e for e in run(eng, [60], battery=bat(soc=64), **above)
             if e.key == "guard_above_band"]
-    text = "Loads keep overriding the storage band: state of charge {}% (limit 60%)"
+    text = ("Loads keep overriding the storage band. If they go on, the battery charges until "
+            "some hours after they stop: state of charge {}% (limit 60%)")
     assert ev.kind == "raised" and ev.message == text.format(64)
     assert kinds(run(eng, [120], battery=bat(soc=71), **above), "guard_above_band") == []
     assert shown() == [text.format(71)]
     run(eng, [180], battery=None, **above)
     assert shown() == [text.format(71)]
     assert kinds(run(eng, [240], mode=S, battery=bat(soc=59)), "guard_above_band") == ["cleared"]
+
+
+def test_the_discharge_guard_is_one_alert_while_it_goes_off_and_on():
+    eng = engine()
+    chain = [dec(guard_active=active, guard_chain=True) for active in (True, False, True, False)]
+    events = [e for i, d in enumerate(chain) for e in run(eng, [60 * i], decision=d)]
+    assert kinds(events, "discharge_guard") == ["raised"]
+    assert kinds(run(eng, [300]), "discharge_guard") == ["cleared"]
 
 
 def test_no_charge_current_waits_for_the_end_of_the_discharge_guard():
