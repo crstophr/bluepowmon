@@ -724,6 +724,14 @@ async def test_status(rig):
     assert not {"details", "registers"} & (house["reading"].keys() | dcdc["reading"].keys())
 
 
+async def test_status_says_from_which_age_on_a_reading_is_stale(rig):
+    limit = rig.api.status()["stale_after_s"]
+    assert limit == control_api.READING_MAX_AGE_S
+    for wait, stale in ((limit, False), (1, True)):
+        rig.clock.advance(wait)
+        assert {d["stale"] for d in rig.api.status()["devices"].values()} == {stale}
+
+
 @pytest.mark.parametrize("change,text", [
     ({"wanted_on": None}, "no recent reading"),
     ({"guard_active": True}, "load"),

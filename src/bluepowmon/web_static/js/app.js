@@ -67,7 +67,7 @@ function Menu({ current, version }) {
 function Lost({ state }) {
   return html`
     <p class="lost"><strong>No connection to the Pi.</strong> ${state.lost}. Trying again.
-      ${state.status && ` The values below are from ${localTime(state.receivedAt)}.`}</p>`;
+      ${state.status && ` The values below are from ${localTime(state.askedAt)}.`}</p>`;
 }
 
 /** A fault in one screen leaves the menu usable. */

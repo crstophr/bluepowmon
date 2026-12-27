@@ -463,10 +463,11 @@ class ControlApi:
 
         ``values`` has the declared fields of the last reading by key; a field
         without a value is left out. ``stale`` says that reading is too old to count
-        as the present, and then there is no ``estimate``."""
+        as the present, and then there is no ``estimate``. That is once it is older than
+        ``stale_after_s``, for a client that shows a status for some time."""
         with self._errors():
             return self._clean({
-                "time": _iso(self._wall()),
+                "time": _iso(self._wall()), "stale_after_s": READING_MAX_AGE_S,
                 "devices": {name: self._device_status(self._monitor(name), state)
                             for name, state in self._service.snapshot().items()}})
 

@@ -1,6 +1,6 @@
 // The first screen: active alerts, and a card for every battery with its chargers.
 import { html, useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
-import { history } from "./api.js";
+import { freshness, history } from "./api.js";
 import { age, estimate, fieldParts, parts, show, sign } from "./format.js";
 
 const TIERS = ["urgent", "warning", "info"];
@@ -9,15 +9,10 @@ const LINE_POINTS = 96;
 const LINE_EVERY_MS = 300000;
 const LINE_RETRY_MS = 30000;
 
-export function Overview({ catalogue, status, receivedAt, lost }) {
-  const waited = (Date.now() - receivedAt) / 1000;
-  const devices = catalogue.devices.filter((d) => d.name in status.devices).map((declared) => {
-    const now = status.devices[declared.name];
-    return {
-      ...declared, now, age: now.age_s === null ? null : now.age_s + waited,
-      old: now.stale || lost !== null,
-    };
-  });
+export function Overview(state) {
+  const { catalogue, status, askedAt } = state;
+  const devices = catalogue.devices.filter((d) => d.name in status.devices)
+    .map((d) => ({ ...d, now: status.devices[d.name], ...freshness(state, d.name) }));
   const batteries = devices.filter((d) => d.kind === "battery");
   const chargers = devices.filter((d) => d.kind !== "battery");
   const linked = (battery) => chargers.filter((c) => c.battery === battery.name);
@@ -26,7 +21,7 @@ export function Overview({ catalogue, status, receivedAt, lost }) {
     <${Alerts} devices=${devices} />
     <div class="cards">
       ${batteries.map((b) => html`
-        <${Battery} key=${b.name} device=${b} chargers=${linked(b)} time=${receivedAt} />`)}
+        <${Battery} key=${b.name} device=${b} chargers=${linked(b)} time=${askedAt} />`)}
       ${others.map((c) => html`
         <article key=${c.name} class=${c.old ? "card old" : "card"}>
           <${Heading} device=${c} />
@@ -78,7 +73,7 @@ function Battery({ device, chargers, time }) {
 }
 
 function Heading({ device, level = "h2" }) {
-  const note = device.now.stale && device.age !== null ? ", old reading" : "";
+  const note = device.stale && device.age !== null ? ", old reading" : "";
   return html`
     <header><${level}>${device.name}</${level}><span>${age(device.age)}${note}</span></header>`;
 }
@@ -108,6 +103,7 @@ function Mode({ device }) {
 
 function DayLine({ device, field, time }) {
   const [found, setFound] = useState(null);
+  const [failed, setFailed] = useState(false);
   const due = useRef(0);
   useEffect(() => { // runs with every status, so only while the page is visible
     if (Date.now() < due.current) return;
@@ -115,24 +111,28 @@ function DayLine({ device, field, time }) {
     history(device, [field.key], LINE_HOURS, LINE_POINTS).then((answer) => {
       setFound(answer);
       due.current = Date.now() + LINE_EVERY_MS;
-    }).catch(() => { due.current = Date.now() + LINE_RETRY_MS; });
+    }).catch(() => {
+      setFailed(true);
+      due.current = Date.now() + LINE_RETRY_MS;
+    });
   }, [time]);
   const points = (found?.points ?? []).filter((p) => typeof p[field.key]?.avg === "number")
-    .map((p) => [Date.parse(p.time), p[field.key].avg]);
+    .map((p) => ({ t: Date.parse(p.time), ...p[field.key] }));
   if (!points.length) {
-    return html`<p class="day">${found ? "No readings in the last 24 h" : "Last 24 h: loading…"}</p>`;
+    const text = failed ? "Last 24 h: could not be loaded" : "Last 24 h: loading…";
+    return html`<p class="day">${found ? "No readings in the last 24 h" : text}</p>`;
   }
-  const values = points.map(([, v]) => v);
-  const lowest = Math.min(...values), highest = Math.max(...values);
-  const text = `Last 24 h: ${show(lowest)} to ${show(highest, field.unit)}`;
+  const lowest = Math.min(...points.map((p) => p.min));
+  const highest = Math.max(...points.map((p) => p.max));
+  const text = `Last 24 h: ${parts(lowest, field.unit)[0]} to ${show(highest, field.unit)}`;
   const start = Date.parse(found.start), length = Date.parse(found.end) - start;
   const x = (t) => (100 * (t - start) / length).toFixed(2);
   const y = (v) => (38 - 36 * v / 100).toFixed(2); // 0 to 100 %, clear of the edges
   const gap = 2500 * found.bucket_s;
   const runs = [];
-  points.forEach(([t, v], i) => {
-    if (!i || t - points[i - 1][0] > gap) runs.push([]);
-    runs.at(-1).push([x(t), y(v)]);
+  points.forEach(({ t, avg }, i) => {
+    if (!i || t - points[i - 1].t > gap) runs.push([]);
+    runs.at(-1).push([x(t), y(avg)]);
   });
   const path = (run) => `M${run.map((p) => p.join(" ")).join("L")}h.01`;
   return html`

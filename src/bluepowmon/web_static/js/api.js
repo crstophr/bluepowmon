@@ -75,40 +75,54 @@ function covers(catalogue, status) {
 }
 
 /**
+ * How old the last reading of a device is at this moment, in seconds or null, going by
+ * the state of connect(). `stale`: too old to count as the present. `old`: that, or
+ * there is no connection, so do not show it as the present.
+ */
+export function freshness({ status, askedAt, lost }, name) {
+  const { age_s, stale } = status.devices[name];
+  const age = age_s === null ? null : age_s + Math.max(0, Date.now() - askedAt) / 1000;
+  const past = stale || age === null || age > status.stale_after_s;
+  return { age, stale: past, old: past || lost !== null };
+}
+
+/**
  * Asks for the status every few seconds while the page is visible, and tells
- * `changed` the state of the connection each time:
+ * `changed` the state of the connection each time, also when only time has passed:
  *   catalogue, status   the last ones received, or null
- *   receivedAt          when the status came (Date.now)
+ *   askedAt             when that status was asked for (Date.now). Not when it came: a
+ *                       page that was asleep can get the answer long after
  *   lost                null, or why there has been no answer for some time
  *   token               null, or "missing" or "refused": nothing is asked until
  *                       useToken gives another one
  */
 export function connect(changed) {
-  let state = { catalogue: null, status: null, receivedAt: 0, lost: null, token: null };
+  let state = { catalogue: null, status: null, askedAt: 0, lost: null, token: null };
   let timer, failures = 0, busy = false;
   const visible = () => document.visibilityState === "visible";
   const set = (change) => changed(state = { ...state, ...change });
 
   async function poll() {
     clearTimeout(timer);
-    if (busy || state.token || !visible()) return;
+    if (state.token || !visible()) return;
+    set({}); // the page may have been hidden or asleep: its values have aged
+    if (busy) return;
     busy = true;
     const began = Date.now();
     const options = { timeout: POLL_TIMEOUT_MS };
     try {
       const status = await send("/api/status", options);
-      const receivedAt = Date.now();
       let { catalogue } = state;
       // after an interruption it may be another version, or have another config file
       if (failures || !covers(catalogue, status)) {
         catalogue = await send("/api/catalogue", options);
       }
       failures = 0;
-      set({ catalogue, status, receivedAt, lost: null });
+      set({ catalogue, status, askedAt: began, lost: null });
     } catch (error) {
       if (error.status !== 401 && visible()) { // a hidden page may have had no network
         failures += 1;
-        if (failures >= LOST_AFTER) set({ lost: error.message });
+        set(failures >= LOST_AFTER ? { lost: error.message } : {});
       }
     } finally {
       busy = false;
