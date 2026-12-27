@@ -27,6 +27,7 @@ from bluepowmon.drivers import (
     Find,
     Rows,
     WriteRejected,
+    check_ble_address,
 )
 from bluepowmon.drivers.scan import CONNECT_TIMEOUT_S
 from bluepowmon.readings import ChargerReading
@@ -222,6 +223,7 @@ class RenogyConfig(DeviceConfig):
     hold_open: bool = False  # keep one connection open instead of one per poll
 
     def validate(self) -> None:
+        check_ble_address(self.address)
         if not 1 <= self.device_id <= 255:
             raise ValueError(f"device_id: must be from 1 to 255, got {self.device_id}")
 

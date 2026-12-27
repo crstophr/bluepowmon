@@ -47,6 +47,7 @@ from bluepowmon.drivers import (
     Find,
     Rows,
     WriteRejected,
+    check_ble_address,
     check_cold_limits,
 )
 from bluepowmon.drivers.scan import CONNECT_TIMEOUT_S
@@ -455,7 +456,14 @@ async def _disconnect(client: Any) -> None:
         log.debug("disconnect failed", exc_info=True)
 
 
+@dataclasses.dataclass(frozen=True)
+class WattcycleConfig(DeviceConfig):
+    def validate(self) -> None:
+        check_ble_address(self.address)
+
+
 class WattcycleBattery(BatteryDriver):
+    config_type = WattcycleConfig
     controls_charge = True
     # DP 1 temperature and DP 70 voltage protection; DP 50 carries live values
     watched_settings = frozenset({1, 70})
@@ -465,7 +473,7 @@ class WattcycleBattery(BatteryDriver):
     fields = _FIELDS
 
     @classmethod
-    def from_config(cls, cfg: DeviceConfig, find: Find) -> WattcycleBattery:
+    def from_config(cls, cfg: WattcycleConfig, find: Find) -> WattcycleBattery:
         return cls(cfg.address, find=find)
 
     def __init__(

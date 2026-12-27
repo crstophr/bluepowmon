@@ -26,7 +26,7 @@ import httpx
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, Device
 from bluepowmon.delivery import Delivery
-from bluepowmon.drivers import BatteryDriver, ChargerDriver, Driver
+from bluepowmon.drivers import BatteryDriver, ChargerDriver, Driver, normal_address
 from bluepowmon.monitor import (
     DRIVER_TIMEOUT_S,
     POLL_CALLS,
@@ -462,8 +462,8 @@ class Service:
         besides its poll."""
         monitors = self.devices.values()
         turns = math.ceil(len(self.devices) / self.config.poll.max_parallel)
-        shared = max(Counter(m.device.config.address.upper() for m in monitors).values(),
-                     default=1)
+        shared = max(Counter(normal_address(m.device.config.address)
+                             for m in monitors).values(), default=1)
         turn_s = POLL_CALLS * self._rt.driver_timeout_s + self._rt.operation_s
         return self.config.poll.interval_s + turns * shared * turn_s + STALL_MARGIN_S
 

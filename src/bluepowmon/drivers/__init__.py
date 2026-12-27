@@ -24,6 +24,25 @@ Rows = list[tuple[str, str]]
 Find = Callable[[str], Awaitable[Any]]
 
 
+# as bleak takes them: a Bluetooth address, or on macOS a UUID in its place
+_BLE_ADDRESS = re.compile(
+    r"[0-9A-F]{2}(?:(?::[0-9A-F]{2}){5}|(?:-[0-9A-F]{2}){5})"
+    r"|[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}")
+
+
+def normal_address(address: str) -> str:
+    """The one form in which to compare addresses, however they are written."""
+    return address.strip().upper().replace("-", ":")
+
+
+def check_ble_address(address: str) -> None:
+    """For DeviceConfig.validate of a driver that uses Bluetooth LE. ValueError if
+    ``address`` has no known format; the message is logged, so it leaves the value out."""
+    if not _BLE_ADDRESS.fullmatch(address.upper()):
+        raise ValueError("address: must be a Bluetooth address, six pairs of hex digits "
+                         "such as AA:BB:CC:DD:EE:01")
+
+
 class DriverError(Exception):
     """A device read or write failed; no usable data was produced."""
 

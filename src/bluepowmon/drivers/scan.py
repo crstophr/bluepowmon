@@ -14,7 +14,7 @@ from typing import Any
 
 from bleak import BleakScanner
 
-from bluepowmon.drivers import DriverError
+from bluepowmon.drivers import DriverError, normal_address
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ class SharedScanner:
         self._switching = asyncio.Lock()  # held only while starting or stopping
 
     def _on_seen(self, device: Any, _advert: Any) -> None:
-        address = device.address.upper()
+        address = normal_address(device.address)
         for waiter, wanted in self._waiting.items():
             if wanted == address and not waiter.done():
                 waiter.set_result(device)
@@ -48,7 +48,7 @@ class SharedScanner:
     async def find(self, address: str) -> Any:
         """The device, as soon as it is heard. DriverError if it is not."""
         waiter = asyncio.get_running_loop().create_future()
-        self._waiting[waiter] = address.upper()
+        self._waiting[waiter] = normal_address(address)
         try:
             async with asyncio.timeout(self._timeout):
                 await self._start()

@@ -272,8 +272,14 @@ def test_driver_keys_are_read_and_typed(tmp_path, plugins):
     assert isinstance(cfg.devices[0].config.capacity_ah, float)
 
 
+def test_a_third_party_driver_checks_its_own_address(tmp_path, plugins):
+    text = PLUGIN_CONFIG.replace("AA:BB:CC:DD:EE:01", "/dev/made-up")
+    assert load_config(write(tmp_path, text)).devices[0].config.address == "/dev/made-up"
+
+
 def test_no_driver_named_means_the_first_devices(tmp_path):
-    cfg = load_config(write(tmp_path, '[battery]\naddress = "a"\n[charger]\naddress = "b"\n'))
+    cfg = load_config(write(tmp_path, '[battery]\naddress = "AA:BB:CC:DD:EE:01"\n'
+                                      '[charger]\naddress = "AA:BB:CC:DD:EE:02"\n'))
     assert tuple(d.config.driver for d in cfg.devices) == ("wattcycle", "renogy")
 
 
@@ -477,7 +483,7 @@ async def test_monitor_only_battery_reports_discharge_off_and_back(clock, store)
 
 def test_monitor_only_battery_beside_one_that_can_be_switched(tmp_path, plugins):
     text = PLUGIN_CONFIG + (
-        '[batteries.switched]\naddress = "x"\n[control]\nallow_writes = true\n')
+        '[batteries.switched]\naddress = "AA:BB:CC:DD:EE:03"\n[control]\nallow_writes = true\n')
     cfg = load_config(write(tmp_path, text))
     assert {d.name: d.control.allow_writes for d in cfg.enabled("battery")} == {
         "battery": False, "switched": True}

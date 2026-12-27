@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import re
 import tomllib
 from collections import Counter
 from dataclasses import MISSING, dataclass, field, fields, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, get_type_hints
+from urllib.parse import urlsplit
 
-from bluepowmon.drivers import BatteryDriver, DeviceConfig, Driver
+from bluepowmon.drivers import BatteryDriver, DeviceConfig, Driver, normal_address
 from bluepowmon.drivers.registry import DEFAULT_DRIVER, DriverLoadError, load_driver
+
+log = logging.getLogger(__name__)
 
 
 class ConfigError(ValueError):
@@ -116,6 +121,7 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _RESERVED_NAMES = frozenset({"service"})
 
 SERVER_TOKEN_MIN = 16
+_LOW_SOC_WARN = 10  # a storage band that starts below this leaves little if a charge fails
 
 _MODES = {"storage", "travel"}
 _TOP_LEVEL = frozenset(f.name for f in fields(Config)) - {"devices"} | {*KINDS, *KINDS.values()}
@@ -169,7 +175,8 @@ def _driver_config(kind: str, name: str, raw: Any) -> tuple[DeviceConfig, type[D
     except DriverLoadError as exc:
         raise ConfigError(f"{name}.driver: {exc}") from exc
     cfg = replace(_section(name, raw, cls.config_type), driver=driver)
-    if not cfg.address.strip():
+    cfg = replace(cfg, address=cfg.address.strip())
+    if not cfg.address:
         raise ConfigError(f"{name}.address: must not be empty")
     for f in fields(cfg):
         value = getattr(cfg, f.name)
@@ -236,7 +243,7 @@ def _own_alerts(name: str, raw: Any, kind: str) -> dict[str, float]:
 def _check_shared_address(table: str, kind: str, cfg: DeviceConfig,
                           others: list[Device]) -> None:
     for other in others:
-        if other.config.address.upper() != cfg.address.upper():
+        if normal_address(other.config.address) != normal_address(cfg.address):
             continue
         if other.kind == kind and other.config.unit == cfg.unit:
             raise ConfigError(f"{table}: the same device as {other.name}")
@@ -333,6 +340,27 @@ def _validate_control(name: str, control: ControlConfig) -> None:
         )
 
 
+def _check_url(key: str, url: str) -> None:
+    """Refuse what no request could be sent to. The message must not repeat the URL,
+    nor may the exception behind it: both are secrets that would be logged."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # ValueError if it is no number
+        ok = url.startswith(("http://", "https://")) and bool(parts.hostname)
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ConfigError(f"{key}: must be a URL with http:// or https:// and a host name")
+
+
+def _check_db_path(path: str) -> None:
+    # On a development PC with Windows, a path for the Pi is accepted too.
+    if not (Path(path).is_absolute() or PurePosixPath(path).is_absolute()):
+        raise ConfigError(f"db_path: must be a full path to a file, got {path!r}")
+    if os.path.isdir(path):  # unlike Path.is_dir, False where we may not look
+        raise ConfigError(f"db_path: {path} is a directory, not a file")
+
+
 def _validate(poll: PollConfig, notify: NotifyConfig) -> None:
     # poll.*_s and notify.*_s are listed explicitly: a new key there needs its own rule
     _bounded("poll.interval_s", poll.interval_s, 5, POLL_INTERVAL_MAX_S)
@@ -353,16 +381,30 @@ def _validate(poll: PollConfig, notify: NotifyConfig) -> None:
             f"less than notify.deadman_interval_s ({notify.deadman_interval_s})"
         )
     _bounded("notify.urgent_repeat_s", notify.urgent_repeat_s, 60)
+    for key in ("ntfy_url", "deadman_url"):
+        if url := getattr(notify, key):
+            _check_url(f"notify.{key}", url)
+    if "?" in notify.deadman_url and notify.deadman_fail_suffix:
+        raise ConfigError(
+            "notify.deadman_url: deadman_fail_suffix would be added to the part after the "
+            '"?"; set deadman_fail_suffix = "" or use a URL without "?"')
 
 
 def _validate_alerts(name: str, alerts: dict[str, float]) -> None:
+    from bluepowmon.options import _SILENCE  # imports us
+
     for key, value in alerts.items():
-        _bounded(f"{name}.{key}", value)
+        is_duration = key.endswith("_hold_s") or key in _SILENCE
+        _bounded(f"{name}.{key}", value, 0 if is_duration else None)
+
+
+def _table_name(device: Device) -> str:
+    return device.name if device.name == device.kind else f"{KINDS[device.kind]}.{device.name}"
 
 
 def validate_device(device: Device) -> None:
     """The part of validate_config about one device."""
-    table = device.name if device.name == device.kind else f"{KINDS[device.kind]}.{device.name}"
+    table = _table_name(device)
     if device.kind == "battery":  # nothing uses the control of a charger
         _validate_control(f"{table}.control", device.control)
     _validate_alerts(f"{table}.alerts", device.alerts)
@@ -401,12 +443,58 @@ def _face(name: str, raw: Any, cls: type) -> Any:
     return _section(name, raw, cls)
 
 
+def _crossed_pairs(cfg: Config, device: Device) -> list[str]:
+    """A warning for each alert of the device whose raise and clear thresholds are
+    the wrong way round because of a value in the file."""
+    from bluepowmon.alerts import DEFAULT_THRESHOLDS, is_charger_threshold  # both import us
+    from bluepowmon.options import ALERT_PAIRS
+
+    driver = load_driver(device.kind, device.config.driver)
+    alerts = {**DEFAULT_THRESHOLDS, **driver.alert_defaults, **device.alerts}
+
+    def show(name: str) -> str:
+        if name not in device.alerts:
+            return f"{name} ({alerts[name]:g}, the default)"
+        shared = cfg.alerts.get(name) == device.alerts[name]
+        table = "alerts" if shared else f"{_table_name(device)}.alerts"
+        return f"{table}.{name} ({alerts[name]:g})"
+
+    found = []
+    for pair, above in ALERT_PAIRS.items():
+        raise_at, clear_at = (alerts[name] for name in pair)
+        if (is_charger_threshold(pair[0]) != (device.kind == "charger")
+                or not any(name in device.alerts for name in pair)
+                or raise_at == clear_at or (raise_at > clear_at) is above):
+            continue
+        found.append(f"{show(pair[0])} is {'below' if above else 'above'} {show(pair[1])}: "
+                     "the alert can raise and clear over and over")
+    return found
+
+
+def _warn_doubtful(cfg: Config) -> None:
+    """Log what is allowed but probably a mistake. A value that several devices
+    take from the same place is mentioned once."""
+    found: list[str] = []
+    for device in cfg.devices:
+        found += _crossed_pairs(cfg, device)
+        low = device.control.low_soc
+        if device.kind == "battery" and low < _LOW_SOC_WARN:
+            shared = low == cfg.control.low_soc
+            table = "control" if shared else f"{_table_name(device)}.control"
+            found.append(f"{table}.low_soc ({low}) is below {_LOW_SOC_WARN}: little is left "
+                         "in the battery if a charge fails")
+    for message in dict.fromkeys(found):
+        log.warning("%s", message)
+
+
 def load_config(path: str | Path) -> Config:
     try:
         with open(path, "rb") as fh:
             raw = tomllib.load(fh)
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"{path} is not UTF-8 text") from exc
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
 
@@ -425,6 +513,7 @@ def load_config(path: str | Path) -> Config:
 
     db_path = raw.get("db_path", Config.db_path)
     db_path = _check_type("db_path", db_path, "")
+    _check_db_path(db_path)
     keep_days = _check_type("keep_days", raw.get("keep_days", Config.keep_days), 0)
     _bounded("keep_days", keep_days, 0, 36500)
 
@@ -441,4 +530,5 @@ def load_config(path: str | Path) -> Config:
         server=server,
     )
     validate_config(cfg)
+    _warn_doubtful(cfg)  # not in validate_config, which also runs for every changed option
     return cfg

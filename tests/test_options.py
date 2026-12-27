@@ -144,9 +144,9 @@ low_soc = 40
 [alerts]
 soc_low = 26
 [batteries.house]
-address = "x"
+address = "AA:BB:CC:DD:EE:01"
 [batteries.trailer]
-address = "y"
+address = "AA:BB:CC:DD:EE:02"
 [batteries.trailer.control]
 high_soc = 80
 [batteries.trailer.alerts]
@@ -307,8 +307,8 @@ def test_pair_with_equal_defaults_may_not_be_crossed(key, crossed, good, reading
 
 def test_silence_and_hold_limits_do_not_apply_to_the_config_file(tmp_path):
     path = tmp_path / "config.toml"
-    path.write_text('[battery]\naddress = "x"\n[alerts]\nbattery_silent = 0\n'
-                    'soc_low_hold_s = -1\n', encoding="utf-8")
+    path.write_text('[battery]\naddress = "AA:BB:CC:DD:EE:01"\n[alerts]\nbattery_silent = 0\n'
+                    'soc_low_hold_s = 1000000\n', encoding="utf-8")
     [device] = load_config(path).devices
     assert battery({"alert.temp_high": 46}, device)[0].alerts["battery_silent"] == 0
     battery({"alert.soc_low_hold_s": 0}, device)

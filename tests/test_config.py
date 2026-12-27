@@ -191,6 +191,15 @@ OUT_OF_RANGE = [
     ("[notify]\nurgent_repeat_s = 59\n", "notify.urgent_repeat_s"),
     ("[control]\ndischarge_guard_a = nan\n", "control.discharge_guard_a"),
     ("[control]\ndischarge_release_a = inf\n", "control.discharge_release_a"),
+    ("[notify]\nntfy_url = \"ntfy.example/made-up\"\n", "notify.ntfy_url"),
+    ("[notify]\nntfy_url = \"ftp://ntfy.example/made-up\"\n", "notify.ntfy_url"),
+    ("[notify]\ndeadman_url = \"https:///made-up\"\n", "notify.deadman_url"),
+    ("[notify]\ndeadman_url = \"https://[made-up\"\n", "notify.deadman_url"),
+    ("[notify]\ndeadman_url = \"https://ping.example/x?a=1\"\n", "notify.deadman_url"),
+    ("[alerts]\nsoc_low_hold_s = -1\n", "alerts.soc_low_hold_s"),
+    ("[alerts]\nbattery_silent = -1\n", "alerts.battery_silent"),
+    ("[alerts]\ncharger_silent = -0.5\n", "alerts.charger_silent"),
+    ("[battery.alerts]\nbattery_silent_urgent = -1\n", "battery.alerts.battery_silent_urgent"),
 ]
 
 
@@ -207,6 +216,129 @@ def test_out_of_range_value_is_rejected(tmp_path, extra, key):
         text = BASE + "\n" + extra
     with pytest.raises(ConfigError, match=key.replace(".", r"\.")):
         load_config(write(tmp_path, text))
+
+
+def test_a_file_that_is_not_utf8_is_a_config_error(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_bytes(BASE.encode() + b"# caf\xe9\n")
+    with pytest.raises(ConfigError) as err:
+        load_config(path)
+    assert str(err.value) == f"{path} is not UTF-8 text"
+
+
+@pytest.mark.parametrize("address", [
+    "made-up", "AA:BB:CC:DD:EE", "AA:BB:CC:DD:EE:01:02", "AA:BB:CC-DD-EE-01", "AABBCCDDEE01",
+    "AA:BB:CC:DD:EE:0G", "00000000-0000-0000-0000-00000000000",
+])
+@pytest.mark.parametrize("table", ["battery", "charger"])
+def test_an_address_in_no_known_format_is_rejected(tmp_path, table, address):
+    old = {"battery": "AA:BB:CC:DD:EE:01", "charger": "AA:BB:CC:DD:EE:02"}[table]
+    with pytest.raises(ConfigError, match=rf"^{table}\.address: ") as err:
+        load_config(write(tmp_path, BASE.replace(f'"{old}"', f'"{address}"')))
+    assert f"{address} " not in f"{err.value} "
+
+
+@pytest.mark.parametrize("address", [
+    "aa:bb:cc:dd:ee:03", "AA-BB-CC-DD-EE-03", "00000000-0000-0000-0000-0000000000AB"])
+def test_known_address_formats_are_accepted(tmp_path, address):
+    text = BASE.replace("AA:BB:CC:DD:EE:01", address)
+    assert device(load_config(write(tmp_path, text)), "battery").address == address
+
+
+def test_an_address_is_stripped(tmp_path):
+    text = BASE.replace("AA:BB:CC:DD:EE:01", "  AA:BB:CC:DD:EE:01 ")
+    assert device(load_config(write(tmp_path, text)), "battery").address == "AA:BB:CC:DD:EE:01"
+
+
+@pytest.mark.parametrize("address", [
+    "AA-BB-CC-DD-EE-01", "aa:bb:cc:dd:ee:01", "aa-bb-cc-dd-ee-01", " AA:BB:CC:DD:EE:01 "])
+def test_mac_formats_are_the_same_device(tmp_path, address):
+    text = BASE + f'[batteries.a]\naddress = "{address}"\n'
+    with pytest.raises(ConfigError, match=r"^batteries\.a: the same device as battery$"):
+        load_config(write(tmp_path, text))
+
+
+@pytest.mark.parametrize("key", ["ntfy_url", "deadman_url"])
+@pytest.mark.parametrize("url", [
+    "made-up.example/topic", "ftp://made-up.example/topic", "https://[made-up/topic",
+    "https:///made-up/topic", " https://made-up.example/topic",
+    "https://made-up.example:topic/"])
+def test_url_errors_do_not_repeat_the_url(tmp_path, key, url):
+    with pytest.raises(ConfigError, match=rf"^notify\.{key}: ") as err:
+        load_config(write(tmp_path, BASE + f'[notify]\n{key} = "{url}"\n'))
+    assert "made-up" not in str(err.value) and "topic" not in str(err.value)
+    # nor does an exception behind it, which a traceback would show
+    assert err.value.__context__ is None
+
+
+def test_a_query_in_the_deadman_url_needs_an_empty_suffix(tmp_path):
+    text = BASE + '[notify]\ndeadman_url = "https://ping.example/x?key=made-up"\n'
+    with pytest.raises(ConfigError, match='deadman_fail_suffix = ""') as err:
+        load_config(write(tmp_path, text))
+    assert "made-up" not in str(err.value)
+    cfg = load_config(write(tmp_path, text + 'deadman_fail_suffix = ""\n'))
+    assert cfg.notify.deadman_url.endswith("?key=made-up")
+
+
+@pytest.mark.parametrize("value", ["", ":memory:", "bluepowmon.db", "./data/x.db"])
+def test_db_path_must_be_an_absolute_path(tmp_path, value):
+    with pytest.raises(ConfigError, match="^db_path: "):
+        load_config(write(tmp_path, f'db_path = "{value}"\n' + BASE))
+
+
+def test_db_path_must_not_be_a_directory(tmp_path):
+    with pytest.raises(ConfigError, match="^db_path: .*directory"):
+        load_config(write(tmp_path, f'db_path = "{tmp_path.as_posix()}"\n' + BASE))
+    path = (tmp_path / "x.db").as_posix()
+    assert load_config(write(tmp_path, f'db_path = "{path}"\n' + BASE)).db_path == path
+
+
+def warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("extra, keys", [
+    # a raise value below its clear value, and the other way round
+    ("[alerts]\ntemp_high = 40\ntemp_high_clear = 42\n",
+     ("alerts.temp_high ", "alerts.temp_high_clear ")),
+    ("[alerts]\nsoc_low = 40\n", ("alerts.soc_low ", "soc_low_clear ")),  # clear: default
+    ("[battery.alerts]\nsoc_low = 40\n", ("battery.alerts.soc_low ", "soc_low_clear ")),
+    ("[charger.alerts]\ncharger_hot = 50\n", ("charger.alerts.charger_hot ",
+                                             "charger_hot_clear ")),
+    ("[alerts]\nsoc_low = 40\n[batteries.a]\naddress = \"AA:BB:CC:DD:EE:03\"\n",
+     ("alerts.soc_low ", "soc_low_clear ")),  # for both batteries, said once
+])
+def test_a_crossed_alert_pair_is_a_warning(tmp_path, caplog, extra, keys):
+    load_config(write(tmp_path, BASE + extra))
+    [message] = warnings(caplog)
+    assert message.startswith(keys[0]) and keys[1] in message
+
+
+@pytest.mark.parametrize("extra", [
+    "", "[alerts]\nsoc_low = 28\n", "[alerts]\nsoc_low = 40\nsoc_low_clear = 45\n",
+    "[control]\nlow_soc = 10\n",
+    "[alerts]\nsoc_low = 40\n[battery.alerts]\nsoc_low_clear = 45\n"])
+def test_no_warning_for_sound_values(tmp_path, caplog, extra):
+    load_config(write(tmp_path, BASE + extra))
+    assert warnings(caplog) == []
+
+
+@pytest.mark.parametrize("extra, key", [
+    ("[control]\nlow_soc = 9\n[batteries.a]\naddress = \"AA:BB:CC:DD:EE:03\"\n",
+     "control.low_soc"),
+    ("[battery.control]\nlow_soc = 0\n", "battery.control.low_soc")])
+def test_a_very_low_low_soc_is_a_warning(tmp_path, caplog, extra, key):
+    load_config(write(tmp_path, BASE + extra))
+    [message] = warnings(caplog)
+    assert message.startswith(f"{key} ")
+
+
+def test_a_change_while_running_does_not_warn_again(tmp_path, caplog):
+    text = BASE + "[control]\nlow_soc = 5\n[alerts]\nsoc_low = 40\n"
+    cfg = load_config(write(tmp_path, text))
+    assert len(warnings(caplog)) == 2
+    validate_config(cfg)
+    assert len(warnings(caplog)) == 2
 
 
 def test_charger_device_id_default_and_override(tmp_path):
@@ -344,7 +476,8 @@ def test_validate_config_checks_a_changed_config(tmp_path, change, key):
     ("charger", {"alerts": {"charger_hot": float("nan")}}, r"^charger\.alerts\.charger_hot"),
 ])
 def test_validate_config_checks_every_device(tmp_path, name, change, message):
-    cfg = load_config(write(tmp_path, BASE + '[batteries.trailer]\naddress = "x"\n'))
+    text = BASE + '[batteries.trailer]\naddress = "AA:BB:CC:DD:EE:03"\n'
+    cfg = load_config(write(tmp_path, text))
     devices = tuple(replace(d, **change) if d.name == name else d for d in cfg.devices)
     with pytest.raises(ConfigError, match=message):
         validate_config(replace(cfg, devices=devices))
@@ -367,10 +500,10 @@ low_soc = 40
 soc_low = 30
 
 [battery]
-address = "AA:00"
+address = "AA:BB:CC:DD:EE:10"
 
 [batteries.trailer]
-address = "AA:01"
+address = "AA:BB:CC:DD:EE:11"
 [batteries.trailer.control]
 allow_writes = true
 high_soc = 80
@@ -379,14 +512,14 @@ soc_low = 35
 soc_urgent = 20
 
 [chargers.solar]
-address = "AA:02"
+address = "AA:BB:CC:DD:EE:12"
 device_id = 17
 battery = "trailer"
 [chargers.solar.alerts]
 charger_hot = 70
 
 [chargers.alternator]
-address = "AA:02"
+address = "AA:BB:CC:DD:EE:12"
 enabled = false
 """
 
@@ -409,44 +542,49 @@ def test_many_devices(tmp_path):
 
 
 def test_only_battery_is_linked_to_every_charger(tmp_path):
-    cfg = load_config(write(tmp_path, BASE + '[chargers.second]\naddress = "x"\n'))
+    cfg = load_config(write(tmp_path, BASE + '[chargers.second]\naddress = "AA:BB:CC:DD:EE:03"\n'))
     assert [d.battery for d in cfg.devices] == ["", "battery", "battery"]
 
 
 def test_a_charger_is_not_required(tmp_path):
-    cfg = load_config(write(tmp_path, '[batteries.house]\naddress = "x"\n'))
+    cfg = load_config(write(tmp_path, '[batteries.house]\naddress = "AA:BB:CC:DD:EE:03"\n'))
     assert [d.name for d in cfg.devices] == ["house"]
 
 
 @pytest.mark.parametrize("extra, message", [
-    ('[batteries.charger]\naddress = "x"\n', "'charger' is used more than once"),
-    ('[batteries.service]\naddress = "x"\n', r"batteries\.service: a device name"),
-    ('[batteries."a b"]\naddress = "x"\n', "a device name is"),
+    ('[batteries.charger]\naddress = "AA:BB:CC:DD:EE:03"\n', "'charger' is used more than once"),
+    ('[batteries.service]\naddress = "AA:BB:CC:DD:EE:03"\n', r"batteries\.service: a device name"),
+    ('[batteries."a b"]\naddress = "AA:BB:CC:DD:EE:03"\n', "a device name is"),
     ('[batteries.a]\n', r"missing required key batteries\.a\.address"),
-    ('[batteries.a]\naddress = "x"\nbogus = 1\n', r"unknown key batteries\.a\.bogus"),
+    ('[batteries.a]\naddress = "AA:BB:CC:DD:EE:03"\nbogus = 1\n',
+     r"unknown key batteries\.a\.bogus"),
     ('[batteries.a]\naddress = "aa:bb:cc:dd:ee:01"\n', "the same device as battery"),
-    ('[batteries]\naddress = "x"\n', r"batteries\.address: expected a table"),
-    ('[batteries.a]\naddress = "x"\n[batteries.a.control]\nfoo = 1\n',
+    ('[batteries]\naddress = "AA:BB:CC:DD:EE:03"\n', r"batteries\.address: expected a table"),
+    ('[batteries.a]\naddress = "AA:BB:CC:DD:EE:03"\n[batteries.a.control]\nfoo = 1\n',
      r"unknown key batteries\.a\.control\.foo"),
-    ('[batteries.a]\naddress = "x"\n[batteries.a.control]\nlow_soc = 70\n',
+    ('[batteries.a]\naddress = "AA:BB:CC:DD:EE:03"\n[batteries.a.control]\nlow_soc = 70\n',
      r"batteries\.a\.control\.low_soc \(70\) must be below"),
-    ('[batteries.a]\naddress = "x"\n[batteries.a.control]\nmode = "x"\n',
+    ('[batteries.a]\naddress = "AA:BB:CC:DD:EE:03"\n[batteries.a.control]\nmode = "x"\n',
      r"batteries\.a\.control\.mode must be one of"),
-    ('[batteries.a]\naddress = "x"\n[batteries.a.alerts]\nx = "y"\n',
+    ('[batteries.a]\naddress = "AA:BB:CC:DD:EE:03"\n[batteries.a.alerts]\nx = "y"\n',
      r"batteries\.a\.alerts\.x: expected float"),
-    ('[batteries.a]\naddress = "x"\n[batteries.a.alerts]\nsoc_lo = 1\n',
+    ('[batteries.a]\naddress = "AA:BB:CC:DD:EE:03"\n[batteries.a.alerts]\nsoc_lo = 1\n',
      r"batteries\.a\.alerts\.soc_lo: unknown"),
-    ('[batteries.a]\naddress = "x"\n[batteries.a.alerts]\nvoltage_mismatch = 1\n',
+    ('[batteries.a]\naddress = "AA:BB:CC:DD:EE:03"\n[batteries.a.alerts]\nvoltage_mismatch = 1\n',
      "not a battery threshold"),
-    ('[chargers.a]\naddress = "x"\n[chargers.a.alerts]\nsoc_low = 1\n',
+    ('[chargers.a]\naddress = "AA:BB:CC:DD:EE:03"\n[chargers.a.alerts]\nsoc_low = 1\n',
      "not a charger threshold"),
-    ('[chargers.a]\naddress = "x"\nbattery = 0\n', r"chargers\.a\.battery: expected str"),
-    ('[chargers.a]\naddress = "x"\nhold_open = true\n[chargers.b]\naddress = "X"\n'
+    ('[chargers.a]\naddress = "AA:BB:CC:DD:EE:03"\nbattery = 0\n',
+     r"chargers\.a\.battery: expected str"),
+    ('[chargers.a]\naddress = "AA:BB:CC:DD:EE:03"\nhold_open = true\n'
+     '[chargers.b]\naddress = "aa:bb:cc:dd:ee:03"\n'
      'device_id = 17\n', "shares its address with a"),
-    ('[chargers.a]\naddress = "x"\nhold_open = true\n[chargers.b]\naddress = "x"\n',
+    ('[chargers.a]\naddress = "AA:BB:CC:DD:EE:03"\nhold_open = true\n'
+     '[chargers.b]\naddress = "AA:BB:CC:DD:EE:03"\n',
      "the same device as a"),
-    ('[chargers.a]\naddress = "x"\nbattery = "nope"\n', "there is no battery 'nope'"),
-    ('[chargers.a]\naddress = "x"\n[chargers.a.control]\nlow_soc = 1\n',
+    ('[chargers.a]\naddress = "AA:BB:CC:DD:EE:03"\nbattery = "nope"\n',
+     "there is no battery 'nope'"),
+    ('[chargers.a]\naddress = "AA:BB:CC:DD:EE:03"\n[chargers.a.control]\nlow_soc = 1\n',
      r"unknown key chargers\.a\.control"),
 ])
 def test_device_errors(tmp_path, extra, message):

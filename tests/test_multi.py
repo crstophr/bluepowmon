@@ -14,7 +14,7 @@ import pytest
 from bluepowmon import notify, service
 from bluepowmon.alerts import Tier
 from bluepowmon.config import Config, ControlConfig, Device, NotifyConfig, PollConfig
-from bluepowmon.drivers import DeviceConfig, DriverError
+from bluepowmon.drivers import DeviceConfig, DriverError, normal_address
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.notify import Dispatcher
 from bluepowmon.readings import BatteryReading, ChargerReading
@@ -71,7 +71,7 @@ class Traffic:
         self.shared_overlap = False
 
     async def call(self, address, seconds):
-        address = address.upper()
+        address = normal_address(address)
         self.busy += 1
         self.per_address[address] += 1
         self.most = max(self.most, self.busy)
@@ -226,7 +226,7 @@ async def test_away_devices_do_not_starve_the_rest(fleet):
 
 
 async def test_devices_behind_one_address_take_turns(fleet):
-    for i, address in enumerate(("aa:01", "AA:01", "Aa:01")):  # one module
+    for i, address in enumerate(("aa:01", "AA:01", "Aa-01")):  # one module
         fleet.charger(f"c{i}", address=address)
     fleet.battery("b")
     await fleet.run(600)

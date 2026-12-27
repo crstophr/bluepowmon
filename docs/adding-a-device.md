@@ -55,7 +55,7 @@ class MyConfig(DeviceConfig):
             raise ValueError(f"capacity_ah: must be above 0, got {self.capacity_ah}")
 ```
 
-The keys go directly in the device's section, such as `[battery]` or `[batteries.trailer]`. The names `control`, `alerts` and `battery` are taken by the service. If several devices can sit behind one address, return what tells them apart from the `unit` property; if the driver stays connected between calls, return `True` from `keeps_connection`. Unknown keys and wrong types are rejected for you. Keys can be text, whole numbers, decimals or true/false.
+The keys go directly in the device's section, such as `[battery]` or `[batteries.trailer]`. The names `control`, `alerts` and `battery` are taken by the service. If several devices can sit behind one address, return what tells them apart from the `unit` property; if the driver stays connected between calls, return `True` from `keeps_connection`. Unknown keys and wrong types are rejected for you. Spaces around `address` are removed, but its format is not checked, because it may be anything your driver connects to. For a Bluetooth LE device, call `check_ble_address(self.address)` from `bluepowmon.drivers` in `validate`. Keys can be text, whole numbers, decimals or true/false.
 
 ## Optional
 

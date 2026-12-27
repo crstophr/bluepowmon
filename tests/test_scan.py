@@ -66,6 +66,15 @@ async def test_scan_restarts_after_it_ended_and_matches_any_case():
     assert radio.starts == radio.stops == 2
 
 
+async def test_an_address_written_with_dashes_is_found():
+    radio = Radio()
+    scan = SharedScanner(scanner_factory=radio, timeout=1)
+    t = asyncio.create_task(scan.find(BAT.replace(":", "-")))
+    await asyncio.sleep(0.01)
+    radio.advert(BAT)
+    assert (await t).address == BAT
+
+
 async def test_cancelled_find_stops_the_scan():
     radio = Radio()
     scan = SharedScanner(scanner_factory=radio, timeout=10)

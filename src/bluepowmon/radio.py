@@ -11,6 +11,8 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from bluepowmon.drivers import normal_address
+
 
 class Radio:
     def __init__(self, max_parallel: int) -> None:
@@ -20,5 +22,6 @@ class Radio:
     @asynccontextmanager
     async def slot(self, address: str) -> AsyncIterator[None]:
         # the address first: waiting for a busy module must not use up a slot
-        async with self._addresses.setdefault(address.upper(), asyncio.Lock()), self._slots:
+        busy = self._addresses.setdefault(normal_address(address), asyncio.Lock())
+        async with busy, self._slots:
             yield
