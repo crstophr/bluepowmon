@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from bluepowmon import demo
+from bluepowmon import demo, lockfile
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, load_config
 from bluepowmon.control_api import PROPOSAL_S, ControlApi
@@ -34,6 +34,8 @@ from bluepowmon.store import Store, open_store
 # sysexits EX_CONFIG: the unit has RestartPreventExitStatus=78, so a bad
 # config stops the service instead of restarting it every 10 s for ever
 EXIT_CONFIG = 78
+# sysexits EX_TEMPFAIL: the unit tries again until the other process has ended
+EXIT_IN_USE = 75
 NETWORK_END_S = 9.0  # for the listener to end by itself after everything else has ended...
 NETWORK_CANCEL_S = 1.0  # ...and then for its cancellation
 
@@ -340,9 +342,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
     try:
-        if args.command == "snapshot":
-            return asyncio.run(_snapshot(cfg, args.full))
-        return asyncio.run(_run(cfg))
+        with lockfile.hold(cfg.db_path):
+            if args.command == "snapshot":
+                return asyncio.run(_snapshot(cfg, args.full))
+            return asyncio.run(_run(cfg))
+    except lockfile.InUse:
+        print(f"error: bluepowmon is already running with this database ({cfg.db_path}). "
+              "Stop it first: sudo systemctl stop bluepowmon", file=sys.stderr)
+        return EXIT_IN_USE
     except ConfigError as exc:  # a driver could not be set up
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CONFIG

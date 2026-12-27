@@ -85,7 +85,7 @@ Before enabling the unit, read both devices once from the command line. Run it a
 sudo -u bluepowmon /opt/bluepowmon/.venv/bin/bluepowmon snapshot --config /etc/bluepowmon/config.toml
 ```
 
-`snapshot` reads the battery and the charger once, prints the readings and writes nothing. Compare them with the two phone apps: state of charge, voltage, temperatures, and the charger's battery voltage should match within rounding. It fails if the service is running, because the battery takes one connection at a time, so stop the service first.
+`snapshot` reads the battery and the charger once, prints the readings and writes nothing. Compare them with the two phone apps: state of charge, voltage, temperatures, and the charger's battery voltage should match within rounding. If the service is running it stops with `error: bluepowmon is already running with this database` and exit status 75, because the battery takes one connection at a time. Stop the service first: `sudo systemctl stop bluepowmon`. Before the unit has run for the first time, `/var/lib/bluepowmon` does not exist and a warning says that it goes on without a lock; that is harmless here.
 
 ## 7. Install the unit
 

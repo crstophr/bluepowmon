@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import dataclasses
 import logging
 import sqlite3
@@ -12,7 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from bluepowmon import cli, demo
+from bluepowmon import cli, demo, lockfile
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, NotifyConfig, validate_config
 from bluepowmon.drivers import DriverError
@@ -104,6 +105,45 @@ def test_snapshot_closes_the_drivers(tmp_path, monkeypatch, item):
     b, c = FakeBattery([bat()]), FakeCharger([item])
     run(tmp_path, monkeypatch, b, c, "--full")
     assert b.closes == 1 and c.closes == 1
+
+
+@pytest.mark.parametrize("command", ["run", "snapshot"])
+def test_a_database_in_use_is_refused(tmp_path, monkeypatch, capsys, command):
+    db = (tmp_path / "x.db").as_posix()
+
+    @contextlib.contextmanager
+    def held(path):
+        assert path == db
+        raise lockfile.InUse(path)
+        yield
+
+    built = []
+    monkeypatch.setattr(lockfile, "hold", held)
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: built.append(cfg) or {})
+    assert cli.main([command, "--config", write_config(tmp_path)]) == cli.EXIT_IN_USE == 75
+    err = capsys.readouterr().err
+    assert "already running" in err and db in err
+    assert not built and not Path(db).exists()
+
+
+@pytest.mark.parametrize("command", ["_run", "_snapshot"])
+def test_the_lock_is_held_while_the_command_runs(tmp_path, monkeypatch, command):
+    order = []
+
+    @contextlib.contextmanager
+    def hold(_path):
+        order.append("lock")
+        yield
+        order.append("unlock")
+
+    async def ran(*_args):
+        order.append("ran")
+        return 0
+
+    monkeypatch.setattr(lockfile, "hold", hold)
+    monkeypatch.setattr(cli, command, ran)
+    assert cli.main([command[1:], "--config", write_config(tmp_path)]) == 0
+    assert order == ["lock", "ran", "unlock"]
 
 
 # --- what the log shows --------------------------------------------------------------
@@ -472,9 +512,10 @@ def test_demo_flags(args, wanted, monkeypatch):
     (["snapshot", "--config", "x.toml", "--full"], True),
     (["--config", "x.toml", "snapshot", "--full"], True),
 ])
-def test_config_goes_before_or_after_the_command(args, full, monkeypatch):
+def test_config_goes_before_or_after_the_command(args, full, monkeypatch, tmp_path):
     got = []
-    monkeypatch.setattr(cli, "load_config", lambda path: got.append(path) or "cfg")
+    cfg = types.SimpleNamespace(db_path=str(tmp_path / "x.db"))
+    monkeypatch.setattr(cli, "load_config", lambda path: got.append(path) or cfg)
 
     async def ran(*with_args):
         got.append(with_args)
@@ -483,7 +524,7 @@ def test_config_goes_before_or_after_the_command(args, full, monkeypatch):
     monkeypatch.setattr(cli, "_run", ran)
     monkeypatch.setattr(cli, "_snapshot", ran)
     assert cli.main(args) == 0
-    assert got == ["x.toml", ("cfg",) if full is None else ("cfg", full)]
+    assert got == ["x.toml", (cfg,) if full is None else (cfg, full)]
 
 
 @pytest.mark.parametrize("args", [["run"], ["snapshot"], ["--config", "x.toml"],
