@@ -164,19 +164,26 @@ function NumberForm({ setting, ask }) {
   const { title, unit = "", value, min, max, step } = setting;
   const converted = inShownUnit(1, unit) !== 1;
   const [draft, setDraft] = useState(null);
-  useEffect(() => setDraft(null), [value]);
+  const [wrong, setWrong] = useState(false);
+  const type = (text) => {
+    setDraft(text);
+    setWrong(false);
+  };
+  useEffect(() => type(null), [value]);
   const shown = (v) => ((v ?? null) === null ? undefined : settingNumber(v, unit));
   const submit = (event) => {
     event.preventDefault();
     if (draft === null) return;
-    let next = draft === "" ? "" : Number(draft); // the service says what is wrong with it
-    if (converted && next !== "") { // the nearest step in the unit of the service
+    // "1,500" can be two numbers. A field of type number would drop the comma and make "15,5" 155
+    if (!/^-?\d*\.?\d+$/.test(draft.trim())) return setWrong(true);
+    let next = Number(draft);
+    if (converted) { // the nearest step in the unit of the service
       next = fromShownUnit(next, unit);
       const base = min ?? 0;
       if (step) next = base + Math.round((next - base) / step) * step;
       next = Number(next.toFixed(3));
     }
-    if (next === value) setDraft(null);
+    if (next === value) type(null);
     else ask(next);
   };
   const [low, high] = [min, max].map((v) => v !== undefined && settingText(setting, v));
@@ -184,11 +191,12 @@ function NumberForm({ setting, ask }) {
     .filter(Boolean).join(" to ");
   return html`
     <form class="number" noValidate onSubmit=${submit}>
-      <input type="number" inputmode="text" aria-label=${title} min=${shown(min)} max=${shown(max)}
-        step=${step && !converted ? step : "any"} value=${draft ?? shown(value) ?? ""}
-        onInput=${(event) => setDraft(event.target.value)} />
+      <input aria-label=${title} autocomplete="off" aria-invalid=${wrong}
+        value=${draft ?? shown(value) ?? ""} onInput=${(event) => type(event.target.value)} />
       <span>${shownUnit(unit)}</span>
       <button type="submit">Change…</button>
     </form>
+    <div role="alert">${wrong && html`
+      <p class="error">Type a plain number, with a point for decimals: 15.5</p>`}</div>
     <p class="hint">${range}${step && `, in steps of ${difference(0, step, unit)}`}</p>`;
 }
