@@ -161,7 +161,7 @@ Options belong to bluepowmon, not to a device. They do not need `allow_writes`, 
 | Belongs to | Option | Values |
 |---|---|---|
 | `service` | `poll_interval_s` | 5 to 110 s |
-| `service` | `urgent_repeat_s` | 60 s or more |
+| `service` | `urgent_repeat_s` | 60 to 86400 s (1 day) |
 | each battery | `mode` | storage, travel |
 | each battery | `charging` | auto, on, off |
 | each battery | `low_soc`, `high_soc` | 0 to 100 %, low below high |

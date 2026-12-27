@@ -57,7 +57,7 @@ _SERVICE_SETTINGS = (
     Setting(key="poll_interval_s", title="Time between polls", kind="number", unit="s",
             lo=5, hi=POLL_INTERVAL_MAX_S, step=1),
     Setting(key="urgent_repeat_s", title="Time between repeats of an urgent alert",
-            kind="number", unit="s", lo=60, step=1),
+            kind="number", unit="s", lo=60, hi=86400, step=1),  # longer: in effect off
 )
 # For alert thresholds as overrides. Beyond these an alert would in effect be off.
 _ALERT_TIME_MAX_S = 7 * 86400

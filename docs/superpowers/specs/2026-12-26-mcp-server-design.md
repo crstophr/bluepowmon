@@ -163,7 +163,7 @@ What clients can cause is limited too, because every change is an alert and a ro
 - At most 10 changes are applied in 10 minutes, all targets together. The refusal says when to try again and does not use up the proposal. An apply that sent or changed nothing does not count.
 - Pending alerts are sent urgent first, then warnings, then info, oldest first within each; the events of one alert keep their order.
 - `refresh` answers from a reading younger than 10 s, and a live read of settings is reused for 10 s, unless something was written since. `propose_change` and `apply_change` always read.
-- Alert limits set as overrides are capped: times at 7 days, others at -1000 to 1000. The config file is not.
+- Alert limits set as overrides are capped: times at 7 days, others at -1000 to 1000; `urgent_repeat_s` at 1 day. The config file is not.
 
 ## Not included
 

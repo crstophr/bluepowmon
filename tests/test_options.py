@@ -438,3 +438,10 @@ def test_the_config_file_may_go_beyond_the_bounds_of_an_override():
     device = replace(BATTERY, alerts={"battery_silent": 1e7, "temp_high": 2000.0})
     values = option_values(apply_device(device, {}, True)[0])
     assert values["alert.battery_silent"] == 1e7 and values["alert.temp_high"] == 2000.0
+
+
+def test_urgent_repeats_cannot_be_put_off_for_ever():
+    setting = next(s for s in service_settings() if s.key == "urgent_repeat_s")
+    assert setting.parse(86400) == 86400
+    with pytest.raises(ValueError):
+        setting.parse(86401)
