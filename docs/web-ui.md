@@ -1,0 +1,113 @@
+# The web page
+
+bluepowmon serves a web page that works on a phone and on a laptop. It shows the latest values and alerts, charts the history, and changes settings. Everything it needs comes from the Pi, so it works without internet.
+
+It is on by default, on port 8765, without a password. Read [Who can use it](#who-can-use-it) before you put the Pi on a network that other people use.
+
+**Not yet tried** on the Pi, with real devices, on a real phone, or in Safari or Firefox: see [Not tested yet](#not-tested-yet).
+
+## Opening it
+
+The address is `http://<pi>:8765/`, where `<pi>` is the Pi's IP address or its name in your network, such as `raspberrypi.local`. Your phone or laptop must be on the same network as the Pi, or connected to it by a VPN.
+
+If a token is set, the page asks for it: it is the `token` under `[server]` in the config file.
+
+## What is on it
+
+| Screen | Shows |
+|---|---|
+| Overview | Active alerts, and a card for each battery with its chargers: charge, voltage, current, power, temperature, a line of the last 24 hours, roughly how long until full or empty, and the storage or travel switch |
+| Devices | For each device: **Live** (every value it captures), **Charts**, **Settings** and **Events** |
+| History | Up to 8 values of any devices on one chart, over 1 h to all of it. Drag or pinch to zoom |
+| Events | Alerts, notes and changes, newest first. On a narrow screen it is not in the menu: tap an alert, or open a device's Events and follow "Events of everything" |
+| Settings | Options of the service, a link to the settings of each device, the unit for temperatures and the remembered token |
+
+The page asks for the latest state every 5 seconds while it is visible. "Read now", under a device's Live, reads that device at once.
+
+Where older readings have been reduced to hourly summaries (`keep_days`), some values are missing before that time and the chart says so. A long time range can take a while to load on a Pi.
+
+## Changing something
+
+Every change takes two steps.
+
+1. Choose the new value. The service checks it and shows the old value, the new one and any warnings. Nothing has changed yet.
+2. Press **Write to** *device* (for a setting of the device) or **Save option**. The button works only after the proposal has been on screen for 0.8 seconds, so that a double tap does not apply what you have not read.
+
+The changes that can do serious harm also need a tick at "I understand": switching a WattCycle battery's `discharge` off, its `discharge_current_limit`, and setting a Renogy charger's `battery_type` to `user`. Other settings can also cut the power; they show a warning and need no tick.
+
+A proposal works once, for 10 minutes, and is lost when the service restarts. At most 10 changes can be applied in 10 minutes, counting those made through MCP too.
+
+For a device setting the service reads the present value first, writes once, and reads it back. This can take a minute or more. Closing the page does not stop it, and the result is in Events. The results are the same as for [MCP](mcp.md#how-a-change-is-made). Each applied change is logged and sent as a warning, so it reaches your phone if you have set up ntfy.
+
+What can be changed, and the ranges, are the same as for MCP: see [device settings](mcp.md#device-settings) and [options](mcp.md#options). Device settings and the `charging` option need `allow_writes`. An option changed on the page is stored as an override of the config file; "Back to the config file value" removes it.
+
+## Only in the config file
+
+The page cannot:
+
+- add, remove or rename devices, or change their addresses
+- change `allow_writes`
+- change where alerts are sent, or the network settings and token
+- switch itself or MCP on or off
+
+## Who can use it
+
+**Without a token, everyone who can reach the port can do everything the page does.** That includes any device on the same Wi-Fi: they can read your data and change options, and with `allow_writes = true` change battery and charger settings and cut the battery's output. The confirmation on the page does not protect against this, because another program can leave it out.
+
+To set a token, make one with `openssl rand -hex 32`, add it to the config and restart the service:
+
+```toml
+[server]
+token = "<token>"
+```
+
+| | Without a token | With a token |
+|---|---|---|
+| The page's own files (they hold no data about your devices) | open | open |
+| Reading and changing through the page (`/api`) | open | needs the token |
+| MCP (`/mcp`) | open | needs the token |
+
+In all cases, requests are refused unless the address is an IP address or a local name (without dots, or ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`), so that web pages you visit cannot use it. Add other names to `allowed_hosts` under `[server]`.
+
+The browser remembers the token in its local storage. "Forget token" under Settings removes it from that browser. To lock out a browser you no longer have, change the token in the config.
+
+**Never forward the port to the internet**, with or without a token. The connection is not encrypted. To reach the Pi from outside your network, use a VPN such as Tailscale.
+
+## Turning it off
+
+```toml
+[web]
+enabled = false
+```
+
+Restart the service. The port stays open for MCP unless `[mcp]` also has `enabled = false`.
+
+## Trying it without hardware
+
+```
+uv run bluepowmon demo
+```
+
+Then open `http://127.0.0.1:8765/`. The demo has two made-up batteries (`house`, `trailer`), two chargers (`dc-dc`, `roof`) and a week of made-up history, in a database that is deleted when you stop it. It never touches Bluetooth, takes no config file, has no token and listens only on the computer it runs on. Changes reach the made-up devices only.
+
+| Option | Does |
+|---|---|
+| `--port <port>` | Listen on another port |
+| `--offline <device>` | That device stops answering after 30 seconds |
+| `--proposal-ttl <seconds>` | How long a proposed change can be applied |
+| `--read-only <battery>` | Settings of that battery cannot be changed |
+
+## Not tested yet
+
+So far the page has been tried only against made-up devices on a PC. Still to be checked:
+
+- the Pi itself: how long an "All" chart takes (`scripts/time_history.py`) and what the status read costs
+- a real phone, including touch and pinch zoom
+- Safari and Firefox
+- keyboard and screen reader use
+- stopping the service by signal on Linux
+- the `not_changed` and `unverified` results on the confirm sheet, and a write that takes tens of seconds
+
+## Later
+
+Having the Pi make its own Wi-Fi network when no known one is in range is a separate, later piece of work. The page does not set up any networking.

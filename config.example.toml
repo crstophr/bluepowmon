@@ -102,11 +102,12 @@ urgent_repeat_s = 1800
 enabled = true
 
 [web]
-# The web page of this system, on the same port. The port is closed only if this
-# and [mcp] are both false.
+# The web page of this system, on the same port: see docs/web-ui.md. On by default.
+# The port (see [server]) is closed only if this and [mcp] are both false.
 enabled = true
 
 [server]
+# The one network port of the service. It serves both MCP (/mcp) and the web page (/).
 # Address to listen on. "0.0.0.0" = every network the Pi is on, "127.0.0.1" = this Pi only.
 host = "0.0.0.0"
 port = 8765

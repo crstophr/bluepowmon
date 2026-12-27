@@ -1,15 +1,15 @@
 # bluepowmon
 
-A small asyncio service for a Raspberry Pi that monitors camper batteries and chargers over Bluetooth LE. It sends alerts when something is wrong or heading that way and, when enabled, keeps a battery at 50-60% charge in storage by switching its Charge MOS. An LLM can read the values and change settings through its [MCP server](#control-through-an-llm-mcp).
+A small asyncio service for a Raspberry Pi that monitors camper batteries and chargers over Bluetooth LE. It sends alerts when something is wrong or heading that way and, when enabled, keeps a battery at 50-60% charge in storage by switching its Charge MOS. You can read the values and change settings from a [web page](#web-page) on your phone or laptop, and an LLM can do the same through its [MCP server](#control-through-an-llm-mcp).
 
 ## Safety
 
 This software switches a battery's charging path on and off. It comes with no warranty; use it at your own risk.
 
 - On its own, the service writes only two commands: Charge MOS on and off, to a battery. It writes nothing to a charger on its own.
-- Other battery and charger settings are written only when a client asks for it through [MCP](docs/mcp.md). Some of them can cut the battery's output. Factory reset, calibration, passwords and firmware are never written.
+- Other battery and charger settings are written only when you ask for it on the [web page](docs/web-ui.md) or a client asks through [MCP](docs/mcp.md). Some of them can cut the battery's output. Factory reset, calibration, passwords and firmware are never written.
 - Cold rule: the service never sends "Charge MOS on" while the cell temperature is below the battery's own charge low-temperature trip value (until it has risen to the recover value), or while the temperature is unknown or older than 5 minutes.
-- Writes to devices are off until you set `allow_writes = true` in the config. Until then the service only logs what it would send, and refuses changes to device settings. The switch covers both charge control and changes through MCP.
+- Writes to devices are off until you set `allow_writes = true` in the config. Until then the service only logs what it would send, and refuses changes to device settings. The switch covers charge control and changes through the web page and MCP.
 
 ## Supported hardware
 
@@ -45,7 +45,7 @@ See [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/b
    sudo systemctl daemon-reload
    ```
 
-3. Coming from a version without MCP? Set a token or turn MCP off **before** you start the service: see [Control through an LLM](#control-through-an-llm-mcp).
+3. Coming from a version without the web page or MCP? Set a token, or close the port, **before** you start the service: see [Web page](#web-page).
 4. Start it and look at the log:
 
    ```
@@ -66,13 +66,15 @@ More devices go in sections with names of their own, `[batteries.<name>]` and `[
 - `hold_open` keeps a charger's connection open all the time, and those connections come on top of `max_parallel`. It is refused for chargers that share one Bluetooth module.
 - With several devices of a kind, alerts start with the device's name.
 
-The ntfy topic name is effectively a password: anyone who knows it can read your alerts. Keep it and the MCP token in the config file only, and make that file readable only by root and the service user. A bad config stops the service with exit status 78 and the unit does not restart it.
+The ntfy topic name is effectively a password: anyone who knows it can read your alerts. Keep it and the server token in the config file only, and make that file readable only by root and the service user. A bad config stops the service with exit status 78 and the unit does not restart it.
 
-## Control through an LLM (MCP)
+## Web page
 
-The service contains an MCP server, so that an LLM program such as Claude Code can read values and history, explain alerts and, after your yes, change settings.
+The service serves a page at `http://<pi>:8765/` with the latest values and alerts, history charts, and the settings, for a phone or a laptop. A change is shown first and applied when you confirm it. Devices and `allow_writes` are set in the config file only. See [docs/web-ui.md](docs/web-ui.md); `uv run bluepowmon demo` shows the page with made-up devices, without any hardware.
 
-**It is on by default. After an upgrade from a version without it, the service opens port 8765 without a password**, also if your config file does not mention it. Anyone who can reach that port, including any device on the same Wi-Fi, can then read your data and change options. If your config has `allow_writes = true`, they can also change battery and charger settings and cut the battery's output. The confirmation in chat does not stop them.
+**After an upgrade the page is served on the port that is already there, unless the config has `[web] enabled = false`. `[mcp] enabled = false` alone no longer closes the port.**
+
+The page and MCP are on by default, **on port 8765 without a password**, also if your config file does not mention them. Anyone who can reach that port, including any device on the same Wi-Fi, can then read your data and change options. If your config has `allow_writes = true`, they can also change battery and charger settings and cut the battery's output. The confirmation on the page or in chat does not stop them.
 
 So do one of these when you [upgrade](#upgrading), before you start the new version:
 
@@ -83,7 +85,7 @@ So do one of these when you [upgrade](#upgrading), before you start the new vers
   token = "<token>"
   ```
 
-- Or close the port, by turning off both MCP and the web page that shares it:
+- Or close the port, by turning off both:
 
   ```toml
   [mcp]
@@ -93,7 +95,15 @@ So do one of these when you [upgrade](#upgrading), before you start the new vers
   enabled = false
   ```
 
-Then restart the service. Never forward the port to the internet.
+Then restart the service. Never forward the port to the internet; from outside your network, use a VPN such as Tailscale.
+
+The page has been tried with made-up devices on a PC, not yet with real devices, on the Pi or on a phone.
+
+## Control through an LLM (MCP)
+
+The service contains an MCP server, so that an LLM program such as Claude Code can read values and history, explain alerts and, after your yes, change settings.
+
+It is on by default, on the same port as the web page. Set a token or close the port as described under [Web page](#web-page).
 
 It has been tested with simulated devices and recorded messages, not yet with real devices or on the Pi. How to connect, what can be changed and what to watch out for: [docs/mcp.md](docs/mcp.md).
 
@@ -112,7 +122,7 @@ bluepowmon run --config /etc/bluepowmon/config.toml
 
 ## What is recorded
 
-Every poll, into the SQLite database, with the name of the device: every battery value and status bit, and all raw live registers of the charger. Once a day each device's settings are snapshotted into the `device_settings` table (battery data points 1, 30, 50, 70 and 146; the charger's setting blocks; the live data points 140 and 141 are kept raw with every poll instead). When a watched setting differs from the previous snapshot the service raises an INFO `settings_changed` note. Battery DP 50 (live values) and the charger's clock are stored but not compared. A failed settings read never blocks control or alerts. Serial numbers stay in the local database. Alerts and notes are recorded too, and every change made through MCP. See [docs/protocols.md](docs/protocols.md).
+Every poll, into the SQLite database, with the name of the device: every battery value and status bit, and all raw live registers of the charger. Once a day each device's settings are snapshotted into the `device_settings` table (battery data points 1, 30, 50, 70 and 146; the charger's setting blocks; the live data points 140 and 141 are kept raw with every poll instead). When a watched setting differs from the previous snapshot the service raises an INFO `settings_changed` note. Battery DP 50 (live values) and the charger's clock are stored but not compared. A failed settings read never blocks control or alerts. Serial numbers stay in the local database. Alerts and notes are recorded too, and every change made through the web page or MCP. See [docs/protocols.md](docs/protocols.md).
 
 A database from before devices had names is converted when the service first opens it. Its readings then belong to the devices `battery` and `charger`. Back it up first, and have at least twice its size free on the disk: without that the conversion fails, nothing is lost, but the service does not start.
 

@@ -67,7 +67,7 @@ The keys go directly in the device's section, such as `[battery]` or `[batteries
 | `describe_settings`, `describe_live` | Readable names in `snapshot --full` |
 | `alert_defaults` | Alert thresholds that suit the device. The defaults suit a 12 V LiFePO4 battery. Set a threshold and its `_clear` value together. A charger may set only the `charger_` and `voltage_mismatch` names, a battery none of those. The user's `[alerts]` section still wins |
 | `alert_rules` | An optional alert rule, such as `balancing`, which is inferred from how WattCycle's board warms up |
-| `settings`, `setting_values`, `write_setting` | Settings that can be changed through [MCP](mcp.md): see below |
+| `settings`, `setting_values`, `write_setting` | Settings that can be changed on the [web page](web-ui.md) or through [MCP](mcp.md): see below |
 | `check_setting` | Rules between those settings, such as one voltage having to stay above another |
 | `private_settings` | Settings that hold a serial number or other identity kept out of what MCP returns. Name every one: the service cannot recognise them itself |
 | `close` | A connection held open between reads, ended cleanly at shutdown |
@@ -99,6 +99,14 @@ The source says where a stored reading holds the value. Readings are stored in t
 
 The value shown is the stored one times `scale` (1 unless given), for a number stored in another unit: `Field(..., "V", ..., ("json", "registers", "$[10]"), scale=0.1)`. It must be finite and not 0, and a product or stepped field has none. Whatever reads a source applies it, to the factors of a product too. Do not declare anything that holds a serial number or other identity. A driver with a bad field is refused when it is loaded.
 
+## The web page
+
+The [web page](web-ui.md) is built from what the driver declares (its fields and settings), so a new device needs no change to its JavaScript. What it makes of the declarations:
+
+- On a battery's Overview card, the first `overview` field with unit `%` is shown large, and the sign of the first one with unit `A` says whether it is charging or discharging.
+- Numeric fields of one group and unit whose keys differ only in a number at the end (`cell_1`, `cell_2`) are shown as bars with their spread.
+- A value with unit `C` is shown in Fahrenheit if the user chooses that.
+
 ## A battery whose charging can be switched
 
 By default a battery is only monitored: nothing is ever written to it, storage mode cannot hold the charge band, `allow_writes = true` is rejected, and alerts that compare the charging state with what was wanted stay quiet. A discharge path that switches off still raises one.
@@ -114,9 +122,9 @@ Prove the exact frames by hand on the real battery first, and run with `allow_wr
 
 ## Settings that can be changed
 
-A driver can declare settings that MCP clients may change, after `allow_writes = true`. A battery driver needs `controls_charge = True` for this too, because without it `allow_writes` is always false for the battery.
+A driver can declare settings that the web page and MCP clients may change, after `allow_writes = true`. A battery driver needs `controls_charge = True` for this too, because without it `allow_writes` is always false for the battery.
 
-- `settings`: a tuple of `Setting` ([settings.py](../src/bluepowmon/settings.py)), each with a key, a title, a kind (`number`, `choice` or `switch`), and for numbers the unit, range and step. The service refuses values outside the range. End the range where the device's own protection would become weaker. Add a `warning` if the change can do harm; it is shown with the proposal. Set `dangerous=True` if that harm is serious, such as cutting the power: the web page then asks for a second confirmation. With `limit` the service warns when the present measurement is already past the new value.
+- `settings`: a tuple of `Setting` ([settings.py](../src/bluepowmon/settings.py)), each with a key, a title, a kind (`number`, `choice` or `switch`), and for numbers the unit, range and step. The service refuses values outside the range. End the range where the device's own protection would become weaker. Add a `warning` if the change can do harm; it is shown with the proposal. Set `dangerous=True` if that harm is serious, such as cutting the power: the web page then asks for a second confirmation, for the values that the `warning` is shown for (all of them, or only `warning_value`). Without a `warning` it does nothing. With `limit` the service warns when the present measurement is already past the new value.
 - `setting_values(raw, reading)`: the present values by key, from what `read_settings` returned. Leave out what is missing or odd, and do not raise. A setting marked `live=True` is taken from the reading instead.
 - `check_setting(key, value, current)`: raise `ValueError` with a reason the user can understand. Optional.
 - `not_applicable(key, current)`: why a setting cannot be changed at present whatever the value, for example because it belongs to another battery type; the web page greys it with this text. `check_setting` must refuse the same. Optional.
