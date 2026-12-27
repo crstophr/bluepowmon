@@ -1,12 +1,13 @@
 import dataclasses
 import json
+import os
 import sqlite3
 
 import pytest
 
 from bluepowmon import store as store_module
 from bluepowmon.readings import BatteryReading, ChargerReading
-from bluepowmon.store import Store, open_store
+from bluepowmon.store import DatabaseDamaged, Store, open_store
 
 DAY = 86400
 HOUR = 3600
@@ -195,34 +196,156 @@ def test_reopen_file_db_keeps_state(tmp_path):
 GARBAGE = b"this is not an sqlite database\n" * 200
 
 
-def test_open_store_resets_garbage_file(tmp_path):
+def test_open_store_leaves_a_garbage_file_where_it_is(tmp_path):
     db = tmp_path / "bluepowmon.db"
     db.write_bytes(GARBAGE)
-    s, moved = open_store(str(db), now=1_800_000_123.9)
-    try:
-        assert moved == str(db) + ".corrupt-1800000123"
-        assert (tmp_path / "bluepowmon.db.corrupt-1800000123").read_bytes() == GARBAGE
-        assert s.get_state("alerts") is None
-        s.set_state("k", "v")
-        assert s.get_state("k") == "v"
-    finally:
-        s.close()
+    for _ in range(2):  # also the second time
+        with pytest.raises(DatabaseDamaged, match="not a database"):
+            open_store(str(db))
+    assert [p.name for p in tmp_path.iterdir()] == [db.name] and db.read_bytes() == GARBAGE
 
 
-def test_open_store_resets_wrong_schema(tmp_path):
-    import sqlite3
-
+def test_open_store_refuses_a_wrong_schema(tmp_path):
     db = tmp_path / "bluepowmon.db"
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE state (k TEXT)")  # no value column
     con.commit()
     con.close()
-    s, moved = open_store(str(db), now=1_800_000_000.0)
+    with pytest.raises(DatabaseDamaged, match="value"):
+        open_store(str(db))
+    db.rename(tmp_path / "it was closed")
+
+
+def overwrite(path, text):
+    """The page that holds this text, as a worn card does."""
+    data = path.read_bytes()
+    at = data.index(text) // 4096 * 4096
+    with open(path, "r+b") as f:
+        f.seek(at)
+        f.write(b"\xa5" * 4096)
+
+
+@pytest.mark.parametrize("kind", ["battery", "charger"])
+def test_damage_in_the_page_of_the_newest_reading_is_found(tmp_path, kind):
+    db = tmp_path / "bluepowmon.db"
+    s = Store(str(db))
+    for n in range(100):
+        mark = {"mark": "NEWEST" if n == 99 else "x" * 200}
+        if kind == "battery":
+            s.add_battery("house", dataclasses.replace(bat(n + 1.0), details=mark))
+        else:
+            s.add_charger("roof", dataclasses.replace(chg(n + 1.0), details=mark))
+    s.close()
+    open_store(str(db)).close()
+    overwrite(db, b"NEWEST")
+    with pytest.raises(DatabaseDamaged):
+        open_store(str(db))
+
+
+def test_a_reading_that_makes_no_sense_is_no_damage(tmp_path):
+    db = str(tmp_path / "bluepowmon.db")
+    s = Store(db)
+    s.add_battery("house", bat(1.0))
+    s._db.execute("UPDATE battery SET details = '{'")
+    s._db.commit()
+    s.close()
+    open_store(db).close()
+
+
+def test_a_new_database_has_its_state_from_the_first_moment(tmp_path, monkeypatch):
+    db, seen, replace = str(tmp_path / "bluepowmon.db"), [], os.replace
+
+    def looked(source, target):
+        con = sqlite3.connect(source)
+        seen.append(con.execute("SELECT * FROM state").fetchall())
+        con.close()
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", looked)
+    s = open_store(db, new={"cold_seen": "unknown"})
+    assert s.get_state("cold_seen") == "unknown" and seen == [[("cold_seen", "unknown")]]
+    s.set_state("cold_seen", "none")
+    s.close()
+    s = open_store(db, new={"cold_seen": "unknown"})
+    assert s.get_state("cold_seen") == "none"  # only a new one gets it
+    s.close()
+
+
+def test_a_new_database_that_cannot_be_filled_does_not_appear(tmp_path, monkeypatch):
+    def full(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(Store, "put", full)
+    with pytest.raises(sqlite3.OperationalError):
+        open_store(str(tmp_path / "bluepowmon.db"), new={"cold_seen": "unknown"})
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["corrupt", "before-restore"])
+def test_a_database_put_aside_without_another_in_its_place_is_no_new_start(tmp_path, name):
+    aside = tmp_path / f"bluepowmon.db.{name}-1800000000"
+    aside.write_bytes(GARBAGE)
+    with pytest.raises(DatabaseDamaged, match="nothing has taken its place"):
+        open_store(str(tmp_path / "bluepowmon.db"))
+    assert list(tmp_path.iterdir()) == [aside]
+
+
+def test_a_file_that_cannot_be_looked_at_is_not_taken_for_missing(tmp_path, monkeypatch):
+    db = str(tmp_path / "bluepowmon.db")
+    open_store(db).close()
+
+    def stat(path, *args, **kwargs):
+        raise OSError(5, "Input/output error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", stat)
+        with pytest.raises(OSError, match="Input/output"):
+            open_store(db)
+    assert [p.name for p in tmp_path.iterdir()] == ["bluepowmon.db"]
+
+
+# --- noticing damage ------------------------------------------------------------
+
+def test_an_error_of_a_damaged_file_is_noted_and_passed_on(tmp_path):
+    db, told = tmp_path / "bluepowmon.db", []
+    s = Store(str(db))
+    for n in range(300):
+        s.add_event(n, "", "k", "info", "note", ("MIDDLE" if n == 150 else "") + "x" * 200)
+    s.set_state("mark", "STATE" * 300)
+    s.close()
+    overwrite(db, b"MIDDLE")
+    s = Store(str(db))
+    s.on_damage = lambda: told.append(s.damaged)
     try:
-        assert moved is not None
-        s.set_state("k", "v")
-        assert s.get_state("k") == "v"
+        s.get_state("other")
+        assert s.damaged is None
+        with pytest.raises(sqlite3.DatabaseError) as caught:  # the first rows can be read
+            s._db.execute("SELECT message FROM events ORDER BY rowid").fetchall()
+        assert s.damaged is caught.value and told == [caught.value]
     finally:
+        s.close()
+    overwrite(db, b"STATESTATE")
+    s = Store(str(db))
+    s.on_damage = lambda: told.append(s.damaged)
+    try:
+        with pytest.raises(sqlite3.DatabaseError) as caught:
+            s._db.execute("SELECT COUNT(value), SUM(length(value)) FROM state")
+        assert s.damaged is caught.value and told[1:] == [caught.value]
+    finally:
+        s.close()
+
+
+def test_a_locked_database_is_not_damaged(tmp_path):
+    db = str(tmp_path / "bluepowmon.db")
+    s, holder = Store(db), sqlite3.connect(db, isolation_level=None)
+    try:
+        s._db.execute("PRAGMA busy_timeout=0")
+        holder.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            s.set_state("k", "v")
+        assert s.damaged is None
+    finally:
+        holder.close()
         s.close()
 
 
@@ -231,9 +354,8 @@ def test_open_store_keeps_good_database(tmp_path):
     s = Store(db)
     s.set_state("controller", "{}")
     s.close()
-    s, moved = open_store(db, now=1_800_000_000.0)
+    s = open_store(db)
     try:
-        assert moved is None
         assert s.get_state("controller") == "{}"
     finally:
         s.close()
@@ -260,19 +382,11 @@ def test_open_store_locked_database_is_not_moved(tmp_path):
     try:
         holder.execute("BEGIN EXCLUSIVE")
         with pytest.raises(sqlite3.OperationalError):
-            open_store(str(db), now=1_800_000_000.0)
+            open_store(str(db))
     finally:
         holder.close()
     assert db.exists()
     assert not list(tmp_path.glob("*.corrupt-*"))
-
-
-def test_open_store_garbage_file_is_moved(tmp_path):
-    db = tmp_path / "bluepowmon.db"
-    db.write_bytes(GARBAGE)
-    s, moved = open_store(str(db), now=1_800_000_000.0)
-    s.close()
-    assert moved is not None and (tmp_path / "bluepowmon.db.corrupt-1800000000").exists()
 
 
 def test_synchronous_is_normal_for_file_database(tmp_path):
@@ -311,9 +425,8 @@ def test_old_database_with_not_null_charger_temps_is_migrated(tmp_path):
     """)
     con.commit()
     con.close()
-    s, moved = open_store(db, now=1_800_000_000.0)
+    s = open_store(db)
     try:
-        assert moved is None
         old = s.latest_charger("charger")
         assert old is not None and old.ts == 5.0 and old.controller_temp_c == 30
         info = {c[1]: c[3] for c in s._db.execute("PRAGMA table_info(charger)")}
@@ -325,7 +438,7 @@ def test_old_database_with_not_null_charger_temps_is_migrated(tmp_path):
         assert s.latest_charger("charger") == new
     finally:
         s.close()
-    s, _ = open_store(db, now=1_800_000_000.0)  # migrating twice is harmless
+    s = open_store(db)  # migrating twice is harmless
     try:
         assert s.latest_charger("charger") == new
     finally:
@@ -361,7 +474,7 @@ def test_failed_charger_migration_changes_nothing(tmp_path, monkeypatch):
     monkeypatch.setitem(store_mod._TABLES, "charger",
                         store_mod._TABLES["charger"] + " CHECK (ts < 0)")
     with pytest.raises(sqlite3.Error):
-        open_store(str(db), now=1_800_000_000.0)
+        open_store(str(db))
     assert db.exists() and not list(tmp_path.glob("*.corrupt-*"))
     con = sqlite3.connect(db)
     try:
@@ -710,9 +823,8 @@ def test_old_database_gains_events_and_changes(tmp_path):
     con.execute("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     con.commit()
     con.close()
-    s, moved = open_store(p, now=1.0)
+    s = open_store(p)
     try:
-        assert moved is None
         s.add_event(1.0, "house", "k", "info", "note", "m")
         s.add_change(1.0, "t", "k", "a", "b", "confirmed", "")
         assert len(s.events(0.0)) == 1 and len(s.changes()) == 1
@@ -846,6 +958,35 @@ def test_attach_keeps_the_object_and_closes_the_old_connection(tmp_path):
         memory.close()
 
 
+def test_a_change_takes_the_place_of_the_same_one(tmp_path):
+    memory, file = Store(":memory:"), Store(str(tmp_path / "x.db"))
+    try:
+        file.add_change(1.0, "house", "k", "1", "2", "started", "")
+        file.add_change(2.0, "house", "k", "2", "3", "applied", "")
+        memory.add_change(1.0, "house", "k", "1", "2", "confirmed", "")
+        memory.add_change(1.0, "house", "j", "1", "2", "confirmed", "")
+        file.add_rows_of(memory)
+        assert [(c["ts"], c["key"], c["result"]) for c in file.changes()] == [
+            (2.0, "k", "applied"), (1.0, "j", "confirmed"), (1.0, "k", "confirmed")]
+    finally:
+        memory.close()
+        file.close()
+
+
+def test_state_is_taken_over_only_if_asked_for(tmp_path):
+    memory, file = Store(":memory:"), Store(str(tmp_path / "x.db"))
+    try:
+        file.put({"a": "file", "b": "file", "c": "file"}, outbox=["old", "sent"])
+        memory.put({"a": "memory", "b": "memory"}, outbox=["new"])
+        file.put({"c": None})
+        file.add_rows_of(memory, state={"a", "c"}, sent=["sent"])
+        assert file.states() == {"a": "memory", "b": "file"}
+        assert [t for _, t in file.outbox_pending()] == ["old", "new"]
+    finally:
+        memory.close()
+        file.close()
+
+
 def test_rows_are_added_all_or_none(tmp_path):
     memory, file = Store(":memory:"), Store(str(tmp_path / "x.db"))
     try:
@@ -881,7 +1022,8 @@ def test_trim():
 
 
 @pytest.mark.parametrize(("code", "failed"), [
-    (sqlite3.SQLITE_FULL, True), (sqlite3.SQLITE_BUSY, False), (sqlite3.SQLITE_CORRUPT, False)])
+    (sqlite3.SQLITE_FULL, True), (sqlite3.SQLITE_BUSY, False), (sqlite3.SQLITE_CORRUPT, False),
+    (sqlite3.SQLITE_READONLY, False), (sqlite3.SQLITE_IOERR_READ, False)])
 def test_which_failures_are_those_of_the_conversion(tmp_path, monkeypatch, code, failed):
     path = str(tmp_path / "x.db")
     db = sqlite3.connect(path)

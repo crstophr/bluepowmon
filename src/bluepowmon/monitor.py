@@ -14,7 +14,7 @@ import json
 import logging
 import math
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
@@ -106,17 +106,27 @@ def state_key(name: str, kind: str, what: str) -> str:
     return f"{what}:{name}"
 
 
-def mark_cold_unknown(store: Store, devices: Iterable[Device]) -> None:
-    """For a new database in place of a damaged one: a cold latch may have been in that,
-    and this run may end before a controller has saved one of its own. Never raises."""
+def cold_unknown(devices: Iterable[Device]) -> dict[str, str | None]:
+    """State for a database that does not have the latest cold state: it can be new, or a
+    backup. A cold latch may have been in the lost one."""
+    return {state_key(d.name, d.kind, "cold_seen"): COLD_UNKNOWN
+            for d in devices if d.kind == "battery"}
+
+
+def replaced_state(devices: Iterable[Device], known: Mapping[str, str],
+                   complete: bool) -> dict[str, str | None]:
+    """State to put into a backup that takes the place of a lost database. ``known``: what
+    is left of the lost one, or newer; ``complete``: that is all there was. The cold limits
+    of the backup go: the battery may have others by now, or some that were refused. So do
+    those in ``known`` if a refusal of them may be lost."""
+    devices = list(devices)
+    state: dict[str, str | None] = {}
     for d in devices:
         if d.kind == "battery":
-            try:
-                store.set_state(state_key(d.name, d.kind, "cold_seen"), COLD_UNKNOWN,
-                                durable=True)
-            except Exception:
-                log.warning("%s: that its cold state was lost is not saved", d.name,
-                            exc_info=True)
+            state[state_key(d.name, d.kind, "limits")] = None
+    kept = {k: v for k, v in known.items() if k not in state or complete
+            or k.replace("limits", "limits_refused", 1) in known}
+    return {**state, **kept, **cold_unknown(devices)}
 
 
 class DeviceBusy(Exception):
@@ -455,6 +465,12 @@ class DeviceMonitor(ABC):
         """The store has another database now: write every state again."""
         self._saved_state.clear()
 
+    def save_known(self) -> None:
+        """Write the state as it is in this run, whatever is in the store, for a store in
+        memory that is to be copied into the database."""
+        self.state_lost()
+        self._save_state(self._state_key("alerts"), json.dumps(self.engine.snapshot()))
+
     # --- settings copy --------------------------------------------------------
 
     def _settings_due(self) -> bool:
@@ -606,8 +622,6 @@ class BatteryMonitor(DeviceMonitor):
         # runs, and what of it is in the database. inf = none, -inf = not known, take it
         # as cold
         self._coldest_before = self._cold_saved = self._load_cold_seen()
-        if rt.saved_state_lost and not rt.store.in_memory:
-            self._coldest_before = -math.inf  # also if mark_cold_unknown failed
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
@@ -817,6 +831,29 @@ class BatteryMonitor(DeviceMonitor):
         self._latch_synced = self._refused_saved = False
         self._latch_clear_at = None
         self._cold_saved = math.inf
+
+    def save_known(self) -> None:
+        super().save_known()
+        if not self.driver.controls_charge:
+            return
+        if self.controller is not None:
+            self._save_state(self._state_key("controller"),
+                             json.dumps(self.controller.snapshot()))
+        if self.limits is not None:
+            self._save_state(self._state_key("limits"), self._limits_text(self.limits))
+        refused = self.limits_refused
+        self._save_state(self._state_key("limits_refused"),
+                         ENDED if refused is None else self._limits_text(refused))
+        self._refused_saved = refused is not None
+        self._save_state(self._state_key("cold_seen"), ENDED)
+        if self.controller is None:  # else it has taken that over
+            self._save_cold_seen()
+
+    def database_damaged(self) -> None:
+        """While there is no controller, only the damaged file knew whether there was a
+        cold latch."""
+        if self.controller is None:
+            self._coldest_before = -math.inf
 
     def adopt_saved(self) -> None:
         """After state_lost: take over from the database what an earlier run saved there and

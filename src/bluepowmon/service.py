@@ -134,17 +134,20 @@ class Service:
         http: httpx.AsyncClient | None = None,
         driver_timeout_s: float = DRIVER_TIMEOUT_S,
         database_error: str | None = None,
-        saved_state_lost: bool = False,
+        being_replaced: bool = False,
     ) -> None:
         """drivers: one per enabled device, by device name.
         database_error: why the database could not be opened. ``store`` is then one in
-        memory, until database_returned().
-        saved_state_lost: the database is a new one in place of a damaged one."""
+        memory, until database_returned(), with what could be saved of a damaged one.
+        being_replaced: it is damaged, and the Keeper begins with that at once. So it raises
+        the alert only if that fails."""
         self.database_error = database_error
         # the options in the database have not been seen in this run
-        self._saved_options_due = database_error is not None
-        # kept by the Keeper: "last_good", "last_failed" (times) and "error"; None: no backups
-        self.backup: dict[str, float | str | None] | None = None
+        self.saved_options_due = (
+            database_error is not None and store.get_state(OPTIONS_KEY) is None)
+        # kept by the Keeper: "last_good", "last_failed" (times) and "error"; None: no
+        # backups. "restored": see Keeper
+        self.backup: dict[str, Any] | None = None
         self._changed: set[tuple[str, str]] = set()  # options changed while it is away
         self._file = cfg  # as in the config file; options are always applied to this
         self._store = store
@@ -175,7 +178,7 @@ class Service:
             store=store, post=self.delivery.post, radio=Radio(cfg.poll.max_parallel),
             poll=cfg.poll, urgent_repeat_s=cfg.notify.urgent_repeat_s, mono=mono, wall=wall,
             sleep=sleep, driver_timeout_s=driver_timeout_s, save_options=self._save_options,
-            saved_state_lost=saved_state_lost or database_error is not None)
+            saved_state_lost=database_error is not None)
         # every enabled device by name, batteries first
         self.devices: dict[str, DeviceMonitor] = {}
         batteries, chargers = cfg.enabled("battery"), cfg.enabled("charger")
@@ -200,9 +203,10 @@ class Service:
         self._stalled: frozenset[str] = frozenset()  # as last logged
         self.alerts = ServiceAlerts(
             self.post, mono, wall, lambda: self.config.notify.urgent_repeat_s)
-        if database_error is not None:
+        if self.saved_options_due:
             log.warning("the saved mode and options could not be read, the config file applies: "
                         "the database cannot be opened: %s", database_error)
+        if database_error is not None and not being_replaced:
             self.database_unavailable(database_error)
         if self._options_unread:
             self._post_options_unread()
@@ -369,6 +373,10 @@ class Service:
         """While the database cannot be opened: what that means for the options."""
         if self.database_error is None:
             return None
+        if not self.saved_options_due:
+            return (f"the database cannot be used: {self.database_error}. The mode and options "
+                    "in force stay as they are. Changes are kept in memory and saved when the "
+                    "database is back; a restart before that loses them")
         return (f"the database cannot be opened: {self.database_error}. The saved "
                 "mode and options could not be read, so those of the config file apply, except "
                 "what has been changed since. Such "
@@ -379,10 +387,30 @@ class Service:
         """It (still) cannot be opened: raise or repeat the alert."""
         self.database_error = error
         since = ", except those changed since" if self._changed else ""
+        options = (f"are those of the config file{since}" if self.saved_options_due
+                   else "stay as they are")
         self.alerts.set(
             DATABASE_KEY, Tier.URGENT, "database unavailable",
             f"History is not being saved: the database cannot be opened ({error}). The mode "
-            f"and the other options are those of the config file{since}")
+            f"and the other options {options}")
+
+    def database_left(self, error: str) -> None:
+        """The store has one in memory now, because the file is damaged (call this within
+        quiet(), right after Store.attach). Raises no alert: it may be replaced soon."""
+        self.database_error = error
+        self._dispatcher.forget_queue()
+        for b in self.batteries:
+            b.database_damaged()
+        self.save_known()
+
+    def save_known(self) -> None:
+        """Write into the store in memory what this run knows, over what is there. That is
+        to win over an older database that takes the place of the damaged one."""
+        for m in self.devices.values():
+            m.save_known()
+        if not self.saved_options_due:
+            for b in self.batteries[:1]:
+                b.save_options()
 
     @contextlib.asynccontextmanager
     async def quiet(self) -> AsyncIterator[None]:
@@ -402,10 +430,12 @@ class Service:
         write what this run knows. Does not raise if the database fails."""
         self.database_error = None
         self._dispatcher.forget_queue()
-        if self._saved_options_due:
+        if self.saved_options_due:
             self._use_saved_options()
             if self._options_unread:
                 self._post_options_unread()
+        else:
+            self._changed.clear()
         for m in self.devices.values():
             m.state_lost()
         for b in self.batteries:
@@ -417,9 +447,9 @@ class Service:
 
     def retry_saved_options(self) -> None:
         """If the database is back but the saved options could not be read then."""
-        if self._saved_options_due and self.database_error is None:
+        if self.saved_options_due and self.database_error is None:
             self._use_saved_options()
-            if not self._saved_options_due:
+            if not self.saved_options_due:
                 for b in self.batteries[:1]:
                     b.save_options()
 
@@ -430,7 +460,7 @@ class Service:
         saved = self._load_options()
         if self._options_unread:
             return
-        self._saved_options_due = False
+        self.saved_options_due = False
         try:
             self._apply_saved_options(saved)
         except Exception:

@@ -19,7 +19,7 @@ from test_service import bat, chg
 from bluepowmon import cli, control_api, keeper, listener
 from bluepowmon.config import load_config
 from bluepowmon.drivers.fake import FakeCharger
-from bluepowmon.store import Store
+from bluepowmon.store import Store, open_store
 
 LIMIT_S = 30  # for whatever a test waits for; reached only when it fails
 TOKEN = "test-token-0123456789"
@@ -90,6 +90,7 @@ class System:
         self.handlers = {}
         monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler",
                             lambda sig, callback: self.handlers.__setitem__(sig, callback))
+        open_store(self.db).close()  # so that only the service's own store is noted
         close = Store.close
 
         def closing(store):
@@ -451,7 +452,7 @@ async def test_the_database_comes_back_while_the_service_runs(tmp_path, monkeypa
     async with running(tmp_path, monkeypatch) as system, client_of(system) as ask:
         status = await ask("get_status")
         assert [a["key"] for a in status["alerts"]] == ["database_unavailable"]
-        assert not (tmp_path / "x.db").exists()
+        assert system.rows("SELECT * FROM battery") == []
         away[0] = False
         async with asyncio.timeout(LIMIT_S):
             while (await ask("get_status"))["alerts"]:

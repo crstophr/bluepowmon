@@ -135,7 +135,28 @@ Every 10 minutes the service tries the database again. When it opens, the readin
 
 Every 7 days the service makes a backup: a copy of the whole database, named `bluepowmon-YYYYMMDD-HHMMSS.db` (UTC), in the directory `backups` beside it. The first one is made an hour after the start. The database is checked before, and the copy after it has been written to the disk; only a copy that passes gets its name, and only then are older ones removed, so that 2 are left. By default the copies are on the same SD card. That helps against a damaged file, not against a dead card: a USB stick or another disk is better. The directory, the days and the number of copies are in `[backup]` in the config file, where you also find what a directory outside `/var/lib/bluepowmon` needs. Before you delete or replace the database yourself, move the copies you want to keep to another directory: later backups push them out.
 
-If a backup fails, for example because there is not enough space, you get the warning `backup_failed`, and it is tried again after a day, also if the service restarts meanwhile. A backup during which the service or the Pi ended, for example because the power gave way, counts as failed too. If the database itself fails the check, you get the urgent alert `database_damaged`. No backup is made of it, and the earlier ones stay. The service does not restore a backup by itself. While the clock is not to be trusted, or the database cannot be opened, no backup is made. `get_status` shows the last good backup and the last failure under `backup`. How long a backup takes on a Pi, and whether it slows the service down, has not been tried yet.
+If a backup fails, for example because there is not enough space, you get the warning `backup_failed`, and it is tried again after a day, also if the service restarts meanwhile. A backup during which the service or the Pi ended, for example because the power gave way, counts as failed too. If the database itself fails the check, no backup is made of it, the earlier ones stay, and the service replaces it, as follows. While the clock is not to be trusted, or the database cannot be opened, no backup is made. `get_status` shows the last good backup and the last failure under `backup`. How long a backup takes on a Pi, and whether it slows the service down, has not been tried yet.
+
+If the database is damaged, the service goes on in memory, as above, and looks at the file a second time, from the card and more thoroughly. An error in reading the card is not damage: then the file stays. If it is damaged, the newest backup that passes its check takes its place, while polling and control go on. Without a good backup a new, empty database does. You get one urgent message, `database_repaired`. It says which backup was used, how many days of readings are missing, and where the damaged file is: beside the database, as `bluepowmon.db.corrupt-<time>`. What to know about it:
+
+- The check is about the structure of the file. A restored backup is sound in structure; that does not prove that every value in it is right.
+- The readings between the backup and the damage are missing. Those taken during the repair are added. The mode, the other options, the list of changes and alerts not sent yet are kept as far as they can be read. If the service had to start with a damaged database and cannot read the options, those of the config file apply at first, then those of the backup; the message, the log and `get_status` (`backup.restored`) say so.
+- What the running service knows about a cold cell wins over the backup. If it had to start with a damaged database, or with none, charging is not switched on until the battery has been seen at or above its recover temperature. This is written into the new database before that takes its place, so it also holds after a power cut in between. It includes the first start with a new database.
+- The new file is made completely, as `bluepowmon.db.partial`, before the damaged one is touched. That needs 1.2 times the size of the backup and another 200 MB. Without the space, or if anything else fails, the service stays in memory with the alert `database_unavailable` and tries again. If the Pi ended during a repair, it waits an hour after the start before it tries again.
+- After 3 repairs within 24 hours it stays in memory with that alert until a day has passed: the card is probably failing.
+- After a start with an empty database, the backups that were there are never removed by the service. Delete them yourself when you do not need them. If the directory for them was only away, for example a stick that was not plugged in, put one back with the command below.
+- Damaged files are only deleted when less than 500 MB are free, and then the newest 2 stay.
+- If the database is missing and there is a `.corrupt-` or `.before-restore-` file, the service takes that for a repair that was cut off, and restores a backup. To begin with an empty database, move those files and the backups away too.
+
+To put a backup in place yourself:
+
+```bash
+sudo systemctl stop bluepowmon
+sudo /opt/bluepowmon/.venv/bin/bluepowmon restore --config /etc/bluepowmon/config.toml
+sudo systemctl start bluepowmon
+```
+
+This takes the newest good backup; `--from FILE` takes another one. The files that were there are kept as `bluepowmon.db.before-restore-<time>`; the service never deletes these. The mode and the options are then those of the backup. The command ends with 0 when it is done, 1 if there is no good backup or it failed, and 75 while the service is running. None of this has been tried on a Pi yet.
 
 The unit's time limits do not depend on the number of devices: while starting and stopping, the service asks systemd for more time as long as it is making progress.
 

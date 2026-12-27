@@ -6,11 +6,12 @@ import shutil
 import sqlite3
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from test_service import WALL0, Clock, Rig, bat, chg, config
 
-from bluepowmon import backup
+from bluepowmon import backup, control_api
 from bluepowmon import keeper as keeper_module
 from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
@@ -128,7 +129,7 @@ async def test_a_failed_return_stays_in_memory(system, monkeypatch):
     await s.keeper.round()  # still no folder
     s.card()
 
-    def fails(self, other):
+    def fails(self, other, **kwargs):
         raise sqlite3.OperationalError("database or disk is full")
 
     with monkeypatch.context() as patch:
@@ -191,7 +192,7 @@ async def test_a_damaged_file_is_replaced_and_announced(system):
         f.write(b"not a database\n" * 200)
     await s.keeper.round()
     assert not s.store.in_memory
-    assert len([e for e in s.store.events(0) if e["key"] == "database_reset"]) == 1
+    assert len([e for e in s.store.events(0) if e["key"] == "database_repaired"]) == 1
     assert json.loads(s.saved("controller"))["cold_latched"] == "1"
 
 
@@ -558,7 +559,7 @@ async def test_a_file_replaced_before_the_exchange_failed_is_marked(system, monk
     with open(s.path, "wb") as f:
         f.write(b"not a database\n" * 200)
 
-    def fails(self, other):
+    def fails(self, other, **kwargs):
         raise sqlite3.OperationalError("database or disk is full")
 
     monkeypatch.setattr(Store, "add_rows_of", fails)
@@ -1080,16 +1081,6 @@ async def test_a_failure_dated_in_the_future_is_waited_out_on_the_monotonic_cloc
     assert await s.round() == [("backup_failed", "cleared"), MADE]
 
 
-async def test_damage_is_told_again_after_a_restart(filed, monkeypatch):
-    s = await filed()
-    calls = fail(monkeypatch, Damaged("row 7 missing"))
-    assert await s.round() == [("database_damaged", "raised")]
-    s.restart()
-    assert await s.round() == [("database_damaged", "raised")]
-    s.passes(1800)
-    assert await s.round() == [("database_damaged", "repeat")] and len(calls) == 1
-
-
 async def test_cancelling_the_keeper_during_a_backup_is_no_failure(filed, monkeypatch):
     """The end of the service cancels it if the backup does not end in time."""
     s = await filed()
@@ -1123,20 +1114,37 @@ async def test_an_unexpected_fault_counts_as_a_failure(filed, monkeypatch):
     assert await s.round() == [] and len(calls) == 1
 
 
-async def test_a_damaged_database_is_urgent_and_repeated(filed, monkeypatch, caplog):
+async def test_a_damaged_database_that_cannot_be_replaced_is_urgent_and_repeated(
+        filed, monkeypatch, caplog):
     s = await filed()
+
+    def restore(*args, **kwargs):
+        raise OSError("read-only")
+
+    def events():
+        return [e for e in s.rig.rec.events if e.key == "database_unavailable"]
+
     with monkeypatch.context() as patch:
         calls = fail(patch, Damaged("row 7 missing"))
-        assert await s.round() == [("database_damaged", "raised")]
+        patch.setattr(backup, "second_look", lambda *args: "row 7 missing")
+        patch.setattr(backup, "restore", restore)
+        await s.svc.deliver()
+        s.rig.rec.events.clear()
+        for kinds in (["raised"], ["raised", "repeat"]):
+            await s.keeper.round()
+            await s.svc.deliver()
+            assert [e.kind for e in events()] == kinds
+            s.passes(1800)
         [alert] = s.svc.alerts.active()
         assert alert["tier"] == "urgent"
-        assert alert["message"].startswith("The database failed its check; row 7 missing")
+        assert "it is damaged: row 7 missing; it could not be replaced: read-only" in (
+            alert["message"])
         assert [r for r in caplog.records if r.levelname == "ERROR"]
-        s.passes(1800)
-        assert await s.round() == [("database_damaged", "repeat")]
-        assert len(calls) == 1
-    s.passes(DAY_S)
-    assert await s.round() == [("database_damaged", "cleared"), MADE]
+        assert len(calls) == 1 and kept(s) == []
+    await s.keeper.round()
+    await s.svc.deliver()
+    assert [e.kind for e in events()] == ["raised", "repeat", "cleared"]
+    assert not s.store.in_memory and len(kept(s)) == 1
 
 
 async def test_backups_that_cannot_be_thinned_are_still_good(filed, monkeypatch):
@@ -1200,7 +1208,7 @@ async def test_a_new_database_knows_the_backups_in_the_folder(filed, monkeypatch
     assert s.svc.backup["last_good"] is None
     assert await s.round() == []
     assert s.svc.backup == {"last_good": s.clock.wall() - 3 * DAY_S, "last_failed": None,
-                            "error": None}
+                            "error": None, "restored": None}
     api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
     monkeypatch.setattr(backup, "existing", None)  # a request does not look there
     assert api.status()["backup"]["last_good"] == "2027-01-12T09:00:00Z"
@@ -1216,9 +1224,11 @@ async def test_the_last_backup_is_known_after_a_restart_and_shown(filed, monkeyp
     def again():
         return Keeper(s.svc, s.store, s.svc.config, mono=s.clock.mono).last_backup
 
-    assert shown() == {"last_good": None, "last_failed": None, "error": None}
+    assert shown() == {
+        "last_good": None, "last_failed": None, "error": None, "restored": None}
     await s.round()
-    good = {"last_good": "2027-01-15T09:00:00Z", "last_failed": None, "error": None}
+    good = {"last_good": "2027-01-15T09:00:00Z", "last_failed": None, "error": None,
+            "restored": None}
     assert shown() == good and again() == s.keeper.last_backup
     s.passes(7 * DAY_S)
     fail(monkeypatch, OSError("no space"))
@@ -1276,3 +1286,544 @@ async def test_the_control_api_without_the_database(system):
     assert status["alerts"] == [] and status["database"] is None
     assert (await api.history("battery", None, 1, 0, 10))["points"]
     assert (await api.propose("battery", "low_soc", 40))["warnings"] == []
+
+
+# --- a damaged database ------------------------------------------------------------------------
+
+REPAIRED = ("database_repaired", "note")
+MARK = "DAMAGE-HERE"
+
+
+def lose_page(path, text):
+    """Overwrite the page that holds this text, as a worn card does."""
+    with open(path, "r+b") as f:
+        at = f.read().index(text.encode()) // 4096 * 4096
+        f.seek(at)
+        f.write(b"\xa5" * 4096)
+
+
+def damage_live(s):
+    """In the page of some old readings. Nobody has noticed yet."""
+    s.store.add_battery("other", replace(bat(), ts=5.0, details={"x": MARK * 100}))
+    s.store._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    lose_page(s.path, MARK)
+    s.store._db.execute("PRAGMA shrink_memory")
+
+
+def notice(s):
+    with pytest.raises(sqlite3.DatabaseError):
+        s.store._db.execute("SELECT details FROM battery").fetchall()
+    assert s.store.damaged is not None
+
+
+def kept(s):
+    return sorted(p for p in s.folder.iterdir() if ".corrupt-" in p.name and p.name[-1].isdigit())
+
+
+@pytest.fixture
+async def broken(filed):
+    """With a backup of two days ago; what came after it is damaged."""
+    async def make(before=None, damaged=True, **values):
+        s = await filed(**values)
+        await s.polls(2)
+        if before is not None:
+            before(s)
+        if values.get("every_days") != 0:
+            assert MADE in await s.round()
+        s.passes(2 * DAY_S)
+        await s.polls(2)
+        if damaged:
+            damage_live(s)
+        return s
+
+    return make
+
+
+async def test_damage_while_running_restores_the_backup(broken):
+    def queued(s, key):
+        s.store.outbox_add(json.dumps(
+            {"wall": s.clock.wall(), "key": key, "tier": "info", "kind": "note", "message": ""}))
+
+    s = await broken(before=lambda s: queued(s, "then"), damaged=False)  # sent after the backup
+    s.store.add_battery("battery", replace(bat(), ts=s.clock.wall() - 60))
+    damage_live(s)
+    s.svc.set_option("battery", "mode", "storage")
+    s.store.add_change(s.clock.wall(), "battery", "mode", "travel", "storage", "applied", "")
+    queued(s, "now")
+    [name] = s.files()
+    backed_up = backup.taken_at(s.dir / name)
+    damaged_at = s.clock.wall()
+    notice(s)
+    generation = s.keeper.generation
+    s.rig.rec.events.clear()
+    await s.keeper.round()
+    assert not s.store.in_memory and s.svc.database_error is None and s.store.damaged is None
+    assert s.keeper.generation == generation + 2
+    await s.polls()
+    # the readings of the backup and the new ones, not those in between
+    assert s.store.soc_at_or_before("battery", backed_up) is not None
+    assert s.store._db.execute("SELECT COUNT(*) FROM battery WHERE ts > ? AND ts < ?",
+                               (backed_up, damaged_at)).fetchone() == (0,)
+    assert s.bat.mode.value == "storage"
+    assert json.loads(s.saved("options")) == {"battery": {"mode": "storage"}}
+    assert [c["new"] for c in s.store.changes()] == ["storage"]
+    [aside] = kept(s)
+    told = {e.key: e for e in s.rig.rec.events}
+    assert len(told) == len(s.rig.rec.events) == 3  # nothing twice, nothing from the backup
+    assert told.keys() == {"now", "mode_changed", "database_repaired"}
+    event = told["database_repaired"]
+    assert event.tier is Tier.URGENT and str(aside) in event.message
+    assert "2027-01-15 09:0" in event.message and "(2.0 days)" in event.message
+    assert "options" not in event.message
+    assert s.svc.alerts.active() == []
+    assert [e["key"] for e in s.store.events(0)].count("database_repaired") == 1
+    assert s.files() == [name]
+    s.rig.rec.events.clear()
+    assert await s.round() == [] and s.keeper.last_backup[:2] == (backed_up, True)
+    s.passes(5 * DAY_S)
+    assert await s.round() == [MADE]  # the wait after a failure has ended with the repair
+
+
+async def test_a_backup_ends_when_the_database_proves_damaged(broken, monkeypatch):
+    """Not only after the long check: the damage was found by somebody else."""
+    s = await broken()
+    s.passes(7 * DAY_S)
+    asked = []
+
+    def make(path, folder, now, stop):
+        asked.append(stop())
+        s.store.damaged = sqlite3.DatabaseError("malformed")
+        asked.append(stop())
+        raise sqlite3.OperationalError("interrupted")
+
+    monkeypatch.setattr(backup, "make", make)
+    assert await s.round() == [REPAIRED]  # in the same round, no failure
+    assert asked == [False, True] and s.svc.backup["last_failed"] is None
+
+
+async def test_the_readings_in_memory_are_added(broken, monkeypatch):
+    s = await broken()
+    notice(s)
+    real, begun, go = backup.restore, threading.Event(), threading.Event()
+
+    def slow(*args, **kwargs):
+        begun.set()
+        assert go.wait(20)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(backup, "restore", slow)
+    repair = asyncio.create_task(s.keeper.round())
+    try:
+        async with asyncio.timeout(20):
+            while not begun.is_set():
+                await asyncio.sleep(0.001)
+        assert s.store.in_memory
+        s.battery._script._items = [replace(bat(44), ts=s.clock.wall())]
+        polls = s.battery.reads
+        await s.polls(3)  # polling goes on during a repair
+        assert s.battery.reads == polls + 3
+        s.svc.set_option("battery", "low_soc", 41)
+        api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
+        note = api.status()["database"]
+        assert "being replaced" in note and "stay as they are" in note
+        assert api.status()["alerts"] == []
+    finally:
+        go.set()
+    await repair
+    assert not s.store.in_memory and s.store.latest_battery("battery").soc == 44
+    assert json.loads(s.saved("options")) == {"battery": {"low_soc": 41}}
+
+
+async def test_without_a_backup_it_starts_again(broken):
+    s = await broken(every_days=0)
+    s.svc.set_option("battery", "mode", "storage")
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    [event] = [e for e in s.store.events(0) if e["key"] == "database_repaired"]
+    assert "no good backup, so the history starts again" in event["message"]
+    assert str(kept(s)[0]) in event["message"]
+    assert s.store.latest_battery("battery") is None
+    assert json.loads(s.saved("options")) == {"battery": {"mode": "storage"}}
+
+
+async def test_a_damaged_backup_is_skipped(broken):
+    s = await broken()
+    [good] = s.files()
+    (s.dir / backup.file_name(s.clock.wall() - 99)).write_bytes(b"no database " * 1000)
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.dir / good)
+
+
+async def test_a_fresh_database_does_not_push_out_the_old_backups(filed):
+    s = await filed(keep=1)
+    old = [s.earlier(days=d) for d in (9, 2)]  # cannot be used, but who knows
+    damage_live(s)
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    assert s.svc.backup["last_good"] is None
+    assert await s.round() == [MADE]  # not only 7 days after the old ones
+    first = s.files()[-1]
+    s.restart()
+    s.passes(7 * DAY_S)
+    assert await s.round() == [MADE]
+    assert len(s.files()) == 3 and set(old) < set(s.files()) and first not in s.files()
+
+
+async def test_a_restored_backup_still_knows_which_are_its_own(broken):
+    s = await broken(before=lambda s: s.earlier(days=30))
+    old = s.files()[0]
+    s.keeper._own = [s.files()[-1]]
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    s.passes(7 * DAY_S)
+    for _ in range(3):
+        assert await s.round() == [MADE]
+        s.passes(7 * DAY_S)
+    assert old in s.files() and len(s.files()) == 3
+
+
+async def test_results_from_before_the_exchange_are_dropped(broken, monkeypatch):
+    s = await broken()
+    begun, go = threading.Event(), threading.Event()
+    api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
+    outcome = [None]
+
+    def query_history(*args, stop):
+        begun.set()
+        assert go.wait(20)
+        assert stop()
+        if outcome[0] is not None:
+            raise outcome[0]
+        return {}
+
+    monkeypatch.setattr(control_api, "query_history", query_history)
+    malformed = sqlite3.DatabaseError("malformed")
+    malformed.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+    for outcome[0] in (None, malformed):
+        begun.clear()
+        go.clear()
+        asked = asyncio.create_task(api.history("battery", None, 1, 0, 10))
+        try:
+            async with asyncio.timeout(20):
+                while not begun.is_set():
+                    await asyncio.sleep(0.001)
+            if s.store.damaged is None and outcome[0] is None:
+                notice(s)
+                await s.keeper.round()
+            else:
+                other = Store(":memory:")
+                s.store.attach(other)
+        finally:
+            go.set()
+        with pytest.raises(ApiError, match="replaced meanwhile"):
+            await asked
+        assert s.store.damaged is None
+
+
+async def test_damage_that_only_the_history_meets_is_noticed(broken):
+    s = await broken()
+    api = ControlApi(s.svc, s.store, s.path, wall=lambda: 10.0, mono=s.clock.mono)
+    await api.history("battery", None, 1, 0, 10)
+    assert s.store.damaged is None
+    fields = s.bat.driver.fields
+    with pytest.raises(sqlite3.DatabaseError):
+        await api._query_history("other", "battery", fields[:1], fields, 0.0, 10.0, 10)
+    assert s.store.damaged is not None
+
+
+async def test_repairs_are_limited(broken):
+    s = await broken()
+    for _ in range(3):
+        notice(s)
+        assert REPAIRED in await s.round()
+        assert not s.store.in_memory
+        s.passes(60)
+        await s.polls()
+        damage_live(s)
+    notice(s)
+    assert await s.round() == []
+    assert s.store.in_memory and len(kept(s)) == 3
+    [alert] = s.svc.alerts.active()
+    assert alert["key"] == "database_unavailable" and "card is probably failing" in alert["message"]
+    assert "options stay as they are" in alert["message"]
+    s.passes(DAY_S)
+    await s.keeper.round()
+    assert not s.store.in_memory and s.svc.alerts.active() == []
+
+
+async def test_repairs_of_earlier_runs_count(broken):
+    s = await broken()
+    for age in (100, 200, 300):
+        (s.folder / f"x.db.corrupt-{int(s.clock.wall() - age)}").write_bytes(b"")
+    s.restart()
+    notice(s)
+    await s.keeper.round()
+    assert s.store.in_memory and s.svc.alerts.active()
+
+
+async def test_a_repair_that_ended_the_pi_is_not_repeated_at_once(broken):
+    s = await broken()
+    (s.folder / "x.db.partial").write_bytes(b"half a copy")
+    s.restart()
+    notice(s)
+    await s.keeper.round()
+    assert s.store.in_memory and "hour after the start" in s.svc.alerts.active()[0]["message"]
+    s.passes(3600)
+    await s.keeper.round()
+    assert not s.store.in_memory and not (s.folder / "x.db.partial").exists()
+
+
+async def test_damage_that_a_second_look_does_not_find_changes_nothing(filed, monkeypatch):
+    s = await filed()
+    s.svc.set_option("battery", "mode", "storage")
+    await s.polls()
+    s.store.outbox_add('{"wall": 1, "key": "old", "tier": "info", "kind": "note", "message": ""}')
+    with monkeypatch.context() as patch:
+        calls = fail(patch, Damaged("row 7 missing"))
+        assert sorted(await s.round()) == [FAILED, ("old", "note")]
+        assert not s.store.in_memory and kept(s) == [] and s.bat.mode.value == "storage"
+        assert "not the second time" in s.svc.alerts.active()[0]["message"]
+        assert await s.round() == [] and len(calls) == 1
+    error = sqlite3.DatabaseError("malformed")
+    error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+    looks, second_look = [], backup.second_look
+    monkeypatch.setattr(backup, "second_look",
+                        lambda *args: looks.append(args) or second_look(*args))
+    s.passes(3600)
+    s.store.note_damage(error)
+    await s.keeper.round()
+    assert not s.store.in_memory and len(looks) == 1 and s.store.latest_battery("battery")
+    s.store.note_damage(error)
+    s.passes(3599)
+    await s.keeper.round()
+    assert len(looks) == 1  # not all the time
+    s.passes(1)
+    await s.keeper.round()
+    assert len(looks) == 2 and kept(s) == []
+
+
+async def test_an_error_in_reading_does_not_replace_the_database(broken, monkeypatch):
+    s = await broken()
+
+    def unreadable(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    notice(s)
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "second_look", unreadable)
+        for _ in range(4):
+            await s.keeper.round()
+    assert s.store.in_memory and kept(s) == []
+    assert "disk I/O error" in s.svc.alerts.active()[0]["message"]
+    assert await s.round() == [REPAIRED]
+
+
+async def test_without_space_the_damaged_file_stays(broken, monkeypatch):
+    s = await broken()
+    notice(s)
+    before = sorted(p.name for p in s.folder.iterdir() if "-" not in p.name)
+    with monkeypatch.context() as patch:
+        patch.setattr(backup.shutil, "disk_usage", lambda p: SimpleNamespace(free=10**6))
+        for _ in range(5):  # not counted: nothing was written
+            await s.keeper.round()
+    assert s.store.in_memory and "1 MB free" in s.svc.alerts.active()[0]["message"]
+    assert sorted(p.name for p in s.folder.iterdir() if "-" not in p.name) == before
+    assert await s.round() == [REPAIRED]
+
+
+async def test_damage_ends_a_backup_and_is_repaired_in_the_same_round(broken, monkeypatch):
+    s = await broken()
+    s.passes(7 * DAY_S)
+
+    def make(db_path, folder, now, stop):
+        assert not stop()
+        s.store.damaged = sqlite3.DatabaseError("malformed")
+        assert stop()
+        raise sqlite3.OperationalError("interrupted")
+
+    monkeypatch.setattr(backup, "make", make)
+    assert await s.round() == [REPAIRED]
+    assert s.svc.alerts.active() == []
+
+
+async def test_damage_found_by_the_backup_is_repaired_at_once(broken):
+    s = await broken()
+    s.passes(7 * DAY_S)
+    assert await s.round() == [REPAIRED]
+    assert s.svc.alerts.active() == [] and s.svc.backup["error"] is None
+    assert await s.round() == [MADE]
+
+
+async def test_a_file_that_proves_damaged_while_it_is_taken_back_is_replaced(system, monkeypatch):
+    s = system(FakeBattery([bat(55)]))
+    await s.polls()
+    real, looks = Store.add_rows_of, []
+
+    def fails(self, other, **kwargs):
+        if not looks:
+            looks.append(1)
+            error = sqlite3.DatabaseError("malformed")
+            self.note_damage(error)
+            raise error
+        real(self, other, **kwargs)
+
+    monkeypatch.setattr(Store, "add_rows_of", fails)
+    monkeypatch.setattr(backup, "second_look", lambda *args: "malformed")
+    s.card()
+    await s.keeper.round()
+    assert s.store.in_memory
+    await s.keeper.round()
+    assert not s.store.in_memory and len(kept(s)) == 1
+
+
+async def test_damage_met_before_the_keeper_began_wakes_it(broken):
+    s = await broken()
+    notice(s)
+    s.restart()
+    assert s.keeper._wake.is_set()
+
+
+async def test_damage_wakes_the_keeper(broken):
+    s = await broken()
+    stop, never = asyncio.Event(), asyncio.Event()
+    s.keeper._sleep = lambda seconds: never.wait()
+    running = asyncio.create_task(s.keeper.run(stop))
+    try:
+        await asyncio.sleep(0)
+        notice(s)
+        async with asyncio.timeout(20):
+            while not kept(s) or s.store.in_memory:
+                await asyncio.sleep(0.001)
+    finally:
+        stop.set()
+        await running
+
+
+async def test_a_replacement_that_does_not_open_is_opened_later(broken, monkeypatch):
+    s = await broken()
+    notice(s)
+    real = keeper_module.open_store
+
+    def away(*args, **kwargs):
+        raise OSError("card gone")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(keeper_module, "open_store", away)
+        await s.keeper.round()
+        await s.keeper.round()
+    assert s.store.in_memory and keeper_module.open_store is real
+    told = await s.round()
+    assert told == [REPAIRED] and len(kept(s)) == 1
+
+
+@pytest.mark.parametrize("ended", [True, False])
+async def test_the_end_of_the_service_during_a_repair(broken, monkeypatch, ended):
+    """Either the repair was over in time, and gets what is in memory, or it changes nothing."""
+    s = await broken()
+    notice(s)
+    begun, go, real = threading.Event(), threading.Event(), backup.restore
+
+    def slow(path, source, stop, **kwargs):
+        begun.set()
+        assert go.wait(20)
+        return real(path, source, (lambda: False) if ended else stop, **kwargs)
+
+    monkeypatch.setattr(backup, "restore", slow)
+    repair = asyncio.create_task(s.keeper.round())
+    try:
+        async with asyncio.timeout(20):
+            while not begun.is_set():
+                await asyncio.sleep(0.001)
+        s.svc.set_option("battery", "mode", "storage")
+        s.svc._rt.stop.set()
+        repair.cancel()
+        await asyncio.gather(repair, return_exceptions=True)
+    finally:
+        go.set()
+    await s.keeper.last_try()
+    assert s.store.in_memory != ended and len(kept(s)) == ended
+    assert not (s.folder / "x.db.partial").exists()
+    if ended:
+        assert json.loads(s.saved("options")) == {"battery": {"mode": "storage"}}
+
+
+# the cold side of it
+
+async def test_a_latch_of_this_run_goes_into_the_restored_file(broken):
+    s = await broken(damaged=False)
+    s.battery._script._items = [bat(45, on=False, temp=-1.0), bat(45, on=False, temp=1.0)]
+    await s.polls()
+    assert await s.round() == []
+    damage_live(s)
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    assert json.loads(s.saved("controller"))["cold_latched"] == "1"
+    await s.polls(2)
+    assert s.battery.writes == [] and await next_start(s) == []
+
+
+async def test_what_this_run_knows_wins_over_the_backup(broken):
+    """The backup has a latch, a refusal and other limits; since then it got warm."""
+    def cold(s):
+        s.store.put({"controller": json.dumps({**CONTROLLER, "cold_latched": "1"}),
+                     "limits_refused": json.dumps(REFUSED), "cold_seen": "-7",
+                     "limits": json.dumps({"trip_c": 5.0, "recover_c": 9.0})})
+
+    s = await broken(before=cold)
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    assert json.loads(s.saved("controller"))["cold_latched"] == "0"
+    assert s.saved("limits_refused") == s.saved("cold_seen") == ENDED
+    assert json.loads(s.saved("limits")) == {"trip_c": 0.0, "recover_c": 2.0}
+    s.battery._script._items = [bat(45, on=False, temp=1.0)]
+    await s.polls()
+    assert s.battery.writes == [True]
+
+
+async def test_without_a_controller_the_damage_may_hide_a_latch(broken):
+    s = await broken()
+    s.battery._limit_failures = NEVER
+    s.store.put({"limits": None})
+    s.restart()
+    await s.polls()
+    assert s.bat.controller is None
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    assert s.saved("cold_seen") == "unknown"
+    s.battery._limit_failures = 0
+    s.battery._script._items = [bat(45, on=False, temp=1.0)]
+    await s.polls(2)
+    assert s.battery.writes == [] and await next_start(s) == []
+
+
+async def test_a_refusal_of_this_run_goes_into_the_restored_file(broken):
+    s = await broken(damaged=False)
+    s.battery._limits = ColdLimits(40.0, 45.0)
+    s.bat.forget_cold_limits()
+    await s.polls()
+    assert s.bat.limits_refused is not None
+    damage_live(s)
+    notice(s)
+    assert sorted(await s.round()) == [REPAIRED, ("limits_refused", "raised")]
+    assert json.loads(s.saved("limits_refused")) == REFUSED
+    assert s.bat.limits_refused is not None and s.bat.controller._refused
+
+
+async def test_a_file_found_damaged_when_the_card_is_back(system):
+    """The service started without it, so only the file has the mode and a latch."""
+    b = FakeBattery([bat(61, on=True, temp=5.0), bat(45, on=False, temp=1.0)])
+    s = system(b, cfg=config(mode="travel"), state={
+        "options": {"battery": {"mode": "storage", "low_soc": 47}}, "controller": CONTROLLER})
+    old = Store(s.prepared)
+    old.add_change(5.0, "battery", "k", "1", "2", "applied", "")
+    old.add_battery("battery", replace(bat(), ts=5.0, details={"x": MARK * 100}))
+    old.close()
+    lose_page(s.prepared, MARK)
+    await s.polls()
+    s.svc.set_option("battery", "low_soc", 48)
+    await s.back()
+    assert s.bat.mode.value == "storage" and s.bat.control.low_soc == 48
+    assert [c["key"] for c in s.store.changes()] == ["k"]
+    await s.polls(2)
+    assert b.writes == [] and await next_start(s) == []  # the latch is set after a restore

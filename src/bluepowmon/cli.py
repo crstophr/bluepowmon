@@ -1,5 +1,5 @@
 """Command line: `bluepowmon run --config PATH`, `bluepowmon snapshot --config PATH`,
-`bluepowmon demo`."""
+`bluepowmon restore --config PATH`, `bluepowmon demo`."""
 
 from __future__ import annotations
 
@@ -18,19 +18,18 @@ from typing import Any
 
 import httpx
 
-from bluepowmon import demo, lockfile
+from bluepowmon import backup, demo, lockfile
 from bluepowmon.config import Config, ConfigError, load_config
 from bluepowmon.control_api import PROPOSAL_S, ControlApi
-from bluepowmon.delivery import Delivery
 from bluepowmon.drivers import Driver, DriverError
 from bluepowmon.drivers.registry import load_driver
 from bluepowmon.drivers.scan import SharedScanner
-from bluepowmon.keeper import Keeper, reset_event
+from bluepowmon.keeper import Keeper, backup_folder, date_of, fill_restored
 from bluepowmon.listener import serve, unless_stopped
-from bluepowmon.monitor import mark_cold_unknown
+from bluepowmon.monitor import cold_unknown, replaced_state
 from bluepowmon.notify import HTTP_TIMEOUT_S
 from bluepowmon.service import Service, build_dispatcher
-from bluepowmon.store import ConversionFailed, Store, open_store
+from bluepowmon.store import ConversionFailed, DatabaseDamaged, Store, open_store
 
 # sysexits EX_CONFIG: the unit has RestartPreventExitStatus=78, so a bad
 # config stops the service instead of restarting it every 10 s for ever
@@ -223,13 +222,23 @@ def warn_insecure(cfg: Config) -> None:
                         "the address and what is sent to it", key)
 
 
-async def _open_database(path: str) -> tuple[Store, str | None, Exception | None]:
-    """The store, where a damaged file was moved to, and why the store is one in memory:
-    the batteries must be looked after also without a database."""
+async def _open_database(
+        cfg: Config) -> tuple[Store, Exception | None, backup.Salvaged | None]:
+    """The store, why it is one in memory, and what could be saved of a damaged file, which
+    is in the store too: the batteries must be looked after also without a database."""
+    path = cfg.db_path
     error: Exception
     for last in (False, True):
         try:
-            return *open_store(path, time.time()), None
+            return open_store(path, new=cold_unknown(cfg.devices)), None, None
+        except DatabaseDamaged as exc:
+            log.error("the database %s is damaged: %s; going on in memory while it is replaced",
+                      path, exc)
+            found = backup.salvage(path)
+            store = Store(":memory:")
+            store.put(replaced_state(cfg.devices, found.state, found.state_complete),
+                      found.changes, found.outbox)
+            return store, exc, found
         except (sqlite3.Error, OSError) as exc:
             error = exc
             log.error("cannot open database %s: %s", path, error)
@@ -238,7 +247,7 @@ async def _open_database(path: str) -> tuple[Store, str | None, Exception | None
         if not last:
             await asyncio.sleep(DATABASE_RETRY_S)
     log.error("going on without the database; it is tried again while the service runs")
-    return Store(":memory:"), None, error
+    return Store(":memory:"), error, None
 
 
 async def _run(cfg: Config) -> int:
@@ -247,31 +256,27 @@ async def _run(cfg: Config) -> int:
               file=sys.stderr)
         return EXIT_CONFIG
     warn_insecure(cfg)
-    store, moved, fault = await _open_database(cfg.db_path)
+    store, fault, rescued = await _open_database(cfg)
     database_error = None if fault is None else str(fault)
+    if rescued is not None:
+        database_error = "it is damaged and is being replaced"
     try:
-        if moved is not None:
-            mark_cold_unknown(store, cfg.devices)
-        reset = [] if moved is None else [reset_event(time.time(), moved)]
         http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         dispatcher = build_dispatcher(cfg, store, http)
         try:
             drivers = build_drivers(cfg)
             service = Service(cfg, drivers, store, dispatcher, http=http,
-                              database_error=database_error, saved_state_lost=moved is not None)
-        except Exception as exc:
-            Delivery(dispatcher, store).post(reset)  # sent by the next start that works
+                              database_error=database_error, being_replaced=rescued is not None)
+        except Exception as exc:  # a damaged database stays as it is, for the next start
             await http.aclose()
             if not isinstance(exc, ValueError):
                 raise
             print(f"error: {exc}", file=sys.stderr)  # e.g. unknown [alerts] key
             return EXIT_CONFIG
-        for event in reset:
-            service.post(event)
         saved = service.option_overrides()
         for d in service.config.enabled("battery"):  # with the saved options, unlike cfg
             source = "saved option" if "mode" in saved.get(d.name, {}) else "config file"
-            if database_error is not None:
+            if service.saved_options_due:
                 source += ", the saved mode could not be read"
             log.info("battery %s (%s): mode %s (%s), allow_writes %s", d.name,
                      d.config.driver, d.control.mode, source, d.control.allow_writes)
@@ -280,10 +285,43 @@ async def _run(cfg: Config) -> int:
                      d.name, d.config.driver, d.battery or "not set")
         await _run_service(cfg, service, store, keeper=Keeper(
             service, store, cfg,
-            unconverted=database_error if isinstance(fault, ConversionFailed) else None))
+            unconverted=database_error if isinstance(fault, ConversionFailed) else None,
+            damage=None if rescued is None else str(fault), rescued=rescued))
         return 0
     finally:
         store.close()
+
+
+def _restore(cfg: Config, chosen: str | None) -> int:
+    """Put a backup in place of the database. The lock is held, so no service uses it."""
+    def never() -> bool:
+        return False
+
+    now, folder = time.time(), backup_folder(cfg)
+    try:
+        if chosen is None:
+            source = backup.newest_good(folder, never)
+            if source is None:
+                print(f"error: there is no good backup in {folder}; nothing was changed",
+                      file=sys.stderr)
+                return 1
+        else:
+            source = Path(chosen).absolute()
+            if source.exists() and Path(cfg.db_path).exists() and source.samefile(cfg.db_path):
+                raise OSError("that is the database itself")
+            if (wrong := backup.check_backup(source, never)) is not None:
+                raise OSError(f"{source} is damaged: {wrong}")
+        aside = backup.restore(
+            cfg.db_path, source, never, now=now, label="before-restore",
+            fill=lambda store, aside: fill_restored(store, source, aside, now, cfg.devices))
+    except (sqlite3.Error, OSError) as exc:
+        print(f"error: the backup was not restored: {exc}", file=sys.stderr)
+        return 1
+    print(f"The database is now the backup of {date_of(source)}: {source}")
+    if aside.exists():
+        print(f"The one from before is kept as {aside}")
+    print("Charging is not switched on until each battery has been seen warm enough")
+    return 0
 
 
 async def _demo(cfg: Config, offline: str | None, proposal_s: float) -> None:
@@ -323,15 +361,18 @@ def _whole(lo: int, hi: int) -> Callable[[str], int]:
 
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="bluepowmon")
-    parser.add_argument("--config", help="path of config.toml; for run and snapshot")
+    parser.add_argument("--config", help="path of config.toml; not for demo")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="the service")
     snapshot = commands.add_parser("snapshot", help="read every device once and print it")
-    for command in (run, snapshot):
+    restore = commands.add_parser(
+        "restore", help="replace the database by the newest good backup; stop the service first")
+    for command in (run, snapshot, restore):
         # without a default, which would replace one given before the command
         command.add_argument("--config", default=argparse.SUPPRESS, help="path of config.toml")
     snapshot.add_argument("--full", action="store_true",
                           help="also print every setting, decoded where known")
+    restore.add_argument("--from", dest="source", metavar="FILE", help="this backup instead")
     # no option for the address: a demonstration is not for the network
     shown = commands.add_parser(
         "demo", help=f"the page on http://{demo.HOST} with made-up devices, without Bluetooth")
@@ -373,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
         with lockfile.hold(cfg.db_path):
             if args.command == "snapshot":
                 return asyncio.run(_snapshot(cfg, args.full))
+            if args.command == "restore":
+                return _restore(cfg, args.source)
             return asyncio.run(_run(cfg))
     except lockfile.InUse:
         print(f"error: bluepowmon is already running with this database ({cfg.db_path}). "

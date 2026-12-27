@@ -2,14 +2,16 @@ import asyncio
 import gc
 import json
 import logging
+import os
 import shutil
 import sqlite3
+import threading
 from dataclasses import replace
 
 import httpx
 import pytest
 
-from bluepowmon import cli, delivery, keeper, monitor
+from bluepowmon import backup, cli, delivery, keeper, monitor
 from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import (
@@ -946,7 +948,7 @@ def test_the_service_runs_without_its_database(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(cli, "DATABASE_RETRY_S", 0)
     tries, open_store, seen = [], cli.open_store, []
     monkeypatch.setattr(cli, "open_store",
-                        lambda *args: tries.append(args) or open_store(*args))
+                        lambda *args, **kwargs: tries.append(args) or open_store(*args, **kwargs))
 
     async def run_once(self, stop):
         seen.extend(json.loads(text) for _, text in self._store.outbox_pending())
@@ -988,43 +990,305 @@ def run_once(tmp_path, monkeypatch, battery, during=None):
     return battery.writes
 
 
-def fail_marking(monkeypatch):
-    """The first write that says the cold state was lost fails."""
-    set_state, failed = Store.set_state, []
-
-    def fails_once(self, key, value, **kwargs):
-        if key == "cold_seen" and not failed:
-            failed.append(key)
-            raise sqlite3.OperationalError("disk I/O error")
-        set_state(self, key, value, **kwargs)
-
-    monkeypatch.setattr(Store, "set_state", fails_once)
+GARBAGE = b"not a database\n" * 200
 
 
-@pytest.mark.parametrize("marked", [True, False])
-def test_with_a_damaged_database_a_cell_counts_as_cold(tmp_path, monkeypatch, marked):
-    (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
-    if not marked:
-        fail_marking(monkeypatch)
-    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=1.0)])) == []
-    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=1.0)])) == []
+def run_until_replaced(tmp_path, monkeypatch, battery, polls=1):
+    """`bluepowmon run` until the database is back in its place, then some polls."""
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+        "battery": battery, "charger": FakeCharger([chg()])})
+    seen = []
+
+    async def once(self, stop):
+        await self.poll_once()
+        async with asyncio.timeout(20):
+            while self.database_error is not None:
+                await asyncio.sleep(0.001)
+        for _ in range(polls):
+            await self.poll_once()
+        seen.append((self.devices["battery"].mode.value, self.backup))
+
+    monkeypatch.setattr(Service, "run", once)
+    assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+    return seen[0]
+
+
+def between():
+    """A cell between trip and recover: charging must be on already, or must wait."""
+    return FakeBattery([bat(45, on=False, temp=1.0)])
+
+
+def make_backup(tmp_path, options=None):
+    """A backup from a warm day, in which nothing speaks against charging."""
+    source = Store(str(tmp_path / "source.db"))
+    source.put({
+        "controller": json.dumps({"cold_latched": "0", "mode": "storage"}), "cold_seen": "none",
+        "limits": json.dumps({"trip_c": -5.0, "recover_c": -3.0}), "limits_refused": "none",
+        **({} if options is None else {"options": json.dumps(options)})})
+    source.close()
+    path = backup.make(str(tmp_path / "source.db"), tmp_path / "backups", WALL0 - 86400,
+                       lambda: False)
+    (tmp_path / "source.db").unlink()
+    return path
+
+
+@pytest.mark.parametrize("with_backup", [True, False])
+def test_with_a_damaged_database_a_cell_counts_as_cold(tmp_path, monkeypatch, with_backup):
+    (tmp_path / "x.db").write_bytes(GARBAGE)
+    if with_backup:
+        make_backup(tmp_path)
+    cold = between()
+    run_until_replaced(tmp_path, monkeypatch, cold, polls=3)
+    assert cold.writes == []
+    assert run_once(tmp_path, monkeypatch, between()) == []
     assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=2.0)])) == [True]
 
 
-@pytest.mark.parametrize("fault", ["limits", "config", "not marked"])
+def test_a_cold_state_read_from_a_damaged_database_is_not_trusted(tmp_path, monkeypatch):
+    """What can be read says that all is warm, and that is no proof."""
+    make_backup(tmp_path).rename(tmp_path / "x.db")
+    store = Store(str(tmp_path / "x.db"))
+    store.add_battery("battery", replace(bat(), details={"x": "NEWEST"}))
+    store.close()
+    data = (tmp_path / "x.db").read_bytes()
+    at = data.index(b"NEWEST") // 4096 * 4096
+    (tmp_path / "x.db").write_bytes(data[:at] + b"\xa5" * 4096 + data[at + 4096:])
+    assert backup.salvage(tmp_path / "x.db").state["cold_seen"] == "none"
+    cold = between()
+    run_until_replaced(tmp_path, monkeypatch, cold, polls=3)
+    assert cold.writes == []
+    assert run_once(tmp_path, monkeypatch, between()) == []
+
+
+@pytest.mark.parametrize("fault", ["limits", "config"])
 def test_a_damaged_database_is_not_forgotten_before_there_is_a_controller(
         tmp_path, monkeypatch, fault):
-    (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
-    if fault == "not marked":
-        fail_marking(monkeypatch)
+    (tmp_path / "x.db").write_bytes(GARBAGE)
     if fault != "config":
         away = FakeBattery([bat(45, on=False, temp=20.0)], limit_failures=1000)
-        assert run_once(tmp_path, monkeypatch, away) == []
+        run_until_replaced(tmp_path, monkeypatch, away)
+        assert away.writes == []
     else:
         monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
         path = write_config(tmp_path, "[alerts]\nno_such_alert = 3.0\n")
         assert cli.main(["run", "--config", path]) == 78
-    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=1.0)])) == []
+    assert run_once(tmp_path, monkeypatch, between()) == []
+
+
+def fail_at(patch, step, error, db):
+    """``error`` while the replacement of the database is made."""
+    real = {"put": Store.put, "replace": os.replace}
+
+    def put(self, *args, **kwargs):
+        if not self.in_memory:
+            raise error
+        real["put"](self, *args, **kwargs)
+
+    def replace(source, target):
+        if os.path.normpath(target) == str(db):
+            raise error
+        real["replace"](source, target)
+
+    if step == "create":
+        patch.setattr(Store, "put", put)
+    else:
+        patch.setattr(os, "replace", replace)
+
+
+@pytest.mark.parametrize("with_backup", [True, False])
+@pytest.mark.parametrize("step", ["create", "swap"])
+def test_a_replacement_that_fails_leaves_no_file_without_the_cold_mark(
+        tmp_path, monkeypatch, step, with_backup):
+    """With a full disk, and again at each try; then a run that has space."""
+    db = tmp_path / "x.db"
+    db.write_bytes(GARBAGE)
+    if with_backup:
+        make_backup(tmp_path)
+    monkeypatch.setattr(cli, "DATABASE_RETRY_S", 0)
+    monkeypatch.setattr(keeper, "ROUND_S", 0)
+    alerts = []
+
+    async def once(self, stop):
+        async with asyncio.timeout(20):
+            while not self.alerts.active():
+                await self.poll_once()
+                await asyncio.sleep(0.001)
+        await self.poll_once()
+        alerts.extend(self.alerts.active())
+
+    for _ in range(2):
+        cold = between()
+        with monkeypatch.context() as patch:
+            fail_at(patch, step, sqlite3.OperationalError("database or disk is full"), db)
+            patch.setattr(cli, "build_drivers", lambda cfg, cold=cold: {
+                "battery": cold, "charger": FakeCharger([chg()])})
+            patch.setattr(Service, "run", once)
+            assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+        assert cold.writes == []
+        assert "disk is full" in alerts[-1]["message"]
+        if step == "create":
+            assert db.read_bytes() == GARBAGE
+        else:
+            assert not db.exists()
+    cold = between()
+    run_until_replaced(tmp_path, monkeypatch, cold, polls=3)
+    assert cold.writes == [] and run_once(tmp_path, monkeypatch, between()) == []
+    [aside] = tmp_path.glob("x.db.corrupt-*")
+    assert aside.read_bytes() == GARBAGE
+
+
+@pytest.mark.parametrize("with_backup", [True, False])
+@pytest.mark.parametrize("step", ["create", "swap", "attach"])
+def test_a_process_that_ends_during_the_replacement_loses_no_cold_state(
+        tmp_path, monkeypatch, step, with_backup):
+    """The files as they are at that moment, and the next start with them."""
+    db, copy = tmp_path / "x.db", tmp_path / "power cut"
+    db.write_bytes(GARBAGE)
+    if with_backup:
+        make_backup(tmp_path)
+    copy.mkdir()
+
+    def freeze(*_args, **_kwargs):
+        if not list(copy.iterdir()):
+            for path in tmp_path.iterdir():
+                if path.is_file() and path.suffix != ".toml":
+                    shutil.copy(path, copy)
+            if with_backup:
+                shutil.copytree(tmp_path / "backups", copy / "backups")
+        raise sqlite3.OperationalError("cut")
+
+    real = os.replace
+    with monkeypatch.context() as patch:
+        if step == "create":
+            patch.setattr(Store, "put", lambda self, *a, _put=Store.put, **k: (
+                _put(self, *a, **k) if self.in_memory else freeze()))
+        elif step == "swap":
+            patch.setattr(os, "replace", lambda a, b: (
+                freeze() if os.path.normpath(b) == str(db) else real(a, b)))
+        else:
+            patch.setattr(Store, "add_rows_of", freeze)
+        patch.setattr(keeper, "ROUND_S", 0)
+
+        async def once(self, stop):
+            async with asyncio.timeout(20):
+                while not list(copy.iterdir()) or not self.alerts.active():
+                    await asyncio.sleep(0.001)
+
+        first = between()
+        patch.setattr(cli, "build_drivers", lambda cfg: {
+            "battery": first, "charger": FakeCharger([chg()])})
+        patch.setattr(Service, "run", once)
+        assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+        assert first.writes == []
+    assert (copy / "x.db").exists() == (step != "swap")
+    assert (copy / "x.db.partial").exists() == (step != "attach")
+    monkeypatch.setattr(keeper, "CUT_OFF_WAIT_S", 0)
+    for _ in range(2):
+        cold = between()
+        run_until_replaced(copy, monkeypatch, cold, polls=3)
+        assert cold.writes == []
+    db = sqlite3.connect(copy / "x.db")
+    try:
+        told = [k for k, in db.execute("SELECT key FROM events") if k == "database_repaired"]
+    finally:
+        db.close()
+    assert len(told) == 1
+
+
+def test_the_file_has_the_cold_latch_as_soon_as_the_cold_mark_has_gone(tmp_path, monkeypatch):
+    """The power fails right after what was in memory was written into the replacement."""
+    copy, polled = tmp_path / "power cut", threading.Event()
+    (tmp_path / "x.db").write_bytes(GARBAGE)
+    make_backup(tmp_path)
+    copy.mkdir()
+    real_restore, real_add = backup.restore, Store.add_rows_of
+
+    def restore(*args, **kwargs):
+        assert polled.wait(20)
+        return real_restore(*args, **kwargs)
+
+    def add_rows_of(self, *args, **kwargs):
+        real_add(self, *args, **kwargs)
+        for path in tmp_path.glob("x.db*"):
+            shutil.copy(path, copy)
+
+    async def once(self, stop):
+        await self.poll_once()
+        assert self.devices["battery"].controller.cold_latched
+        polled.set()
+        async with asyncio.timeout(20):
+            while self.database_error is not None:
+                await asyncio.sleep(0.001)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "restore", restore)
+        patch.setattr(Store, "add_rows_of", add_rows_of)
+        patch.setattr(cli, "build_drivers", lambda cfg: {
+            "battery": between(), "charger": FakeCharger([chg()])})
+        patch.setattr(Service, "run", once)
+        assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+    assert (copy / "x.db").exists()
+    assert run_once(copy, monkeypatch, between()) == []
+
+
+def test_a_repair_that_the_power_cut_off_waits_for_an_hour(tmp_path, monkeypatch):
+    (tmp_path / "x.db").write_bytes(GARBAGE)
+    (tmp_path / "x.db.partial").write_bytes(b"")
+    monkeypatch.setattr(keeper, "ROUND_S", 0)
+    notes = []
+
+    async def once(self, stop):
+        async with asyncio.timeout(20):
+            while not self.alerts.active():
+                await asyncio.sleep(0.001)
+        notes.extend(self.alerts.active())
+
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+        "battery": between(), "charger": FakeCharger([chg()])})
+    monkeypatch.setattr(Service, "run", once)
+    assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+    assert "an hour after the start" in notes[0]["message"]
+    assert (tmp_path / "x.db").read_bytes() == GARBAGE
+
+
+def test_a_new_database_begins_with_the_cold_mark(tmp_path, monkeypatch):
+    """There is no way to tell a first start from a file that was lost."""
+    assert run_once(tmp_path, monkeypatch, between()) == []
+    assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=2.0)])) == [True]
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_the_mode_after_a_damaged_database(tmp_path, monkeypatch, caplog, readable):
+    """The latest one if it can be read, otherwise that of the backup."""
+    caplog.set_level(logging.INFO)
+    taken = make_backup(tmp_path, {"battery": {"mode": "travel"}})
+    store = Store(str(tmp_path / "x.db"))
+    store.set_state("options", json.dumps({"battery": {"mode": "travel", "low_soc": 44}}))
+    store.add_battery("battery", replace(bat(), details={"x": "NEWEST"}))
+    store.close()
+    if readable:
+        data = (tmp_path / "x.db").read_bytes()
+        at = data.index(b"NEWEST") // 4096 * 4096
+        (tmp_path / "x.db").write_bytes(data[:at] + b"\xa5" * 4096 + data[at + 4096:])
+    else:
+        (tmp_path / "x.db").write_bytes(GARBAGE)
+    mode, facts = run_until_replaced(tmp_path, monkeypatch, FakeBattery([bat(55)]))
+    assert mode == "travel"
+    assert facts["restored"]["backup"] == backup.taken_at(taken)
+    assert facts["restored"]["options"] is not readable
+    db = sqlite3.connect(tmp_path / "x.db")
+    try:
+        [(options,)] = db.execute("SELECT value FROM state WHERE key = 'options'")
+        [(told,)] = db.execute("SELECT message FROM events WHERE key = 'database_repaired'")
+    finally:
+        db.close()
+    assert ("low_soc" in options) == readable
+    from_backup = "The saved mode and options are those of that backup"
+    assert (from_backup in told) == (not readable)
+    assert (from_backup in caplog.text) == (not readable)
+    assert ("mode travel (saved option)" in caplog.text) == readable
+    if not readable:
+        assert "battery battery: mode travel, as in the backup" in caplog.text
 
 
 def test_the_end_of_the_service_saves_what_was_in_memory(tmp_path, monkeypatch):
@@ -1082,7 +1346,8 @@ def test_a_failed_conversion_is_not_tried_twice_at_the_start(tmp_path, monkeypat
     assert len(tries) == 1 and "conversion" in notes[0]
 
 
-@pytest.mark.parametrize("lost", [{"database_error": "gone"}, {"saved_state_lost": True}])
+@pytest.mark.parametrize("lost", [
+    {"database_error": "gone"}, {"database_error": "damaged", "being_replaced": True}])
 async def test_without_the_saved_state_a_cell_counts_as_cold(clock, store, lost):
     b = FakeBattery([bat(45, on=False, temp=t) for t in (1.0, 1.9, None, 2.0)])
     rig = Rig(clock, store, config(), b, **lost)
@@ -1158,20 +1423,14 @@ enabled = false
 def test_cli_run_with_corrupt_database_starts_and_alerts(tmp_path, monkeypatch, caplog):
     # I4: a garbage database must not cause a restart loop
     caplog.set_level(logging.INFO)
-    (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
+    (tmp_path / "x.db").write_bytes(GARBAGE)
     b = FakeBattery([bat(55)])
-    drivers = {"battery": b, "charger": FakeCharger([chg()])}
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
-
-    async def run_once(self, stop):
-        await self.poll_once()
-
-    monkeypatch.setattr(Service, "run", run_once)
-    assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
+    run_until_replaced(tmp_path, monkeypatch, b)
     [moved] = tmp_path.glob("x.db.corrupt-*")
-    assert moved.read_bytes() == b"not a database\n" * 200
-    assert b.reads >= 1  # the service ran on a fresh database
-    assert "alert [urgent] database_reset" in caplog.text
+    assert moved.read_bytes() == GARBAGE
+    assert b.reads >= 1  # the service ran, first in memory and then on a fresh database
+    assert "alert [urgent] database_repaired" in caplog.text
+    assert "alert [urgent] database_unavailable" not in caplog.text
 
 
 async def test_skipped_poll_keeps_last_decision_for_alerts(clock, store):

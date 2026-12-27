@@ -98,7 +98,7 @@ def build_server(api: ControlApi) -> MCPServer:
           "= charging, negative = discharging. A battery's estimate is a rough time to full or "
           "time left in hours, null when it cannot be said. run_id changes when the service has "
           "been restarted; proposals made before that are lost. alerts beside the devices are "
-          "about the service; database is null unless the database cannot be opened.")
+          "about the service; database is null unless the database cannot be used.")
     async def get_status() -> str:
         return await _answer(api.status)
 

@@ -179,7 +179,8 @@ allowed_hosts = ""
 
 [backup]
 # Regular copies of the database. Before and after copying, the database and the copy are
-# checked; a copy that fails its check is not kept and removes no earlier one.
+# checked; a copy that fails its check is not kept and removes no earlier one. A damaged
+# database is replaced by the newest good copy; with every_days = 0 its history is lost.
 # Directory for the copies. Empty = the directory "backups" beside the database. That is on
 # the same SD card, so it helps against a damaged file, but not against a dead card. A USB
 # stick or another disk is better. A directory outside /var/lib/bluepowmon must be writable

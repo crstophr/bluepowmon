@@ -52,7 +52,7 @@ from bluepowmon.options import (
 )
 from bluepowmon.service import INTERNAL_ERROR_KEY, SERVICE, Service
 from bluepowmon.settings import Setting, Value, same
-from bluepowmon.store import Store
+from bluepowmon.store import Store, is_corrupt
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +73,7 @@ NEXT_STEP = (
     "Nothing has been changed yet. Show the user the old value, the new value and any warnings, "
     "and call apply_change only after they explicitly say yes.")
 _NO_DATABASE = "the database cannot be used at the moment; see the service log"
+_EXCHANGED = "the database was replaced meanwhile; try again in a moment"
 _ONLY_IN_MEMORY = ("the database cannot be opened at the moment: the change is kept in memory and "
                    "saved when the database is back, but a restart before that loses it")
 _RECORD_IN_MEMORY = (
@@ -495,10 +496,16 @@ class ControlApi:
                             for name, state in self._service.snapshot().items()}})
 
     def _backup_status(self) -> dict[str, Any] | None:
-        """The last good backup, and the last try if it failed; None without backups."""
+        """The last good backup, the last try if it failed, and the last time that a backup
+        or an empty database took the place of this one; None without any of that."""
         found = self._service.backup
-        return found and {"last_good": _iso(found["last_good"]),
-                          "last_failed": _iso(found["last_failed"]), "error": found["error"]}
+        if not found:
+            return None
+        restored = found["restored"]
+        return {"last_good": _iso(found["last_good"]), "last_failed": _iso(found["last_failed"]),
+                "error": found["error"], "restored": restored and {
+                    "at": _iso(restored["at"]), "backup": _iso(restored["backup"]),
+                    "kept": restored["kept"], "saved_options": restored["options"]}}
 
     def _device_status(self, m: DeviceMonitor, state: dict[str, Any]) -> dict[str, Any]:
         reading = state["reading"]
@@ -592,15 +599,27 @@ class ControlApi:
         if self._history_asked >= MAX_QUERIES:
             raise ApiError("busy with other history requests; try again in a moment")
         gone = threading.Event()
+        generation = self._store.generation
+
+        def exchanged() -> bool:
+            return self._store.generation != generation
+
         self._history_asked += 1
         try:
             async with self._history_turn:
-                return await asyncio.to_thread(
+                found = await asyncio.to_thread(
                     query_history, self._db_path, *query,
-                    stop=lambda: gone.is_set() or self._service.stopping)
-        except sqlite3.OperationalError:
+                    stop=lambda: gone.is_set() or self._service.stopping or exchanged())
+            if exchanged():
+                raise ApiError(_EXCHANGED)
+            return found
+        except sqlite3.DatabaseError as exc:
             if self._service.stopping:
                 raise ApiError("the service is stopping") from None
+            if exchanged():  # this is about the old file
+                raise ApiError(_EXCHANGED) from None
+            if is_corrupt(exc):
+                self._store.note_damage(exc)
             raise
         finally:
             gone.set()

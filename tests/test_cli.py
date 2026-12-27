@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import dataclasses
+import json
 import logging
 import sqlite3
 import struct
@@ -13,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from bluepowmon import cli, demo, lockfile
+from bluepowmon import backup, cli, demo, lockfile
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, NotifyConfig, validate_config
 from bluepowmon.drivers import DriverError
@@ -21,7 +22,7 @@ from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.notify import NtfyNotifier, deadman_ping
 from bluepowmon.readings import BatteryReading, ChargerReading
 from bluepowmon.service import Service
-from bluepowmon.store import Store
+from bluepowmon.store import Store, open_store
 
 
 def bat():
@@ -107,7 +108,7 @@ def test_snapshot_closes_the_drivers(tmp_path, monkeypatch, item):
     assert b.closes == 1 and c.closes == 1
 
 
-@pytest.mark.parametrize("command", ["run", "snapshot"])
+@pytest.mark.parametrize("command", ["run", "snapshot", "restore"])
 def test_a_database_in_use_is_refused(tmp_path, monkeypatch, capsys, command):
     db = (tmp_path / "x.db").as_posix()
 
@@ -231,6 +232,8 @@ def service_run(tmp_path, monkeypatch):
 
     def run(serve, after_poll=None, extra=""):
         called = []
+        if not (tmp_path / "x.db").exists():
+            open_store(str(tmp_path / "x.db")).close()  # not one of those noted below
 
         def noted_serve(*args):
             called.append(args)
@@ -449,21 +452,11 @@ def stored(tmp_path, column, table):
         db.close()
 
 
-def test_database_reset_is_in_the_history(tmp_path, service_run, caplog):
-    caplog.set_level(logging.INFO)
-    (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
-
-    async def serve(*_args):
-        pass
-
-    assert service_run[0](serve) == 0
-    assert stored(tmp_path, "key", "events").count("database_reset") == 1
-    assert caplog.text.count("alert [urgent] database_reset") == 1
-
-
 @pytest.mark.parametrize("fault", ["driver", "service"])
-def test_database_reset_is_kept_when_the_service_cannot_be_built(tmp_path, monkeypatch, fault):
-    (tmp_path / "x.db").write_bytes(b"not a database\n" * 200)
+def test_a_damaged_database_stays_when_the_service_cannot_be_built(tmp_path, monkeypatch, fault):
+    """So the next start finds it, and tells of it."""
+    garbage = b"not a database\n" * 200
+    (tmp_path / "x.db").write_bytes(garbage)
 
     def build(_cfg):
         if fault == "driver":
@@ -475,9 +468,88 @@ def test_database_reset_is_kept_when_the_service_cannot_be_built(tmp_path, monke
     with open(path, "a") as f:
         f.write("[alerts]\nno_such_alert = 3.0\n")
     assert cli.main(["run", "--config", path]) == cli.EXIT_CONFIG
-    assert stored(tmp_path, "key", "events") == ["database_reset"]
-    [waiting] = stored(tmp_path, "event", "outbox")  # sent by the next start
-    assert "database_reset" in waiting
+    assert (tmp_path / "x.db").read_bytes() == garbage
+    assert not list(tmp_path.glob("x.db?*"))
+
+
+# --- the command restore --------------------------------------------------------------
+
+
+NOW = 1_800_000_000.0
+
+
+@pytest.fixture
+def backups(tmp_path):
+    """Two good ones and a newer one that is damaged; the database says "now"."""
+    made = []
+    for days, mark in ((7, "old"), (1, "new")):
+        store = Store(str(tmp_path / f"{mark}.db"))
+        store.put({"mark": mark, "limits": "{}", "cold_seen": "none",
+                   "backup": '{"last": [1, false, "x"], "alerts": {"backup_failed": "x"}}'},
+                  outbox=["{}"])
+        store.close()
+        made.append(backup.make(
+            str(tmp_path / f"{mark}.db"), tmp_path / "backups", NOW - days * 86400, lambda: False))
+    (tmp_path / "backups" / backup.file_name(NOW)).write_bytes(b"no database " * 999)
+    store = Store(str(tmp_path / "x.db"))
+    store.set_state("mark", "now")
+    store.close()
+    return made
+
+
+def mark_of(tmp_path):
+    return stored(tmp_path, "value", "state WHERE key = 'mark'")
+
+
+def test_restore_takes_the_newest_good_backup(tmp_path, backups, capsys, monkeypatch):
+    old, new = backups
+    monkeypatch.setattr(cli, "build_drivers", None)  # no device is touched
+    assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
+    assert mark_of(tmp_path) == ["new"]
+    [aside] = tmp_path.glob("x.db.before-restore-*")
+    out = capsys.readouterr().out
+    assert str(new) in out and str(aside) in out and "2027-01-14 08:00 UTC" in out
+    with contextlib.closing(Store(str(aside))) as store:
+        assert store.get_state("mark") == "now"
+    with contextlib.closing(Store(str(tmp_path / "x.db"))) as store:
+        assert store.get_state("cold_seen") == "unknown" and store.get_state("limits") is None
+        assert store.outbox_count() == 0
+        saved = json.loads(store.get_state("backup"))
+    assert saved["last"] == [NOW - 86400, True, str(new)] and saved["alerts"] == {}
+    assert len(list(new.parent.iterdir())) == 3
+
+
+def test_restore_from_a_file(tmp_path, backups, capsys):
+    assert cli.main(["restore", "--config", write_config(tmp_path), "--from",
+                     str(backups[0])]) == 0
+    assert mark_of(tmp_path) == ["old"]
+    [aside] = tmp_path.glob("x.db.before-restore-*")  # and back again
+    assert cli.main(["restore", "--config", write_config(tmp_path), "--from", str(aside)]) == 0
+    assert mark_of(tmp_path) == ["now"]
+
+
+@pytest.mark.parametrize("source", ["damaged", "missing", "itself", "empty", None])
+def test_restore_without_a_good_backup_changes_nothing(tmp_path, backups, capsys, source):
+    args = ["restore", "--config", write_config(tmp_path)]
+    (tmp_path / "empty").write_bytes(b"")
+    if source is None:
+        for path in backups:
+            path.write_bytes(b"")
+    else:
+        args += ["--from", str({
+            "damaged": tmp_path / "backups" / backup.file_name(NOW), "itself": tmp_path / "x.db",
+            "missing": tmp_path / "none.db", "empty": tmp_path / "empty"}[source])]
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert cli.main(args) == 1
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    captured = capsys.readouterr()
+    assert "error: " in captured.err and captured.out == ""
+
+
+def test_restore_without_a_database(tmp_path, backups, capsys):
+    (tmp_path / "x.db").unlink()
+    assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
+    assert mark_of(tmp_path) == ["new"] and "kept as" not in capsys.readouterr().out
 
 
 # --- the demonstration ----------------------------------------------------------------
@@ -528,6 +600,7 @@ def test_config_goes_before_or_after_the_command(args, full, monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("args", [["run"], ["snapshot"], ["--config", "x.toml"],
+                                  ["restore"], ["restore", "--from", "x.db"],
                                   ["--config", "x.toml", "demo"]])
 def test_config_is_for_run_and_snapshot_only(args, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_run_demo", None)

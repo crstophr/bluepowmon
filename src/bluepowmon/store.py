@@ -11,8 +11,10 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from pathlib import Path
 
 from bluepowmon.readings import BatteryReading, ChargerReading
 
@@ -114,9 +116,8 @@ def _migrate(db: sqlite3.Connection, convert: bool) -> None:
     except BaseException as exc:
         if db.in_transaction:
             db.rollback()  # the renames must not survive a failed rebuild
-        # one that is only locked has not been rewritten, so that may be tried again
-        if isinstance(exc, sqlite3.DatabaseError) and not is_corrupt(
-                exc, frozenset({sqlite3.SQLITE_BUSY})):
+        # these can pass, so that is tried again
+        if isinstance(exc, sqlite3.DatabaseError) and not is_corrupt(exc, _PASSING_CODES):
             raise ConversionFailed(
                 f"its conversion to the present format failed: {exc}; that is tried again "
                 "only after a restart of the service") from exc
@@ -160,10 +161,84 @@ def _avg(col: str) -> str:
     return f"({col} * n + excluded.{col} * excluded.n) / (n + excluded.n)"
 
 
+class _Cursor(sqlite3.Cursor):
+    """Reports a damaged file to its connection, then raises the error as usual."""
+
+    connection: _Connection
+
+    def execute(self, *args):  # type: ignore[override]
+        with self.connection.watched():
+            return super().execute(*args)
+
+    def executemany(self, *args):  # type: ignore[override]
+        with self.connection.watched():
+            return super().executemany(*args)
+
+    def executescript(self, *args):  # type: ignore[override]
+        with self.connection.watched():
+            return super().executescript(*args)
+
+    def fetchone(self):
+        with self.connection.watched():
+            return super().fetchone()
+
+    def fetchmany(self, *args):
+        with self.connection.watched():
+            return super().fetchmany(*args)
+
+    def fetchall(self):
+        with self.connection.watched():
+            return super().fetchall()
+
+    def __next__(self):
+        with self.connection.watched():
+            return super().__next__()
+
+
+class _Connection(sqlite3.Connection):
+    """All errors of its methods and cursors pass through watched()."""
+
+    on_damage: Callable[[sqlite3.DatabaseError], None] | None = None
+
+    @contextlib.contextmanager
+    def watched(self) -> Iterator[None]:
+        try:
+            yield
+        except sqlite3.DatabaseError as exc:
+            if is_corrupt(exc) and self.on_damage is not None:
+                self.on_damage(exc)
+            raise
+
+    def cursor(self, factory=_Cursor):  # type: ignore[override]
+        return super().cursor(factory)
+
+    def execute(self, *args):  # type: ignore[override]
+        return self.cursor().execute(*args)
+
+    def executemany(self, *args):  # type: ignore[override]
+        return self.cursor().executemany(*args)
+
+    def executescript(self, *args):  # type: ignore[override]
+        return self.cursor().executescript(*args)
+
+    def commit(self) -> None:
+        with self.watched():
+            super().commit()
+
+    def __exit__(self, *args):  # type: ignore[override]
+        with self.watched():
+            return super().__exit__(*args)
+
+
 class Store:
     def __init__(self, path: str, convert: bool = True) -> None:
         self.in_memory = path == ":memory:"
-        self._db = sqlite3.connect(path)
+        # the first error that says the file is damaged; the caller got it as well
+        self.damaged: sqlite3.DatabaseError | None = None
+        self.on_damage: Callable[[], None] = lambda: None  # called when that is set
+        self.generation = 0  # raised by attach(): what was read before is of another database
+        self._db = sqlite3.connect(path, factory=_Connection)
+        self._db.on_damage = self.note_damage
         try:
             self._db.execute("PRAGMA busy_timeout=2000")
             if path != ":memory:":
@@ -187,18 +262,65 @@ class Store:
         """Go on with the database of ``other``, which cannot be used afterwards. The own
         one is closed. Row ids from before mean nothing after this: see Service.quiet."""
         self._db, other._db = other._db, self._db
-        self.in_memory = other.in_memory
+        self._db.on_damage, other._db.on_damage = self.note_damage, None
+        self.in_memory, self.damaged = other.in_memory, other.damaged
+        self.generation += 1
         other.close()
 
-    def add_rows_of(self, other: Store) -> None:
+    def note_damage(self, exc: sqlite3.DatabaseError) -> None:
+        """The file is damaged, as a method here or another connection to it found."""
+        if self.damaged is None:
+            log.error("the database is damaged: %s", exc)
+            self.damaged = exc
+            self.on_damage()
+
+    def states(self) -> dict[str, str]:
+        return dict(self._db.execute("SELECT key, value FROM state").fetchall())
+
+    def put(self, state: Mapping[str, str | None], changes: Sequence[tuple] = (),
+            outbox: Sequence[str] = ()) -> None:
+        """Add rows, all or none. None removes a state. A change takes the place of those
+        with the same time, target and key."""
+        with self._durable():
+            self._put_state(state)
+            self._put_changes(changes)
+            self._db.executemany("INSERT INTO outbox (event) VALUES (?)", [(e,) for e in outbox])
+
+    def _put_state(self, state: Mapping[str, str | None]) -> None:
+        self._db.executemany("DELETE FROM state WHERE key = ?", [(k,) for k in state])
+        self._db.executemany("INSERT INTO state (key, value) VALUES (?, ?)",
+                             [(k, v) for k, v in state.items() if v is not None])
+
+    def _put_changes(self, changes: Sequence[tuple]) -> None:
+        new = {c[:3] for c in changes}
+        if new:
+            known = self._db.execute("SELECT rowid, ts, target, key FROM changes").fetchall()
+            self._db.executemany("DELETE FROM changes WHERE rowid = ?",
+                                 [(row[0],) for row in known if row[1:] in new])
+        self._db.executemany(
+            f"INSERT INTO changes ({', '.join(_CHANGE_NAMES)}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            changes)
+
+    def clear_outbox(self) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM outbox")
+
+    def add_rows_of(self, other: Store, state: Collection[str] = (),
+                    sent: Collection[str] = ()) -> None:
         """Copy the readings, events, changes and outbox of ``other``, the last three with
-        new ids: all or, on a failure, nothing. Not the state."""
+        new ids, and those of its states whose keys are in ``state``: all or, on a failure,
+        nothing. ``sent``: queued events that ``other`` has taken over before, so they are
+        removed here."""
         with self._durable():
             # a write even if there is nothing to copy: a read-only file must fail here
             self._db.execute("DELETE FROM outbox WHERE id < 0")
+            self._db.executemany("DELETE FROM outbox WHERE event = ?", [(e,) for e in sent])
+            self._put_state({k: v for k, v in other.states().items() if k in state})
+            self._put_changes(other._db.execute(
+                f"SELECT {', '.join(_CHANGE_NAMES)} FROM changes ORDER BY rowid").fetchall())
             for table, columns in (
                 ("battery", _columns_of("battery")), ("charger", _columns_of("charger")),
-                ("events", _EVENT_NAMES), ("changes", _CHANGE_NAMES), ("outbox", ("event",)),
+                ("events", _EVENT_NAMES), ("outbox", ("event",)),
             ):
                 names, marks = ", ".join(columns), ", ".join("?" * len(columns))
                 self._db.executemany(
@@ -282,6 +404,16 @@ class Store:
         fields["registers"] = tuple(json.loads(fields["registers"] or "[]"))
         fields["details"] = json.loads(fields["details"] or "{}")
         return ChargerReading(**fields)
+
+    def devices_in(self, table: str) -> list[str]:
+        """The names with readings, one step in the index for each."""
+        found: list[str] = []
+        query = f"SELECT MIN(device) FROM {table}"
+        name = self._db.execute(query).fetchone()[0]
+        while name is not None:
+            found.append(name)
+            name = self._db.execute(query + " WHERE device > ?", (name,)).fetchone()[0]
+        return found
 
     # --- settings snapshots (about ten rows a day; never pruned) ----------
 
@@ -529,6 +661,9 @@ class Store:
 # Only these mean the file itself is damaged; locked, full or I/O errors must
 # not cost the owner their state and history.
 _CORRUPT_CODES = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+_PASSING_CODES = frozenset({
+    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR,
+    sqlite3.SQLITE_CANTOPEN})
 
 
 def is_corrupt(exc: sqlite3.DatabaseError, extra: frozenset[int] = frozenset()) -> bool:
@@ -540,37 +675,106 @@ def is_corrupt_code(code: int, extra: frozenset[int] = frozenset()) -> bool:
     return (code & 0xFF) in (_CORRUPT_CODES | extra)
 
 
-def open_store(path: str, now: float, convert: bool = True) -> tuple[Store, str | None]:
-    """Open the database; if it is corrupt or unreadable, move it aside and
-    start a fresh one so the service can still run.
+class DatabaseDamaged(sqlite3.DatabaseError):
+    """The file cannot be used and must be replaced; it is still there, or was put aside
+    without anything taking its place."""
 
-    Returns the store and the path the bad file was moved to (None if the
-    database was fine). ``now`` is wall-clock seconds, used in that name. Without
-    ``convert``, NeedsConversion for one in the old format.
+
+def files_put_aside(path: str, labels: str = "corrupt|before-restore") -> list[Path]:
+    """Databases that were at ``path`` before, the newest first."""
+    name = re.compile(re.escape(os.path.basename(path)) + rf"\.(?:{labels})-(\d+)")
+    try:
+        found = [(int(m[1]), p) for p in Path(path).parent.iterdir()
+                 if (m := name.fullmatch(p.name))]
+    except FileNotFoundError:
+        return []
+    return [p for _, p in sorted(found, reverse=True)]
+
+
+def is_missing(path: str) -> bool:
+    """OSError if that cannot be told: a card that fails must not look like an empty one."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def remove_partial(partial: str) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial + suffix)
+
+
+def complete(partial: str, fill: Callable[[Store], None]) -> None:
+    """Fill the database ``partial``, which is made if it is not there, and sync it. Rename
+    it only after this: nobody may ever find it half done under its final name."""
+    with contextlib.closing(Store(partial)) as store:
+        fill(store)
+    if os.path.exists(partial + "-wal"):  # closing takes it into the file, or fails silently
+        raise OSError(f"{partial} could not be completed")
+    fd = os.open(partial, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _create(path: str, state: Mapping[str, str | None]) -> None:
+    partial = path + ".partial"
+    try:
+        remove_partial(partial)
+        complete(partial, lambda store: store.put(state))
+        for suffix in ("-wal", "-shm"):  # never let a stale WAL meet the new file
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path + suffix)
+        os.replace(partial, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            remove_partial(partial)
+        raise
+
+
+def open_store(path: str, convert: bool = True,
+               new: Mapping[str, str | None] | None = None) -> Store:
+    """Open the database, or make one if there is none. ``new`` is the state that such a
+    one has from its first moment on. DatabaseDamaged if the file must be replaced: see
+    backup.restore. Without ``convert``, NeedsConversion for one in the old format.
     """
+    if is_missing(path):
+        if files_put_aside(path):
+            raise DatabaseDamaged("it was put aside, and nothing has taken its place")
+        _create(path, new or {})
     try:
         store = Store(path, convert)
     except sqlite3.DatabaseError as exc:
-        if not is_corrupt(exc):
-            raise
-        error: Exception = exc
-    else:
-        try:
-            for key in ("alerts", "controller"):
-                store.get_state(key)
-            return store, None
-        except sqlite3.DatabaseError as exc:
-            store.close()
-            # reading our own tables failing with a plain SQL error (no such
-            # table/column) means an unusable schema: also start fresh
-            if not is_corrupt(exc, frozenset({sqlite3.SQLITE_ERROR})):
-                raise
-            error = exc
-    moved = f"{path}.corrupt-{int(now)}"
-    log.error("database %s is unreadable (%s); moving it to %s and starting fresh",
-              path, error, moved)
-    os.replace(path, moved)
-    for suffix in ("-wal", "-shm"):  # never let a stale WAL meet the new file
-        if os.path.exists(path + suffix):
-            os.replace(path + suffix, moved + suffix)
-    return Store(path), moved
+        if is_corrupt(exc):
+            raise DatabaseDamaged(str(exc)) from exc
+        raise
+    try:
+        _try_reading(store)
+    except BaseException as exc:
+        store.close()
+        # reading our own tables failing with a plain SQL error (no such
+        # table/column) means an unusable schema
+        if isinstance(exc, sqlite3.DatabaseError) and is_corrupt(
+                exc, frozenset({sqlite3.SQLITE_ERROR})):
+            raise DatabaseDamaged(str(exc)) from exc
+        raise
+    return store
+
+
+def _try_reading(store: Store) -> None:
+    """The state and the newest readings: that is what the service needs at once, and where
+    a power cut does its damage."""
+    for key in ("alerts", "controller"):
+        store.get_state(key)
+    for table, latest in (("battery", store.latest_battery), ("charger", store.latest_charger)):
+        for device in store.devices_in(table):
+            try:
+                latest(device)
+            except (ValueError, TypeError):
+                pass  # a value that makes no sense is no damage to the file
+            except sqlite3.DatabaseError as exc:
+                if getattr(exc, "sqlite_errorcode", None) is not None:  # else as above
+                    raise
