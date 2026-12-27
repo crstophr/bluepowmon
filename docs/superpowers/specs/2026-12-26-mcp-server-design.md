@@ -107,7 +107,7 @@ A driver declares its writable settings and does the writing. The contract gains
 | `parallel_mode` | on, off | fixed values below | DP 70: on or off only if every value of that set matches, else unknown |
 | `discharge` | on, off | DP 131, one byte | status register (live) |
 
-The high temperature limits must stay above their recover values. Ranges **(builder)** end at the battery's factory value on the dangerous side: MCP can make protection stricter, never looser. Parallel Mode on writes DP 71 = 3650, 72 = 3540, 77 = 1460; off writes 71 = 3650, 72 = 3350, 77 = 1460, 78 = 1340, in that order, stopping at the first failure. Its warning says it also resets the charge voltage limit to 14.6 V. `discharge` off warns that it cuts power to everything on the battery, including the charger and possibly this Pi, after which only the phone app can restore it. `discharge_current_limit` carries the same warning, because a larger load would trip it.
+The high temperature limits must stay above their recover values. Ranges **(builder)** end at the battery's factory value on the dangerous side: MCP can make protection stricter, never looser. Parallel Mode on writes DP 71 = 3650, 72 = 3540, 77 = 1460; off writes 71 = 3650, 72 = 3350, 77 = 1460, 78 = 1340, in that order, stopping at the first failure. Its warning says it also resets the charge voltage limit to 14.6 V. `discharge` off warns that it cuts power to everything on the battery, including the charger and possibly this Pi, after which only the phone app can restore it. `discharge_current_limit`, `discharge_cutoff_voltage` and both discharge temperature limits warn that reaching them cuts that same power. When the latest reading (at most 3 minutes old) is already past a proposed limit, the proposal says that charging or discharging can stop at once; without such a reading it says that this is not known.
 
 After a change to `charge_low_temp` the service reads the cold limits again at the next poll, which follows at once.
 
@@ -151,6 +151,12 @@ A device's options and its own settings share the target name, so a driver may n
 ## Database
 
 New tables: `events` (every alert and note with its device, pruned with the readings) and `changes` (time, target, key, old, new, result, detail; written as `started` before a device write and completed afterwards; kept for good).
+
+A change's `detail` holds the value read back and every other setting that moved.
+
+## Text from and to clients
+
+Anyone who reaches the port can send text, so texts over 100 characters are refused before any work, request bodies are limited to 64 KB, and texts that leave are cut at 1500 characters. Redaction patterns take linear time. Until a device's private settings have been read once, its error texts are replaced by a general message, because they could hold a serial number that is not known yet. Settings whose meaning is unknown are left out.
 
 ## Not included
 
