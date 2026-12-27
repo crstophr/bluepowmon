@@ -11,7 +11,13 @@ from importlib.metadata import entry_points
 from inspect import isabstract
 from typing import get_type_hints
 
-from bluepowmon.drivers import BatteryDriver, ChargerDriver, DeviceConfig, Driver
+from bluepowmon.drivers import (
+    BatteryDriver,
+    ChargerDriver,
+    DeviceConfig,
+    Driver,
+    check_fields,
+)
 
 BUILT_IN: dict[str, dict[str, str]] = {
     "battery": {"wattcycle": "bluepowmon.drivers.wattcycle:WattcycleBattery"},
@@ -84,6 +90,10 @@ def _check(kind: str, name: str, cls: object) -> None:
                 raise DriverLoadError(
                     f"{kind} driver {name!r} says it controls charging but does not "
                     f"provide {method}")
+    try:
+        check_fields(cls.fields)
+    except (TypeError, ValueError) as exc:  # TypeError: fields is not a sequence
+        raise DriverLoadError(f"{kind} driver {name!r}: bad field: {exc}") from exc
     if cls.settings:
         # here, because options needs config, which needs this module
         from bluepowmon.options import ALERT_PREFIX, RESERVED_KEYS

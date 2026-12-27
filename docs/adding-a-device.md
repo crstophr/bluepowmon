@@ -72,6 +72,33 @@ The keys go directly in the device's section, such as `[battery]` or `[batteries
 | `private_settings` | Settings that hold a serial number or other identity kept out of what MCP returns. Name every one: the service cannot recognise them itself |
 | `close` | A connection held open between reads, ended cleanly at shutdown |
 
+## Fields
+
+`fields` is a tuple of `Field`, one for each value worth charting or showing. History and the web page work from it, so neither needs to know your device. It is optional: without it the device still works, but has no fields.
+
+```python
+fields = (
+    Field("soc", "State of charge", "%", "Charge", ("column", "soc"), overview=True),
+    Field("voltage", "Voltage", "V", "Charge", ("column", "voltage")),
+    Field("current", "Current", "A", "Charge", ("column", "current")),
+    Field("power", "Power", "W", "Charge", ("product", "voltage", "current")),
+    Field("yield_today", "Yield today", "Wh", "Today", ("json", "details", "$.yield_today_wh")),
+)
+```
+
+A `Field` has a key (`a-z`, `0-9` and `_`, unique in the driver), a title, a unit (`""` for none), a group (the heading it appears under) and a source. `stepped=True` marks an on/off or state value, which is never averaged across a change. `overview=True` puts it on the Overview card.
+
+The source says where a stored reading holds the value. Readings are stored in the `battery` or `charger` table ([store.py](../src/bluepowmon/store.py)), with a column for each attribute of the reading type:
+
+| Source | Value |
+|---|---|
+| `("column", name)` | a column |
+| `("json", column, path)` | an item of a JSON column, such as `cell_voltages`, `registers` or `details`. The path is `$` followed by `.name`, `."two words"` or `[2]`, and may not hold `'` |
+| `("json_min", column)`, `("json_max", column)`, `("json_spread", column)` | the lowest item of a JSON array, the highest, and the difference |
+| `("product", key_a, key_b)` | two other fields multiplied, neither of them a product |
+
+There is no scaling: a column or item is shown as stored, so put decoded values in `details`. Do not declare anything that holds a serial number or other identity. A driver with a bad field is refused when it is loaded.
+
 ## A battery whose charging can be switched
 
 By default a battery is only monitored: nothing is ever written to it, storage mode cannot hold the charge band, `allow_writes = true` is rejected, and alerts that compare the charging state with what was wanted stay quiet. A discharge path that switches off still raises one.

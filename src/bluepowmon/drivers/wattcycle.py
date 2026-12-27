@@ -38,6 +38,7 @@ from bluepowmon.drivers import (
     BatteryDriver,
     DeviceConfig,
     DriverError,
+    Field,
     Find,
     Rows,
     WriteRejected,
@@ -170,6 +171,66 @@ _SETTINGS = (
     Setting(key="discharge", title="Discharge", kind="switch", live=True,
             warning=_DISCHARGE_WARNING, warning_value=False),
 )
+
+# --- fields ---------------------------------------------------------------------
+
+
+def _column(key: str, title: str, unit: str, group: str, **kw: bool) -> Field:
+    return Field(key, title, unit, group, ("column", key), **kw)
+
+
+def _reported(part: str, name: str, title: str, unit: str = "", *, code: bool = False) -> Field:
+    """A number of details["analog"] or details["warning"]. Some repeat a column,
+    so the key says which reply it is from."""
+    return Field(f"{part}_{name}", title, unit,
+                 "Status codes" if part == "warning" else "Battery report",
+                 ("json", "details", f"$.{part}.{name}"), stepped=code)
+
+
+# Lists in details (per cell and sensor) are not declared. Nor are soh, cumulative
+# capacity, remaining time and balance current: this protocol does not send them.
+_FIELDS = (
+    _column("soc", "State of charge", "%", "Charge", overview=True),
+    _column("voltage", "Voltage", "V", "Charge", overview=True),
+    _column("current", "Current", "A", "Charge", overview=True),
+    Field("power", "Power", "W", "Charge", ("product", "voltage", "current"), overview=True),
+    _column("remaining_ah", "Remaining capacity", "Ah", "Charge"),
+    _column("full_ah", "Full capacity", "Ah", "Charge"),
+    *(Field(f"cell_{n + 1}", f"Cell {n + 1} voltage", "V", "Cells",
+            ("json", "cell_voltages", f"$[{n}]")) for n in range(4)),
+    Field("cell_min", "Lowest cell voltage", "V", "Cells", ("json_min", "cell_voltages")),
+    Field("cell_max", "Highest cell voltage", "V", "Cells", ("json_max", "cell_voltages")),
+    Field("cell_spread", "Cell voltage spread", "V", "Cells", ("json_spread", "cell_voltages")),
+    _column("cell_temp_c", "Coldest cell temperature", "C", "Temperatures", overview=True),
+    _column("mos_temp_c", "MOS temperature", "C", "Temperatures"),
+    _column("pcb_temp_c", "Board temperature", "C", "Temperatures"),
+    _column("charge_mos_on", "Charging switch", "", "Switches", stepped=True),
+    _column("discharge_mos_on", "Discharging switch", "", "Switches", stepped=True),
+    _reported("analog", "soc", "State of charge as reported", "%"),
+    _reported("analog", "module_voltage", "Voltage as reported", "V"),
+    _reported("analog", "current", "Current as reported", "A"),
+    _reported("analog", "remaining_capacity", "Remaining capacity as reported", "Ah"),
+    _reported("analog", "total_capacity", "Full capacity as reported", "Ah"),
+    _reported("analog", "design_capacity", "Design capacity", "Ah"),
+    _reported("analog", "cycle_number", "Charge cycles"),
+    _reported("analog", "mos_temperature", "MOS temperature as reported", "C"),
+    _reported("analog", "pcb_temperature", "Board temperature as reported", "C"),
+    _reported("analog", "cell_count", "Cell count"),
+    _reported("analog", "temperature_count", "Temperature sensor count"),
+    _reported("warning", "battery_mode", "Battery mode", code=True),
+    *(_reported("warning", f"status_register_{n}", f"Status register {n}", code=True)
+      for n in (1, 2, 3, 5)),
+    *(_reported("warning", f"warning_register_{n}", f"Warning register {n}", code=True)
+      for n in (1, 2)),
+    _reported("warning", "voltage_state", "Voltage state", code=True),
+    _reported("warning", "charge_current_state", "Charge current state", code=True),
+    _reported("warning", "discharge_current_state", "Discharge current state", code=True),
+    _reported("warning", "mos_temperature_state", "MOS temperature state", code=True),
+    _reported("warning", "pcb_temperature_state", "Board temperature state", code=True),
+    _reported("warning", "cell_count", "Cell count in status reply"),
+    _reported("warning", "temperature_count", "Sensor count in status reply"),
+)
+
 
 # setting key -> data point; how the value is encoded is in _writes
 _SETTING_DPS = {
@@ -362,6 +423,7 @@ class WattcycleBattery(BatteryDriver):
     alert_rules = frozenset({"balancing"})  # its board warms against the MOS sensor
     settings = _SETTINGS
     private_settings = frozenset({146})  # holds the identity string
+    fields = _FIELDS
 
     @classmethod
     def from_config(cls, cfg: DeviceConfig, find: Find) -> WattcycleBattery:

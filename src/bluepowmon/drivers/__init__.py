@@ -6,8 +6,9 @@ alert rule written for one make (alerts.OPTIONAL_RULES). docs/adding-a-device.md
 """
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Self
 
@@ -55,6 +56,69 @@ class DeviceConfig:
         return False
 
 
+@dataclass(frozen=True)
+class Field:
+    """One value a driver captures, and where a stored reading holds it, so that
+    history and the web page need no knowledge of the device.
+
+    ``source`` is one of
+    ("column", name)            a column of the device's reading table
+    ("json", column, path)      an SQLite JSON path into a JSON column
+    ("json_min", column)        the lowest item of a JSON array column
+    ("json_max", column)        the highest item
+    ("json_spread", column)     highest minus lowest
+    ("product", key_a, key_b)   two other fields of the driver multiplied
+    """
+
+    key: str  # unique per driver; [a-z0-9_]+
+    title: str  # shown to people: "Cell 3 voltage"
+    unit: str  # "V", "A", "W", "Ah", "%", "C", "min", "" ...
+    group: str  # heading in the Live view: "Charge", "Cells", ...
+    source: tuple[str, ...]
+    stepped: bool = False  # on/off and state values: never averaged across a change
+    overview: bool = False  # belongs on the Overview card
+
+
+# keys, column names and paths are put into SQL
+_NAME = re.compile(r"[a-z0-9_]+")
+# no ' inside a quoted name: it would end the SQL string that holds the path
+_JSON_PATH = re.compile(r"""\$(\.[A-Za-z0-9_]+|\."[^"']+"|\[\d+\])+""", re.ASCII)
+# source form -> number of arguments
+_SOURCE_FORMS = {"column": 1, "json": 2, "json_min": 1, "json_max": 1, "json_spread": 1,
+                 "product": 2}
+
+
+def check_fields(fields: Sequence[Field]) -> None:
+    """Raise ValueError unless every field is safe to build a query from: unique
+    well-formed keys, known source forms, well-formed column names and JSON
+    paths, and products of two fields that are not products themselves."""
+    forms: dict[str, str] = {}
+    for f in fields:
+        if not isinstance(f, Field):
+            raise ValueError(f"field {f!r} is not a Field")
+        if not (isinstance(f.key, str) and _NAME.fullmatch(f.key)):
+            raise ValueError(f"field key {f.key!r} is not [a-z0-9_]+")
+        if f.key in forms:
+            raise ValueError(f"field {f.key} is declared twice")
+        source = f.source
+        if not (isinstance(source, tuple) and source
+                and all(isinstance(part, str) for part in source)
+                and _SOURCE_FORMS.get(source[0]) == len(source) - 1):
+            raise ValueError(f"field {f.key}: unknown source {source!r}")
+        forms[f.key] = source[0]
+        if source[0] != "product" and not _NAME.fullmatch(source[1]):
+            raise ValueError(f"field {f.key}: bad column name {source[1]!r}")
+        if source[0] == "json" and not _JSON_PATH.fullmatch(source[2]):
+            raise ValueError(f"field {f.key}: bad JSON path {source[2]!r}")
+    for f in fields:
+        if f.source[0] != "product":
+            continue
+        for key in f.source[1:]:
+            if forms.get(key, "product") == "product":
+                raise ValueError(
+                    f"field {f.key}: factor {key!r} is missing or is itself a product")
+
+
 class Driver(ABC):
     """What batteries and chargers have in common.
 
@@ -80,6 +144,8 @@ class Driver(ABC):
     # keys of read_settings holding serial numbers or other identity: never shown
     # to outside clients, neither decoded nor raw
     private_settings: ClassVar[frozenset[int]] = frozenset()
+    # the values of a stored reading, for history and display (see Field)
+    fields: ClassVar[tuple[Field, ...]] = ()
 
     @classmethod
     @abstractmethod
