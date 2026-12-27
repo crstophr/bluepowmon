@@ -32,6 +32,7 @@ from bluepowmon.clock import ClockWatch
 from bluepowmon.config import Device, PollConfig
 from bluepowmon.controller import TEMP_RANGE_C, ChargeController, Command, Decision, Mode
 from bluepowmon.drivers import (
+    COLD_TRIP_RANGE_C,
     BatteryDriver,
     ChargerDriver,
     ColdLimitsRefused,
@@ -76,6 +77,10 @@ CHARGING_OFF_MIN_SOC = 20
 # 24 h mark, so a gap in the data (service off, battery unreachable) is not
 # read as a fall in charge.
 SOC_LOOKBACK_GAP_S = 7200
+
+# Saved in place of a state that has ended. Anything else there that cannot be read
+# counts as the state being present, where that is the safe side.
+ENDED = "none"
 
 T = TypeVar("T")
 
@@ -415,12 +420,13 @@ class DeviceMonitor(ABC):
             return None
         return saved if isinstance(saved, dict) else None
 
-    def _save_state(self, key: str, text: str) -> None:
+    def _save_state(self, key: str, text: str, durable: bool = False) -> None:
         """Write a state value only when it differs from the last one written
-        (a failed write is not recorded, so it is retried next poll)."""
+        (a failed write is not recorded, so it is retried next poll).
+        durable: see Store.set_state."""
         if self._saved_state.get(key) == text:
             return
-        self._rt.store.set_state(key, text)
+        self._rt.store.set_state(key, text, durable=durable)
         self._saved_state[key] = text
 
     # --- settings copy --------------------------------------------------------
@@ -564,9 +570,15 @@ class BatteryMonitor(DeviceMonitor):
         # monotonic time of the last good read; None = those in use may be out of date
         self._limits_at: float | None = None
         self._limits_failed_at: float | None = None  # last failed daily re-read
-        # what the battery reported, if that was not accepted; until a read is accepted
-        self.limits_refused: ColdLimits | None = None
-        self._coldest_before = math.inf  # cell temperature, before there is a controller
+        # what the battery reported, if that was not accepted; until a read is accepted,
+        # also across restarts
+        self.limits_refused = self._load_refused()
+        self._refused_saved = self.limits_refused is not None  # it is in the database
+        # it was refused before a restart, and the battery has given no limits since
+        self._refused_before = self._refused_saved
+        # lowest cell temperature seen while there was no controller, also in earlier
+        # runs, and what of it is in the database. inf = none
+        self._coldest_before = self._cold_saved = self._load_cold_seen()
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
@@ -644,12 +656,9 @@ class BatteryMonitor(DeviceMonitor):
         if self.controller is not None and self.controller.low_cell:
             self._end_charging_off("because a cell was low and the battery is to be "
                                    "charged until it is full")
-        with self.stages.stage("persist controller"):
-            if self.controller is not None:
-                self._save_state(self._state_key("controller"),
-                                 json.dumps(self.controller.snapshot()))
-
+        self._save_controller()
         self._save_limits()
+        self._end_cold_seen()
 
         events: list[AlertEvent] = []
         with self.stages.stage("alerts"):
@@ -716,6 +725,70 @@ class BatteryMonitor(DeviceMonitor):
         else:
             self._options_unsaved = False
 
+    # --- what the cold rule must not forget -------------------------------------
+
+    def _save_controller(self) -> None:
+        """Save the state of the controller or, while there is none, how cold it was."""
+        with self.stages.stage("persist controller"):
+            if self.controller is None:
+                self._save_cold_seen()
+            else:
+                self._save_state(self._state_key("controller"),
+                                 json.dumps(self.controller.snapshot()))
+
+    def _load_cold_seen(self) -> float:
+        """What _save_cold_seen saved in an earlier run; inf if nothing. A value that makes
+        no sense counts as very cold: a cell was cold, and how cold is not known."""
+        key = self._state_key("cold_seen")
+        text = self._rt.store.get_state(key)
+        if text is None or text == ENDED or not self.driver.controls_charge:
+            return math.inf
+        try:
+            coldest = float(text)
+        except ValueError:
+            coldest = math.nan
+        if TEMP_RANGE_C[0] <= coldest < COLD_TRIP_RANGE_C[1]:
+            return coldest
+        log.warning("%s: unreadable saved %s state, taken as cold", self.name, key)
+        return -math.inf
+
+    def _save_cold_seen(self) -> None:
+        """Without a controller there is no cold latch to save, and the next run must know
+        that a cell was cold. Written only below the highest trip there can be, and
+        rounded down to a whole degree, so at most once for each degree that it gets
+        colder. Synced to the disk: a power cut may be how this run ends."""
+        coldest = self._coldest_before
+        if (not self.driver.controls_charge or coldest >= COLD_TRIP_RANGE_C[1]
+                or coldest >= self._cold_saved):
+            return
+        coldest = math.floor(coldest)
+        self._save_state(self._state_key("cold_seen"), str(coldest), durable=True)
+        self._cold_saved = coldest
+
+    def _end_cold_seen(self) -> None:
+        """The controller has taken over what _save_cold_seen saved. That may go once the
+        controller's own state is saved, and the limits by which it judged it."""
+        if self._cold_saved == math.inf or self._state_key("controller") not in self._saved_state:
+            return
+        with self.stages.stage("persist cold limits"):
+            if self._saved_limits() is not None:
+                self._save_state(self._state_key("cold_seen"), ENDED)
+                self._cold_saved = math.inf
+
+    def _load_refused(self) -> ColdLimits | None:
+        """The limits that were refused before a restart, if none have been accepted
+        since; NaN if the saved values cannot be read."""
+        key = self._state_key("limits_refused")
+        text = self._rt.store.get_state(key)
+        if text is None or text == ENDED or not self.driver.controls_charge:
+            return None
+        try:
+            saved = json.loads(text)
+            return ColdLimits(trip_c=float(saved["trip_c"]), recover_c=float(saved["recover_c"]))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            log.warning("%s: unreadable saved %s state, taken as refused", self.name, key)
+            return UNKNOWN_LIMITS
+
     # --- cold limits ----------------------------------------------------------
 
     async def _read_limits(self) -> None:
@@ -749,10 +822,11 @@ class BatteryMonitor(DeviceMonitor):
         be higher than any known before, so "charge on" is not sent at all until a read
         is accepted, which is tried at every poll."""
         log.warning("%s cold limits refused, charging is not switched on: %s", self.name, exc)
-        self.limits_refused = exc.limits
+        self.limits_refused, self._refused_before = exc.limits, False
         self._limits_at = None
         if self.controller is not None:
             self.controller.refuse_limits()
+        self._save_limits()  # at once: a restart must not forget it
 
     def _start_control(self, limits: ColdLimits, limits_saved: bool) -> None:
         controller = ChargeController(
@@ -777,7 +851,7 @@ class BatteryMonitor(DeviceMonitor):
         """After a restart, when the limits cannot be read: control with those read
         before it, if there are any. The battery may have others by now, so they are in
         doubt until a read works, which is tried at every poll. Not after the battery
-        has reported some that were refused."""
+        has reported some that were refused, in this run or before it."""
         if self.limits_refused is not None:
             return
         limits = self._saved_limits()
@@ -788,13 +862,26 @@ class BatteryMonitor(DeviceMonitor):
                     "they can be read", self.name, limits.trip_c, limits.recover_c)
 
     def _save_limits(self) -> None:
-        """Save the limits for _use_saved_limits, if they are fresh from the battery.
+        """Save the limits for _use_saved_limits, if they are fresh from the battery, or
+        else that they are refused. That is written when it begins, not again when the
+        refused values change, and ends when limits are accepted.
         Called at every poll, so that a failed write is tried again."""
-        if self._limits_at is None:
-            return
         with self.stages.stage("persist cold limits"):
-            self._save_state(self._state_key("limits"), json.dumps(
-                {"trip_c": self.limits.trip_c, "recover_c": self.limits.recover_c}))
+            refused = self.limits_refused
+            if refused is not None:
+                if not self._refused_saved:
+                    self._save_state(self._state_key("limits_refused"),
+                                     self._limits_text(refused), durable=True)
+                    self._refused_saved = True
+            elif self._limits_at is not None:
+                self._save_state(self._state_key("limits"), self._limits_text(self.limits))
+                if self._refused_saved:
+                    self._save_state(self._state_key("limits_refused"), ENDED)
+                    self._refused_saved = False
+
+    @staticmethod
+    def _limits_text(limits: ColdLimits) -> str:
+        return json.dumps({"trip_c": limits.trip_c, "recover_c": limits.recover_c})
 
     def forget_cold_limits(self) -> None:
         """The battery's limits were changed: read them again at the next poll. Call
@@ -984,6 +1071,7 @@ class BatteryMonitor(DeviceMonitor):
             age_known=self.reading_at is not None,
             limits_unread_s=self._limits_unread_s(mono),
             limits_refused=self.limits_refused,
+            limits_refused_before=self._refused_before,
         )
 
     def _soc_24h_ago(self, wall: float) -> int | None:
@@ -1034,10 +1122,7 @@ class BatteryMonitor(DeviceMonitor):
                     self._rt.store.add_battery(self.name, new)
             with self.stages.stage("shutdown command"):
                 await self._shutdown_command()
-            with self.stages.stage("persist controller"):  # it may have found a cold cell
-                if self.controller is not None:
-                    self._save_state(self._state_key("controller"),
-                                     json.dumps(self.controller.snapshot()))
+            self._save_controller()  # it may have found a cold cell
 
     async def _shutdown_limits(self) -> None:
         """Read limits that are in doubt or too old for "charge on". Without them only a

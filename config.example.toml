@@ -144,7 +144,8 @@ urgent_repeat_s = 1800
 # if the limit was never read before.
 # If the battery reports a limit that cannot be right (outside -30 to 10 C), charging is
 # switched neither on nor off: limits_refused warns at once (limits_refused_hold_s, 0 s), and
-# limits_refused_urgent is urgent after limits_refused_urgent_hold_s (21600 s).
+# limits_refused_urgent is urgent after limits_refused_urgent_hold_s (21600 s). A restart
+# does not end this: only a plausible limit does.
 
 [mcp]
 # Lets an LLM read this system and change it: see docs/mcp.md.

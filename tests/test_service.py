@@ -2621,18 +2621,258 @@ async def test_refused_limits_at_shutdown_send_nothing(clock, store, polled, fir
     assert b.writes == []
 
 
-async def test_refused_then_a_restart_without_an_answer_uses_the_saved_limits(clock, store):
+async def refused_before(clock, store, allow_writes=True):
+    """Runs of the service that read limits of 0 and 2 C, and after a restart had
+    others refused."""
     await limits_saved(clock, store)
-    await Rig(clock, store, config(),
-              FakeBattery([bat(45, on=False, temp=12.0)], limits=REFUSED)).polls(1)
+    b = FakeBattery([bat(45, on=False, temp=12.0)], limits=REFUSED)
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+    await rig.polls(2)
+    assert b.writes == [] and len(rig.raised("limits_refused")) == 1
     clock.advance(60)
-    b = FakeBattery([bat(45, on=False, temp=t) for t in (9.9, 12.0)], limit_failures=NEVER)
-    rig = Rig(clock, store, config(), b)
+
+
+@pytest.mark.parametrize("soc", [45, 61])  # "on" and "off" are wanted
+@pytest.mark.parametrize("allow_writes", [False, True])
+async def test_refused_limits_stay_refused_after_restarts(clock, store, soc, allow_writes):
+    await refused_before(clock, store, allow_writes)
+    for _ in range(2):
+        b = FakeBattery([bat(soc, on=soc == 61, temp=25.0)], limit_failures=NEVER)
+        rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+        await rig.polls(30)
+        [alert] = [a for a in rig.bat.status()["alerts"] if a["key"] == "limits_refused"]
+        assert "before the service restarted" in alert["message"]
+        assert "15.0 C" in alert["message"] and "17.0 C" in alert["message"]
+        assert "not been read since" in alert["message"]
+        assert unread(rig, "limits_refused") == unread(rig) == []  # it just goes on
+        await rig.svc.shutdown()
+        assert b.writes == []
+        clock.advance(60)
+    # refused again: the text is about the present
+    b = FakeBattery([bat(soc, on=soc == 61, temp=25.0)], limits=ColdLimits(16.0, 18.0))
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
     await rig.polls(1)
+    [alert] = [a for a in rig.bat.status()["alerts"] if a["key"] == "limits_refused"]
+    assert "the battery reports" in alert["message"] and "16.0 C" in alert["message"]
+    assert b.writes == [] and unread(rig, "limits_refused") == []
+    # accepted: control resumes, and the next run knows nothing of it
+    b._limits = ColdLimits(0.0, 2.0)
+    clock.advance(60)
+    await rig.polls(1)
+    assert b.writes == ([soc == 45] if allow_writes else [])
+    assert [e.kind for e in unread(rig, "limits_refused")] == ["cleared"]
+    clock.advance(60)
+    b = FakeBattery([bat(45, on=False, temp=12.0)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+    await rig.polls(1)
+    assert rig.bat.limits_refused is None
+    assert b.writes == ([True] if allow_writes else [])
+
+
+async def test_a_shutdown_before_the_first_poll_keeps_refused_limits(clock, store):
+    await refused_before(clock, store)
+    b = FakeBattery([bat(45, on=False, temp=25.0)])
+    await Rig(clock, store, config(), b).svc.shutdown()
+    assert b.writes == []
+    b = FakeBattery([bat(45, on=False, temp=25.0)], limit_failures=NEVER)
+    await Rig(clock, store, config(), b).polls(3)
+    assert b.writes == []
+
+
+async def test_limits_refused_at_shutdown_are_refused_in_the_next_run(clock, store):
+    rig, b = await stopping_with_old_limits(clock, store, 12.0, REFUSED)
+    assert b.writes == []
+    b = FakeBattery([bat(45, on=False, temp=12.0)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert b.writes == [] and len(rig.raised("limits_refused")) == 1
+
+
+@pytest.mark.parametrize("text", ["", "nonsense", "[]", "{}", "null", '{"trip_c": null}'])
+async def test_an_unreadable_saved_refusal_counts_as_refused(clock, store, text):
+    await limits_saved(clock, store)
+    store.set_state("limits_refused", text)
+    b = FakeBattery([bat(45, on=False, temp=25.0)], limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert b.writes == []
+    [ev] = rig.raised("limits_refused")
+    assert "nan" not in ev.message
+    b._limit_failures = 0
+    clock.advance(60)
+    await rig.polls(1)
+    assert b.writes == [True] and store.get_state("limits_refused") == monitor.ENDED
+
+
+async def test_the_refusal_is_written_when_it_begins_and_when_it_ends(clock, store):
+    written = state_writes(store, "limits_refused")
+    b = FakeBattery([bat(55)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert written == []
+    clock.advance(monitor.LIMITS_REFRESH_S)
+    for i in range(10):
+        b._limits = ColdLimits(15.0 + i, 40.0)  # other values are not written
+        await rig.polls(1)
+        clock.advance(60)
+    assert written == [{"durable": True}]
+    b._limits = ColdLimits(0.0, 2.0)
+    await rig.polls(3)
+    assert len(written) == 2
+
+
+async def test_a_refusal_that_cannot_be_saved_is_tried_again(clock, store):
+    b = FakeBattery([bat(55)], limits=REFUSED)
+    spy = SpyStore(store)
+    rig = Rig(clock, spy, config(), b)
+    spy.broken = True
+    await rig.polls(1)
+    spy.broken, b._limit_failures = False, NEVER
+    await rig.polls(1)
+    assert json.loads(store.get_state("limits_refused")) == {"trip_c": 15.0, "recover_c": 17.0}
+
+
+async def test_a_driver_that_no_longer_controls_charging_has_no_refused_limits(clock, store):
+    class MonitorOnly(FakeBattery):
+        controls_charge = False
+
+    await refused_before(clock, store)
+    rig = Rig(clock, store, config(allow_writes=False), MonitorOnly([bat(55, temp=-5.0)]))
+    await rig.polls(2)
+    assert [e.kind for e in unread(rig, "limits_refused")] == ["cleared"]
+    assert store.get_state("cold_seen") is None
+
+
+# --- a cell seen cold while there is no controller ---
+
+def state_writes(store, key):
+    """The keyword arguments of each write of this state from now on."""
+    written, set_state = [], store.set_state
+
+    def recording(k, *a, **kw):
+        if k == key:
+            written.append(kw)
+        set_state(k, *a, **kw)
+
+    store.set_state = recording
+    return written
+
+
+async def next_run_waits_for_recovery(clock, store, allow_writes=True):
+    """The battery has limits of 0 and 2 C: nothing at 1 C or without a good temperature,
+    "on" at 2 C."""
+    temps = (1.0, None, -273.0, 150.0, 1.9)
+    b = FakeBattery([bat(45, on=False, temp=t) for t in temps])
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+    await rig.polls(len(temps))
+    assert b.writes == []
+    b._script._items[:] = [DriverError("away")]
+    clock.advance(301)
+    await rig.polls(3)
+    assert b.writes == []  # stale
+    b._script._items[:] = [bat(45, on=False, temp=2.0)]
+    clock.advance(60)
+    await rig.polls(1)
+    assert b.writes == ([True] if allow_writes else [])
+
+
+async def cold_and_refused(clock, store, temp=-5.0):
+    b = FakeBattery([bat(45, on=False, temp=temp)], limits=REFUSED)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert rig.bat.controller is None and b.writes == []
+    clock.advance(60)
+
+
+@pytest.mark.parametrize("allow_writes", [False, True])
+@pytest.mark.parametrize("runs", [1, 2])
+@pytest.mark.parametrize("known", [False, True])
+async def test_a_cell_seen_cold_while_limits_were_refused_must_recover_after_a_restart(
+        clock, store, known, runs, allow_writes):
+    if known:
+        await limits_saved(clock, store)
+    await cold_and_refused(clock, store)
+    if runs == 2:  # not cold any more, but that run cannot know what is cold
+        await cold_and_refused(clock, store, temp=1.0)
+    await next_run_waits_for_recovery(clock, store, allow_writes)
+
+
+@pytest.mark.parametrize("known", [False, True])
+async def test_a_cell_seen_cold_without_any_answer_must_recover_after_restarts(
+        clock, store, known):
+    if known:
+        await limits_saved(clock, store)
+    # stopped before the first poll: the reading of the shutdown finds it
+    b = FakeBattery([bat(45, on=False, temp=-5.0)])
+    await Rig(clock, store, config(), b).svc.shutdown()
     assert b.writes == []
     clock.advance(60)
-    await rig.svc.poll_once()
+    await next_run_waits_for_recovery(clock, store)
+
+
+async def test_a_cold_cell_is_handed_to_the_controller_and_saved_by_it(clock, store):
+    await limits_saved(clock, store)
+    await cold_and_refused(clock, store)
+    assert store.get_state("cold_seen") == "-5"
+    b = FakeBattery([bat(45, on=False, temp=1.0)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    assert store.get_state("cold_seen") == monitor.ENDED
+    assert json.loads(store.get_state("controller"))["cold_latched"] == "1"
+    clock.advance(60)
+    await next_run_waits_for_recovery(clock, store)
+    # recovered: it is not cold once more after the next restart
+    clock.advance(60)
+    b = FakeBattery([bat(45, on=False, temp=1.0)])
+    await Rig(clock, store, config(), b).polls(1)
     assert b.writes == [True]
+
+
+@pytest.mark.parametrize("key", ["controller", "limits"])
+async def test_a_cold_cell_is_kept_until_the_controller_and_limits_are_saved(
+        clock, store, key):
+    await cold_and_refused(clock, store)
+    set_state = store.set_state
+
+    def broken(k, *a, **kw):
+        if k == key:
+            raise sqlite3.OperationalError("disk I/O error")
+        set_state(k, *a, **kw)
+
+    store.set_state = broken
+    b = FakeBattery([bat(45, on=False, temp=1.0)])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(2)
+    assert b.writes == [] and store.get_state("cold_seen") == "-5"
+    store.set_state = set_state
+    await rig.polls(1)
+    assert store.get_state("cold_seen") == monitor.ENDED
+
+
+@pytest.mark.parametrize("text", ["", "nonsense", "[]", "null", "nan", "inf", "-273", "20"])
+async def test_an_unreadable_saved_cold_value_counts_as_cold(clock, store, text):
+    await limits_saved(clock, store)
+    store.set_state("cold_seen", text)
+    await cold_and_refused(clock, store, temp=1.0)  # a run without a controller keeps it
+    await next_run_waits_for_recovery(clock, store)
+
+
+async def test_how_cold_it_was_is_written_once_per_degree_below_ten(clock, store):
+    written = state_writes(store, "cold_seen")
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (
+        20.0, 10.0, None, -273.0, 9.9, 9.1, 9.5, 12.0, 8.9, 8.0, -0.1, -0.1, 3.0)],
+        limit_failures=NEVER)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(4)
+    assert written == []
+    seen = []
+    for _ in range(9):
+        clock.advance(60)
+        await rig.polls(1)
+        seen.append(store.get_state("cold_seen"))
+    # rounded down, so that -0.1 C is still below a trip of 0 C
+    assert seen == ["9"] * 4 + ["8"] * 2 + ["-1"] * 3
+    assert written == [{"durable": True}] * 3
 
 
 async def test_refused_limits_in_a_dry_run_send_nothing(clock, store):
@@ -2675,6 +2915,16 @@ async def test_refused_limits_are_reported_with_their_values(clock, store):
 
 
 # --- just before "on" is written ---
+
+async def test_a_doubt_that_ends_just_before_on_gives_no_extra_attempt(clock, store):
+    await limits_saved(clock, store)
+    # the read at the start of the poll fails, the one before "on" works
+    b = FakeBattery([bat(45, on=False, temp=12.0)], limit_failures=1, ignore_writes=True)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(10, every=15)
+    assert b.limit_reads == 2 and b.writes == [True] * 3
+    assert len(rig.raised("write_failed")) == 1
+
 
 @pytest.mark.parametrize(("key", "value"), [("charging", "off"), ("high_soc", 45)])
 async def test_on_that_is_no_longer_wanted_after_the_read_is_not_sent(

@@ -1902,3 +1902,30 @@ def test_unchanged_limits_do_not_make_a_recovered_cell_cold():
         step(c, t, T, reading(temp=temp))
     c.set_limits(LIMITS)
     assert c.may_send_on(reading(temp=1.0), 5.0, certain=True)
+
+
+def test_limits_accepted_while_a_command_waits_count_that_command():
+    c = ctl(write_attempts=1)
+    c.doubt_limits()
+    off = reading(charge_on=False, temp=12.0)
+    d = step(c, 0, T, off)
+    assert d.command is Command.CHARGE_ON
+    c.set_limits(LIMITS)
+    c.confirm_sent(1, d.command, ok=True)
+    assert step(c, 5, T, off).command is Command.NONE  # write_retry_s after the first
+    d = step(c, 16, T, off)
+    assert d.command is Command.NONE and d.write_failed
+    # between two polls there is no such command: the attempts start afresh
+    c.doubt_limits()
+    c.set_limits(LIMITS)
+    assert step(c, 32, T, off).command is Command.CHARGE_ON
+
+
+def test_a_command_that_did_not_go_out_after_new_limits_uses_no_attempt():
+    c = ctl(write_attempts=1)
+    c.doubt_limits()
+    off = reading(charge_on=False, temp=12.0)
+    d = step(c, 0, T, off)
+    c.set_limits(LIMITS)
+    c.confirm_sent(1, d.command, ok=False, delivered=False)
+    assert step(c, 16, T, off).command is Command.CHARGE_ON

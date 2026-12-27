@@ -104,7 +104,8 @@ class ChargeController:
         latch clears only by the normal rule (temperature reaching the recover value).
         If the limits have changed, a cell that was below the new trip since the last
         read counts as cold: nobody knows when they changed. Ends doubt_limits and
-        refuse_limits: the send attempts start afresh."""
+        refuse_limits: the send attempts start afresh, but a command that step() has
+        given and that is not confirmed yet still counts as the first of them."""
         if limits != self._limits and self._coldest < limits.trip_c:
             self._cold_latched = True
         self._limits = limits
@@ -112,7 +113,10 @@ class ChargeController:
         self._refused = False
         if self._doubted:
             self._doubted = False
+            last_send = self._last_send
             self._reset_attempts()
+            if self._unconfirmed:
+                self._attempts, self._last_send = 1, last_send
 
     def doubt_limits(self) -> None:
         """The battery may have other limits than these: they were changed, or could not
@@ -128,7 +132,8 @@ class ChargeController:
         self._doubted = self._refused = True
 
     def note_cold(self, temp_c: float) -> None:
-        """A cell was this cold before the first step, since the service started."""
+        """A cell was this cold before the first step, in this run of the service or in
+        earlier ones that had no controller. -inf: it was cold, but how cold is not known."""
         self._coldest = min(self._coldest, temp_c)
         if temp_c < self._limits.trip_c:
             self._cold_latched = True
@@ -199,6 +204,7 @@ class ChargeController:
         self._above = False  # in this chain, see _update_guard_above
         self._attempts = 0
         self._last_send: float | None = None
+        self._unconfirmed = False  # step() gave a command, confirm_sent has not followed
         self._write_failed = False
         self._failed_resends = 0  # "on" re-sends since write_failed (back-off exponent)
         self._undelivered_since: float | None = None  # first undelivered send of this run
@@ -686,6 +692,7 @@ class ChargeController:
 
         Callers must call this after every command step() returns (the
         write_failed back-off advances here)."""
+        self._unconfirmed = False
         if command is Command.NONE:
             return
         if self._last_send is not None:
@@ -757,6 +764,7 @@ class ChargeController:
         cold_blocked: bool = False,
         self_protecting: bool = False,
     ) -> Decision:
+        self._unconfirmed = command is not Command.NONE
         return Decision(
             command=command,
             wanted_on=wanted,

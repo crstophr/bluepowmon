@@ -81,7 +81,9 @@ class Context:
     # readings. None: they have been read, or are not needed
     limits_unread_s: float | None = None
     # the cold limits that the battery reports, if they are not accepted
-    limits_refused: ColdLimits | None = None
+    limits_refused: ColdLimits | None = None  # NaN: not known which
+    # that was before the service restarted, and they have not been read since
+    limits_refused_before: bool = False
 
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
@@ -310,11 +312,15 @@ def _limits_refused(v: _View) -> bool:
 
 
 def _limits_refused_text(v: _View) -> str:
-    limits = v.ctx.limits_refused
-    return ("Charging cannot be switched on, and is not switched off either: the battery "
-            f"reports a charge low-temperature limit of {limits.trip_c:.1f} C with "
-            f"recovery at {limits.recover_c:.1f} C, which "
-            "the service does not accept. This lasts until the battery reports plausible values")
+    limits, before = v.ctx.limits_refused, v.ctx.limits_refused_before
+    values = "" if math.isnan(limits.trip_c) else (
+        f" of {limits.trip_c:.1f} C with recovery at {limits.recover_c:.1f} C")
+    return ("Charging cannot be switched on, and is not switched off either: "
+            + ("before the service restarted, the battery reported" if before
+               else "the battery reports")
+            + f" a charge low-temperature limit{values}, which the service does not accept"
+            + (", and it has not been read since" if before else "")
+            + ". This lasts until the battery reports plausible values")
 
 
 def _charger_fault(v: _View) -> bool | None:

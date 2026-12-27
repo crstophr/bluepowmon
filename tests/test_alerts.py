@@ -210,6 +210,23 @@ def test_unread_limits_say_whether_charging_is_controlled():
     assert kinds(run(eng, [3], limits_unread_s=None), "limits_unread") == ["cleared"]
 
 
+def test_refused_limits_say_if_that_was_before_a_restart():
+    eng = engine(saved={"active": {"limits_refused": "warning"}})
+
+    def text():
+        [a] = [a for a in eng.active() if a["key"] == "limits_refused"]
+        return a["message"]
+
+    refused = ColdLimits(15.0, 17.0)
+    assert run(eng, [0], limits_refused=refused, limits_refused_before=True, battery=None) == []
+    assert "before the service restarted, the battery reported" in text()
+    assert "of 15.0 C with recovery at 17.0 C" in text() and "not been read since" in text()
+    run(eng, [1], limits_refused=ColdLimits(math.nan, math.nan), limits_refused_before=True)
+    assert "nan" not in text() and "limit, which the service does not accept" in text()
+    assert run(eng, [2], limits_refused=refused) == []
+    assert "the battery reports a" in text() and "since" not in text()
+
+
 def test_hold_time_prevents_flap():
     eng = engine()
     events = run(eng, [0, 30], battery=bat(soc=14)) + run(eng, [31, 200], battery=bat(soc=16))
