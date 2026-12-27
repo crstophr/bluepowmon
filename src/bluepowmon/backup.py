@@ -95,10 +95,13 @@ def thin(folder: Path, keep: int, now: float) -> None:
         log.info("old backup removed: %s", path)
 
 
-def _sync(path: Path, flags: int) -> None:
+def _sync(path: Path, flags: int, forget: bool = False) -> None:
+    """forget: also drop what memory holds of it, so that the next read is from the disk."""
     fd = os.open(path, flags)
     try:
         os.fsync(fd)
+        if forget and hasattr(os, "posix_fadvise"):  # not on Windows
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
     finally:
         os.close(fd)
 
@@ -115,22 +118,22 @@ def _check_space(db_path: str, folder: Path) -> None:
 def make(db_path: str, folder: Path, now: float, stop: Callable[[], bool]) -> Path:
     """Check the database, copy it into ``folder`` and check the copy, which gets its name
     only then. On any failure no new file is left and the old ones are untouched. ``Damaged``
-    is only about the database, not about the copy."""
+    is only about the database, not about the copy, and is found also without space for one."""
+    if (wrong := quick_check(db_path, stop)) is not None:
+        raise Damaged(wrong)
     folder.mkdir(parents=True, exist_ok=True)
     # only our own (with SQLite's journal of it): the folder can be one that others use
     for left in folder.glob("bluepowmon-*.db.partial*"):
         left.unlink()
     _check_space(db_path, folder)
-    if (wrong := quick_check(db_path, stop)) is not None:
-        raise Damaged(wrong)
     path = folder / file_name(now)
     partial = folder / f"{path.name}.partial"
     try:
         with closing(_open(db_path, stop)) as db:
             db.execute("VACUUM INTO ?", (str(partial),))
+        _sync(partial, os.O_RDWR, forget=True)  # Windows syncs only what is open for writing
         if (wrong := quick_check(partial, stop)) is not None:
             raise OSError(f"the copy failed its check: {wrong}")
-        _sync(partial, os.O_RDWR)  # Windows syncs only what is open for writing
         os.replace(partial, path)
     except BaseException:
         with contextlib.suppress(OSError):

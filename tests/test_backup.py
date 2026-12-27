@@ -134,6 +134,41 @@ def test_too_little_space_leaves_the_old_ones(tmp_path, monkeypatch):
     make(path, tmp_path / "backups", NOW, never)
 
 
+@pytest.mark.parametrize("fault", ["no space", "no folder"])
+def test_damage_is_found_also_when_no_copy_could_be_made(tmp_path, monkeypatch, fault):
+    path = database(tmp_path / "x.db", days=20)
+    damage(path)
+    if fault == "no space":
+        usage = namedtuple("usage", "total used free")
+        monkeypatch.setattr(backup.shutil, "disk_usage", lambda p: usage(0, 0, 0))
+    else:
+        (tmp_path / "backups").write_bytes(b"a file in its place")
+    with pytest.raises(Damaged):
+        make(path, tmp_path / "backups", NOW, never)
+
+
+def test_the_copy_is_checked_as_the_disk_has_it(tmp_path, monkeypatch):
+    path = database(tmp_path / "x.db")
+    steps, check, sync = [], backup.quick_check, os.fsync
+
+    def quick_check(file, stop):
+        steps.append(f"check {str(file).rpartition('.')[2]}")
+        return check(file, stop)
+
+    def fsync(fd):
+        steps.append("sync")
+        sync(fd)
+
+    monkeypatch.setattr(backup, "quick_check", quick_check)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    monkeypatch.setattr(os, "posix_fadvise",
+                        lambda fd, start, length, advice: steps.append(
+                            f"drop {start} {length} {advice}"), raising=False)
+    make(path, tmp_path / "backups", NOW, never)
+    assert steps[:4] == ["check db", "sync", "drop 0 0 4", "check partial"]
+
+
 def test_leftovers_are_removed_and_other_files_are_not(tmp_path):
     folder = tmp_path / "backups"
     folder.mkdir()
@@ -166,7 +201,7 @@ def test_stop_ends_it_with_no_file_left(tmp_path, monkeypatch, step):
     with pytest.raises(sqlite3.OperationalError, match="interrupted"):
         make(path, folder, NOW, stop)
     assert asked[-1]
-    assert names(folder) == []
+    assert not folder.exists() or names(folder) == []
 
 
 # --- those there are -------------------------------------------------------------

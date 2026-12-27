@@ -838,6 +838,12 @@ class Backups(System):
         self.rig.rec.events.clear()
         return told
 
+    def restart(self):
+        """Another run of the program with the same file; its clock is not trusted yet."""
+        self.rig = Rig(self.clock, self.store, self.svc.config, self.battery)
+        self.svc, self.bat = self.rig.svc, self.rig.bat
+        self.keeper = Keeper(self.svc, self.store, self.svc.config, mono=self.clock.mono)
+
     def files(self):
         return sorted(p.name for p in self.dir.iterdir()) if self.dir.exists() else []
 
@@ -964,6 +970,152 @@ async def test_a_failure_warns_once_and_is_tried_a_day_later(filed, monkeypatch)
     assert len(s.files()) == 2 and s.svc.alerts.active() == []
 
 
+class Killed(BaseException):
+    """The process is gone: nothing in it handles this."""
+
+
+async def killed_during_a_backup(s, monkeypatch):
+    def make(*args):
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backup, "make", make)
+        with pytest.raises(Killed):
+            await s.keeper.round()
+
+
+async def test_a_backup_that_took_the_process_down_is_not_repeated_after_the_start(
+        filed, monkeypatch):
+    s = await filed()
+    s.earlier(days=8)
+    await killed_during_a_backup(s, monkeypatch)
+    ended = s.clock.wall()
+    for _ in range(3):  # also after further restarts
+        s.passes(600)
+        s.restart()
+        assert await s.round() == [FAILED]
+        assert s.keeper.last_backup[:2] == (ended, False)
+        assert "ended during the backup" in s.svc.backup["error"]
+        s.passes(600)
+        assert await s.round() == []
+    s.passes(DAY_S)
+    assert await s.round() == [("backup_failed", "cleared"), MADE]
+    s.restart()
+    assert await s.round() == [] and s.keeper.last_backup[1] is True
+
+
+async def test_after_a_kill_the_wait_is_a_day_of_monotonic_time(filed, monkeypatch):
+    s = await filed()
+    await killed_during_a_backup(s, monkeypatch)
+    s.passes(3 * DAY_S)  # without power
+    s.restart()
+    s.passes(DAY_S - 1)
+    assert await s.round() == [FAILED]
+    s.passes(1)
+    assert await s.round() == [("backup_failed", "cleared"), MADE]
+
+
+async def test_the_marker_is_on_the_disk_before_the_copy_begins(filed, monkeypatch):
+    s = await filed()
+    seen, durable, set_state = [], [], Store.set_state
+
+    def spy(self, key, value, **kwargs):
+        durable.append((key, kwargs.get("durable")))
+        set_state(self, key, value, **kwargs)
+
+    def make(*args):
+        seen.append((json.loads(s.saved("backup"))["started"], list(durable)))
+        raise OSError("no space")
+
+    monkeypatch.setattr(Store, "set_state", spy)
+    monkeypatch.setattr(backup, "make", make)
+    await s.keeper.round()
+    assert seen == [(s.clock.wall(), [("backup", True)])]
+    assert json.loads(s.saved("backup"))["started"] is None
+    writes = len(durable)
+    await s.keeper.round()
+    assert len(durable) == writes  # nothing is written by a round without a backup
+
+
+async def test_no_copy_is_begun_if_the_marker_cannot_be_saved(filed, monkeypatch):
+    s = await filed()
+    calls = fail(monkeypatch, OSError("no space"))
+
+    def set_state(*args, **kwargs):
+        raise sqlite3.OperationalError("disk is full")
+
+    monkeypatch.setattr(s.store, "set_state", set_state)
+    await s.keeper.round()
+    assert calls == [] and s.keeper.last_backup == (s.clock.wall(), False, "disk is full")
+
+
+async def test_a_failure_is_waited_out_across_a_restart(filed, monkeypatch):
+    s = await filed()
+    s.earlier(days=8)
+    with monkeypatch.context() as patch:
+        calls = fail(patch, OSError("no space"))
+        assert await s.round() == [FAILED]
+        s.passes(DAY_S - 900)
+        s.restart()
+        assert await s.round() == [FAILED] and len(calls) == 1  # the clock is not trusted yet
+        s.passes(600)
+        assert await s.round() == [] and len(calls) == 1
+        s.passes(300)
+        assert await s.round() == [] and len(calls) == 2
+    s.passes(DAY_S)
+    assert await s.round() == [("backup_failed", "cleared"), MADE]
+
+
+async def test_a_failure_dated_in_the_future_is_waited_out_on_the_monotonic_clock(
+        filed, monkeypatch):
+    s = await filed()
+    with monkeypatch.context() as patch:
+        fail(patch, OSError("no space"))
+        await s.round()
+    s.clock.wall_t -= 30 * DAY_S
+    s.restart()
+    s.passes(DAY_S - 1)
+    assert await s.round() == [FAILED]
+    s.passes(1)
+    assert await s.round() == [("backup_failed", "cleared"), MADE]
+
+
+async def test_damage_is_told_again_after_a_restart(filed, monkeypatch):
+    s = await filed()
+    calls = fail(monkeypatch, Damaged("row 7 missing"))
+    assert await s.round() == [("database_damaged", "raised")]
+    s.restart()
+    assert await s.round() == [("database_damaged", "raised")]
+    s.passes(1800)
+    assert await s.round() == [("database_damaged", "repeat")] and len(calls) == 1
+
+
+async def test_cancelling_the_keeper_during_a_backup_is_no_failure(filed, monkeypatch):
+    """The end of the service cancels it if the backup does not end in time."""
+    s = await filed()
+    begun, go = threading.Event(), threading.Event()
+
+    def make(*args):
+        begun.set()
+        go.wait(20)
+        raise sqlite3.OperationalError("interrupted")
+
+    monkeypatch.setattr(backup, "make", make)
+    making = asyncio.create_task(s.keeper.round())
+    try:
+        async with asyncio.timeout(20):
+            while not begun.is_set():
+                await asyncio.sleep(0)
+        assert json.loads(s.saved("backup"))["started"] is not None
+        making.cancel()
+        await asyncio.gather(making, return_exceptions=True)
+    finally:
+        go.set()
+    assert json.loads(s.saved("backup"))["started"] is None
+    s.restart()
+    assert s.keeper.last_backup is None and s.svc.alerts.active() == []
+
+
 async def test_an_unexpected_fault_counts_as_a_failure(filed, monkeypatch):
     s = await filed()
     calls = fail(monkeypatch, RuntimeError("a fault"))
@@ -1034,6 +1186,24 @@ async def test_the_end_of_the_service_ends_a_backup_without_an_alert(filed, monk
     monkeypatch.setattr(backup, "make", make)
     assert await s.round() == []
     assert s.keeper.last_backup is None and s.svc.alerts.active() == []
+    monkeypatch.undo()
+    s.restart()
+    s.passes(3600)
+    assert await s.round() == [MADE]
+
+
+async def test_a_new_database_knows_the_backups_in_the_folder(filed, monkeypatch):
+    s = await filed()
+    s.earlier(days=-30)
+    s.earlier(days=5)
+    s.earlier(days=3)
+    assert s.svc.backup["last_good"] is None
+    assert await s.round() == []
+    assert s.svc.backup == {"last_good": s.clock.wall() - 3 * DAY_S, "last_failed": None,
+                            "error": None}
+    api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
+    monkeypatch.setattr(backup, "existing", None)  # a request does not look there
+    assert api.status()["backup"]["last_good"] == "2027-01-12T09:00:00Z"
 
 
 async def test_the_last_backup_is_known_after_a_restart_and_shown(filed, monkeypatch):

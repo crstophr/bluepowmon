@@ -186,8 +186,10 @@ allowed_hosts = ""
 # for the user bluepowmon, and needs a line in a drop-in for the unit
 # (sudo systemctl edit bluepowmon), for example:
 #   [Service]
-#   ReadWritePaths=/mnt/usb
-# If the stick is not mounted, the copies go to the card.
+#   ReadWritePaths=-/mnt/usb
+# The "-" is needed: with it systemd ignores a path that does not exist. Without it a missing
+# path can keep the whole service from starting, and with it the control of charging.
+# If the path exists but the stick is not mounted, the copies go to the card.
 dir = ""
 # Days between two copies, 0 to 365. 0 = no copies. Each is as large as the database (about
 # 1 GB for every year with keep_days = 0), and this is also what the card has to write

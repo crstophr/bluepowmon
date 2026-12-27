@@ -28,8 +28,12 @@ LAST_TRY_S = 10  # to wait at the end for what still uses the database
 MEMORY_KEEP_S = 86400  # of the readings and events, while they are only in memory
 FIRST_BACKUP_S = 3600  # after the start, if there is no backup yet
 BACKUP_RETRY_S = 86400  # after a failure
-BACKUP_KEY = "backup"  # state key: {"last": last_backup, "last_good": time}
+# state key: {"last": last_backup, "last_good": time, "started": time while one is being made,
+# "alerts": the texts of those active, by key}
+BACKUP_KEY = "backup"
 FAILED_KEY, DAMAGED_KEY = "backup_failed", "database_damaged"
+_ALERTS = {DAMAGED_KEY: (Tier.URGENT, "database damaged"),
+           FAILED_KEY: (Tier.WARNING, "backup failed")}
 _ERROR_MAX = 300  # characters of an error in an alert
 
 
@@ -39,6 +43,10 @@ def reset_event(wall: float, moved: str) -> AlertEvent:
         wall=wall, key="database_reset", tier=Tier.URGENT, kind="note",
         message=f"Database was unreadable; moved to {moved}, started a fresh one "
                 "(saved state and history lost)")
+
+
+def _failed_text(error: str) -> str:
+    return f"The database could not be backed up: {error}. It is tried again after a day"
 
 
 class Keeper:
@@ -59,7 +67,8 @@ class Keeper:
         self._folder = Path(cfg.backup.dir or Path(cfg.db_path).parent / "backups")
         self._started = mono()
         self._retry_at: float | None = None  # monotonic; after a failure
-        self._damaged: str | None = None  # the alert's text while the last check failed
+        self._failed_at: float | None = None  # wall clock; if that was in an earlier run
+        self._alerts: dict[str, str] = {}  # texts of the active ones, by key
         self.last_backup: tuple[float, bool, str] | None = None  # time, good, text
         self._last_good: float | None = None
         self._load_backup_state()
@@ -80,9 +89,7 @@ class Keeper:
         if self._service.database_error is None:
             self._service.retry_saved_options()
             await self._back_up()
-            if self._damaged is not None:  # each round: an urgent alert is repeated
-                self._service.alerts.set(
-                    DAMAGED_KEY, Tier.URGENT, "database damaged", self._damaged)
+            self._show_alerts()  # each round: an urgent one is repeated
             return
         error = await self._take_back()
         if error is not None:
@@ -147,30 +154,61 @@ class Keeper:
         connections of its own; only this task ever exchanges the database, so that does
         not happen meanwhile."""
         if (not self._backups.every_days or self._store.in_memory
-                or not self._service.clock_trusted
-                or (self._retry_at is not None and self._mono() < self._retry_at)):
+                or not self._service.clock_trusted):
             return
         now, begun = self._service.now(), self._mono()
+        if self._last_good is None:  # a new database does not know those in the folder
+            await self._look_for_good(now)
+        if self._waiting(now, begun):
+            return
         try:
             if not await asyncio.to_thread(self._due, now, begun):
                 return
             log.info("backing up the database to %s", self._folder)
+            # if this takes the whole process down, the next run must know: see
+            # _ended_during_backup
+            self._save_backup_state(started=now)
             path, size = await asyncio.to_thread(self._make, now)
+        except asyncio.CancelledError:  # the end of the service does not wait any longer
+            self._broken_off()
+            raise
         except Exception as exc:
             if self._service.stopping:
-                log.info("the backup was broken off: the service is stopping")
+                self._broken_off()
                 return
             self._backup_failed(now, exc)
         else:
             self._backup_made(now, path, size, self._mono() - begun)
-        self._save_backup_state()
+        self._try_save_backup_state()
+
+    def _waiting(self, now: float, mono: float) -> bool:
+        """After a failure, for a day. If it was in an earlier run the wall clock counts too,
+        or many short runs would add up to no backup."""
+        if self._retry_at is None or mono >= self._retry_at:
+            return False
+        return self._failed_at is None or now - self._failed_at < BACKUP_RETRY_S
+
+    def _broken_off(self) -> None:
+        log.info("the backup was broken off: the service is stopping")
+        self._try_save_backup_state()  # an orderly end is no failure
+
+    def _newest(self, now: float) -> float | None:
+        """When the newest good backup in the folder was made."""
+        return next((backup.taken_at(p) for p in backup.existing(self._folder, now)
+                     if not backup.from_future(p, now)), None)
+
+    async def _look_for_good(self, now: float) -> None:
+        try:
+            self._last_good = await asyncio.to_thread(self._newest, now)
+        except OSError as exc:
+            log.warning("cannot look for backups in %s: %s", self._folder, exc)
+        self._show()
 
     def _due(self, now: float, mono: float) -> bool:
-        taken = [backup.taken_at(p) for p in backup.existing(self._folder, now)
-                 if not backup.from_future(p, now)]
-        if not taken:
+        taken = self._newest(now)
+        if taken is None:
             return mono - self._started >= FIRST_BACKUP_S
-        return now - taken[0] >= self._backups.every_days * backup.DAY_S
+        return now - taken >= self._backups.every_days * backup.DAY_S
 
     def _make(self, now: float) -> tuple[Path, int]:
         path = backup.make(self._path, self._folder, now, lambda: self._service.stopping)
@@ -182,48 +220,76 @@ class Keeper:
         return path, size
 
     def _backup_made(self, now: float, path: Path, size: int, seconds: float) -> None:
-        self._retry_at = self._damaged = None
+        self._retry_at = self._failed_at = None
         self.last_backup, self._last_good = (now, True, str(path)), now
-        self._service.alerts.set(DAMAGED_KEY, Tier.URGENT, "database damaged", None)
-        self._service.alerts.set(FAILED_KEY, Tier.WARNING, "backup failed", None)
+        self._alerts.clear()
+        self._show_alerts()
         self._service.post(AlertEvent(
             wall=self._service.now(), key="backup_made", tier=Tier.INFO, kind="note",
             message=f"Database checked and backed up to {path}: {size / 1e6:.1f} MB "
                     f"in {seconds:.0f} s"))
 
     def _backup_failed(self, now: float, exc: Exception) -> None:
-        self._retry_at = self._mono() + BACKUP_RETRY_S
+        self._retry_at, self._failed_at = self._mono() + BACKUP_RETRY_S, None
         text = " ".join(str(exc).split())[:_ERROR_MAX] or repr(exc)
         self.last_backup = (now, False, text)
         if isinstance(exc, backup.Damaged):
             log.error("the database %s failed its check: %s", self._path, text)
-            self._damaged = (
+            self._alerts[DAMAGED_KEY] = (
                 f"The database failed its check; {text}. No backup is made of it. Earlier "
                 f"backups, if there are any, are kept in {self._folder}")
             return
         if not isinstance(exc, (sqlite3.Error, OSError)):
             log.error("the backup failed unexpectedly", exc_info=exc)
-        self._service.alerts.set(
-            FAILED_KEY, Tier.WARNING, "backup failed",
-            f"The database could not be backed up: {text}. The next try is in a day")
+        self._alerts[FAILED_KEY] = _failed_text(text)
+
+    def _show_alerts(self) -> None:
+        for key, (tier, title) in _ALERTS.items():
+            self._service.alerts.set(key, tier, title, self._alerts.get(key))
 
     def _load_backup_state(self) -> None:
+        """Take over from earlier runs, also a failure and the wait after it."""
+        if not self._backups.every_days:
+            return
         try:
             saved = json.loads(self._store.get_state(BACKUP_KEY) or "{}")
-            if saved:
-                (time_, good, text), last_good = saved["last"], saved["last_good"]
+            last, last_good, started = (saved.get(k) for k in ("last", "last_good", "started"))
+            if last is not None:
+                time_, good, text = last
                 last = float(time_), bool(good), str(text)
-                self._last_good = None if last_good is None else float(last_good)
-                self.last_backup = last
+            last_good = None if last_good is None else float(last_good)
+            started = None if started is None else float(started)
+            alerts = {k: str(v) for k, v in saved.get("alerts", {}).items() if k in _ALERTS}
         except Exception as exc:
             log.warning("what is saved about the last backup cannot be read: %r", exc)
+        else:
+            self.last_backup, self._last_good, self._alerts = last, last_good, alerts
+            if started is not None:
+                self._ended_during_backup(started)
+            elif last is not None and not last[1]:
+                self._retry_at, self._failed_at = self._mono() + BACKUP_RETRY_S, last[0]
+        self._show_alerts()
         self._show()
 
-    def _save_backup_state(self) -> None:
+    def _ended_during_backup(self, started: float) -> None:
+        """Perhaps because of it: out of memory, or the power gave way under the load. So
+        not again soon after every start."""
+        text = "the service or the Pi ended during the backup"
+        log.warning("the last backup failed: %s", text)
+        self.last_backup = (started, False, text)
+        self._alerts[FAILED_KEY] = _failed_text(text)
+        self._retry_at = self._mono() + BACKUP_RETRY_S
+        self._try_save_backup_state()
+
+    def _save_backup_state(self, started: float | None = None) -> None:
+        self._store.set_state(BACKUP_KEY, json.dumps(
+            {"last": self.last_backup, "last_good": self._last_good, "started": started,
+             "alerts": self._alerts}), durable=True)
+
+    def _try_save_backup_state(self) -> None:
         self._show()
         try:
-            self._store.set_state(BACKUP_KEY, json.dumps(
-                {"last": self.last_backup, "last_good": self._last_good}))
+            self._save_backup_state()
         except sqlite3.Error as exc:
             log.warning("the result of the backup could not be saved: %s", exc)
 
