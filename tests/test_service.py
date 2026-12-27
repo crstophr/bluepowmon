@@ -1002,18 +1002,34 @@ async def test_skipped_poll_keeps_last_decision_for_alerts(clock, store):
     assert [e.kind for e in guard] == ["raised"]
 
 
-async def test_a_cycling_load_gives_one_discharge_guard_message_a_day(clock, store):
-    # a fridge: 6 A for 12 minutes, 0.3 A for 18, no charger
+async def cycling_load(clock, store, pause_min, pause_a):
+    """A day in storage mode with a load of 6 A for 12 minutes, then a pause."""
     b = FakeBattery([
-        replace(bat(58, on=False, current=-6.0 if n % 30 < 12 else -0.3), ts=WALL0 + 60 * n)
+        replace(bat(58, on=False, current=-6.0 if n % (12 + pause_min) < 12 else pause_a),
+                ts=WALL0 + 60 * n)
         for n in range(24 * 60)])
     rig = Rig(clock, store, config(), b)
     await rig.polls(24 * 60)
-    assert b.writes == [True]
+    return rig
+
+
+async def test_a_cycling_load_gives_one_discharge_guard_message_a_day(clock, store):
+    rig = await cycling_load(clock, store, 18, -0.3)  # a fridge, no charger
+    assert rig.battery.writes == [True]
+    # every message of the day, notes included
+    assert sorted(e.key for e in rig.rec.events) == [
+        "charge_on_sent", "discharge_guard", "guard_on"]
     [guard] = [e for e in rig.rec.events if e.key == "discharge_guard"]
     assert guard.kind == "raised" and guard.message == (
         "Discharge guard on: charging stays allowed until the loads have been off for "
         "some hours")
+
+
+async def test_a_cycling_load_on_weak_solar_gives_few_messages_a_day(clock, store):
+    rig = await cycling_load(clock, store, 15, 2.0)
+    alerts = [(e.key, e.kind) for e in rig.rec.events if e.kind != "note"]
+    assert len(alerts) <= 12, len(alerts)
+    assert len(rig.rec.events) <= 36, len(rig.rec.events)  # with the notes
 
 
 # --- a low cell --------------------------------------------------------------

@@ -296,9 +296,12 @@ def _unrequested_off(r: BatteryReading, v: _View) -> bool | None:
     return d.wanted_on and not (d.cold_blocked or d.self_protecting)
 
 
+# Both have no opinion while the discharge guard is on: charging is wanted because of a
+# load then, and discharge_guard already reports it. A load that comes and goes would
+# raise and clear the alert each time.
 def _no_current(r: BatteryReading, v: _View) -> bool | None:
     d = v.ctx.decision
-    if d.wanted_on is None:
+    if d.wanted_on is None or d.guard_active:
         return None
     return (v.ctx.mode is Mode.STORAGE and d.wanted_on and r.charge_mos_on
             and not (d.cold_blocked or d.self_protecting)
@@ -307,7 +310,7 @@ def _no_current(r: BatteryReading, v: _View) -> bool | None:
 
 def _current_back(r: BatteryReading, v: _View) -> bool | None:
     d = v.ctx.decision
-    if d.wanted_on is None:
+    if d.wanted_on is None or d.guard_active:
         return None
     return (v.ctx.mode is not Mode.STORAGE or not d.wanted_on
             or r.current >= v.th["no_charge_current_clear"])

@@ -427,6 +427,31 @@ def test_no_charge_current_clears_when_not_wanted():
     assert kinds(events, "no_charge_current") == ["cleared"]
 
 
+def test_no_charge_current_waits_for_the_end_of_the_discharge_guard():
+    eng = engine()
+    no_current = {"mode": S, "battery": bat(current=-6.0)}
+    guard = dec(guard_active=True)
+    # the guard starts with Charge MOS off
+    run(eng, [0], mode=S, battery=bat(current=-6.0, charge_mos_on=False),
+        decision=dec(wanted_on=False))
+    events = run(eng, [60, 660, 20_000], decision=guard, **no_current)
+    assert kinds(events, "no_charge_current") == []
+    # judged afresh: the time under the guard does not count
+    assert kinds(run(eng, [20_060, 20_659], **no_current), "no_charge_current") == []
+    assert kinds(run(eng, [20_660], **no_current), "no_charge_current") == ["raised"]
+
+
+def test_the_discharge_guard_does_not_clear_no_charge_current():
+    eng = engine()
+    run(eng, [0, 600], mode=S, battery=bat(current=0.1))
+    events = run(eng, [660], mode=S, battery=bat(current=2.0), decision=dec(guard_active=True))
+    assert kinds(events, "no_charge_current") == []
+    [alert] = [a for a in eng.active() if a["key"] == "no_charge_current"]
+    assert "0.1 A" in alert["message"]
+    events = run(eng, [720], mode=S, battery=bat(current=2.0))
+    assert kinds(events, "no_charge_current") == ["cleared"]
+
+
 def test_no_alerts_when_cold_blocked_short():
     eng = engine()
     blocked = {"mode": S, "battery": bat(soc=48, charge_mos_on=False, cell_temp_c=-5.0),
