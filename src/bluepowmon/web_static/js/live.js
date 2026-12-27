@@ -1,18 +1,18 @@
 // The Live part of a device: every value of its last reading, by group.
-import { html, useEffect, useState } from "../vendor/htm-preact.module.js";
+import { html, useState } from "../vendor/htm-preact.module.js";
 import { history } from "./api.js";
 import { difference, fieldParts, parts, show } from "./format.js";
 import { deviceLink } from "./hash.js";
 import { Alerts } from "./overview.js";
-import { Spark } from "./spark.js";
+import { Spark, useLines } from "./spark.js";
 
 const LINE_HOURS = 6;
 const LINE_POINTS = 48;
 const MAX_FIELDS = 50; // in one history request; the limit of the service
 
-export function Live({ device, refresh }) {
+export function Live({ device, refresh, askedAt }) {
   const { fields, now } = device;
-  const lines = useLines(device);
+  const lines = useLines(() => linesOf(device), askedAt);
   const valued = fields.filter((f) => (now.values[f.key] ?? null) !== null);
   const groups = [...grouped(valued, (f) => f.group)];
   return html`
@@ -23,12 +23,12 @@ export function Live({ device, refresh }) {
       ${fields.length > 0 && !groups.length && html`<p class="notice">No values yet.</p>`}
       ${groups.length > 0 && html`
         <p class="hint">${lines.failed
-          ? `The small charts of the last ${LINE_HOURS} h could not be loaded.`
+          ? `The small charts of the last ${LINE_HOURS} h could not be ${lines.found ? "updated" : "loaded"}.`
           : `Small charts: the last ${LINE_HOURS} h, each on its own scale.`}</p>
         <div class="cards">
           ${groups.map(([title, shown]) => html`
             <${Group} key=${title} title=${title} fields=${shown} device=${device}
-              lines=${lines.found} />`)}
+              lines=${lines.found ?? []} />`)}
         </div>`}
     </div>`;
 }
@@ -63,19 +63,13 @@ function Now({ device, refresh }) {
     </div>`;
 }
 
-/** The history behind the small charts, asked for once: {found: [answer], failed}. */
-function useLines({ name, fields }) {
-  const [lines, setLines] = useState({ found: [], failed: false });
-  useEffect(() => {
-    const barred = new Set(series(fields).flat());
-    const keys = fields.filter((f) => !f.stepped && !barred.has(f)).map((f) => f.key);
-    for (let i = 0; i < keys.length; i += MAX_FIELDS) {
-      history(name, keys.slice(i, i + MAX_FIELDS), LINE_HOURS, LINE_POINTS).then(
-        (answer) => setLines((l) => ({ ...l, found: [...l.found, answer] })),
-        () => setLines((l) => ({ ...l, failed: true })));
-    }
-  }, [name]);
-  return lines;
+/** The history behind the small charts, as a list of answers. */
+function linesOf({ name, fields }) {
+  const barred = new Set(series(fields).flat());
+  const keys = fields.filter((f) => !f.stepped && !barred.has(f)).map((f) => f.key);
+  const sets = [];
+  for (let i = 0; i < keys.length; i += MAX_FIELDS) sets.push(keys.slice(i, i + MAX_FIELDS));
+  return Promise.all(sets.map((set) => history(name, set, LINE_HOURS, LINE_POINTS)));
 }
 
 /** The fields by what `by` says of them, in their order: a Map of lists. */
@@ -99,7 +93,7 @@ function series(fields) {
 function Group({ title, fields, device, lines }) {
   const { values } = device.now;
   const isNumber = (f) => !f.stepped && typeof values[f.key] === "number";
-  // the declared sets, as in useLines, so that a field without a value now changes nothing
+  // the declared sets, as in linesOf, so that a field without a value now changes nothing
   const bars = series(device.fields)
     .map((set) => set.filter((f) => fields.includes(f) && isNumber(f)))
     .filter((set) => set.length);

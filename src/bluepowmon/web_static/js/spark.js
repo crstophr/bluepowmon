@@ -1,6 +1,26 @@
 // Small lines of history points, as inline SVG.
-import { html } from "../vendor/htm-preact.module.js";
+import { html, useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
+import { moment, since } from "./api.js";
 import { parts, show } from "./format.js";
+
+const EVERY_MS = 300000;
+const RETRY_MS = 30000;
+
+/** What `load` gives, asked for again every few minutes: {found, failed}, with the last
+ *  answer, or null, and whether there was none this time. `time` is that of the status. */
+export function useLines(load, time) {
+  const [state, setState] = useState({ found: null, failed: false });
+  const asked = useRef(null); // {at, wait}: not again before that has passed
+  useEffect(() => { // runs with every status, so only while the page is visible
+    if (asked.current && since(asked.current.at) < asked.current.wait) return;
+    asked.current = { at: moment(), wait: Infinity }; // while this one is running
+    load().then((found) => ({ found, failed: false }), () => ({ failed: true })).then((next) => {
+      asked.current = { at: moment(), wait: next.failed ? RETRY_MS : EVERY_MS };
+      setState((s) => ({ ...s, ...next }));
+    });
+  }, [time]);
+  return state;
+}
 
 /** The points of an answer of history() that have this field, as {t, avg, min, max}. */
 export function pointsOf(found, key) {

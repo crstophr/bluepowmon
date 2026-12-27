@@ -1,16 +1,14 @@
 // The first screen: active alerts, and a card for every battery with its chargers.
-import { html, useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
-import { freshness, history, moment, since } from "./api.js";
+import { html } from "../vendor/htm-preact.module.js";
+import { freshness, history } from "./api.js";
 import { Buttons } from "./change.js";
 import { age, estimate, fieldParts, parts, show, sign } from "./format.js";
 import { deviceLink } from "./hash.js";
-import { paths, pointsOf } from "./spark.js";
+import { paths, pointsOf, useLines } from "./spark.js";
 
 const TIERS = ["urgent", "warning", "info"];
 const LINE_HOURS = 24;
 const LINE_POINTS = 96;
-const LINE_EVERY_MS = 300000;
-const LINE_RETRY_MS = 30000;
 
 /** The devices with their latest state, going by the state of connect(): `batteries`
  *  each with its linked `chargers`, and the `others`. `devices` is all of them. */
@@ -121,20 +119,8 @@ function Mode({ device, change }) {
 }
 
 function DayLine({ device, field, time }) {
-  const [found, setFound] = useState(null);
-  const [failed, setFailed] = useState(false);
-  const asked = useRef(null); // {at, wait}: not again before that has passed
-  useEffect(() => { // runs with every status, so only while the page is visible
-    if (asked.current && since(asked.current.at) < asked.current.wait) return;
-    asked.current = { at: moment(), wait: Infinity }; // while this one is running
-    history(device, [field.key], LINE_HOURS, LINE_POINTS).then((answer) => {
-      setFound(answer);
-      asked.current = { at: moment(), wait: LINE_EVERY_MS };
-    }).catch(() => {
-      setFailed(true);
-      asked.current = { at: moment(), wait: LINE_RETRY_MS };
-    });
-  }, [time]);
+  const { found, failed } = useLines(
+    () => history(device, [field.key], LINE_HOURS, LINE_POINTS), time);
   const points = pointsOf(found, field.key);
   if (!points.length) {
     const text = failed ? "Last 24 h: could not be loaded" : "Last 24 h: loading…";
