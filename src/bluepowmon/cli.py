@@ -246,9 +246,11 @@ async def _run(cfg: Config) -> int:
             return EXIT_CONFIG
         for event in reset:
             service.post(event)
-        for d in cfg.enabled("battery"):
-            log.info("battery %s (%s): mode %s, allow_writes %s",
-                     d.name, d.config.driver, d.control.mode, d.control.allow_writes)
+        saved = service.option_overrides()
+        for d in service.config.enabled("battery"):  # with the saved options, unlike cfg
+            source = "saved option" if "mode" in saved.get(d.name, {}) else "config file"
+            log.info("battery %s (%s): mode %s (%s), allow_writes %s", d.name,
+                     d.config.driver, d.control.mode, source, d.control.allow_writes)
         for d in cfg.enabled("charger"):
             log.info("charger %s (%s), charges battery: %s",
                      d.name, d.config.driver, d.battery or "not set")

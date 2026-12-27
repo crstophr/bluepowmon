@@ -939,6 +939,39 @@ def test_cli_run_stops_and_shuts_down(tmp_path, monkeypatch):
     assert b.writes == [True]  # shutdown turned charging on (warm, storage, charge off)
 
 
+def test_the_start_logs_the_mode_in_force_and_its_source(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    store = Store(str(tmp_path / "x.db"))
+    store.set_state("options", json.dumps({"house": {"mode": "travel"},
+                                           "trailer": {"low_soc": 40}}))
+    store.close()
+    path = tmp_path / "config.toml"
+    path.write_text(f'''db_path = "{(tmp_path / "x.db").as_posix()}"
+[control]
+mode = "storage"
+[batteries.house]
+address = "AA:BB:CC:DD:EE:01"
+[batteries.trailer]
+address = "AA:BB:CC:DD:EE:02"
+[mcp]
+enabled = false
+[web]
+enabled = false
+''')
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+        "house": FakeBattery([bat(55)]), "trailer": FakeBattery([bat(55)])})
+
+    async def run_once(self, stop):
+        await self.poll_once()
+
+    monkeypatch.setattr(Service, "run", run_once)
+    assert cli.main(["run", "--config", str(path)]) == 0
+    lines = [r.getMessage() for r in caplog.records if ": mode " in r.getMessage()]
+    assert lines == [
+        "battery house (wattcycle): mode travel (saved option), allow_writes False",
+        "battery trailer (wattcycle): mode storage (config file), allow_writes False"]
+
+
 def test_cli_run_with_corrupt_database_starts_and_alerts(tmp_path, monkeypatch, caplog):
     # I4: a garbage database must not cause a restart loop
     caplog.set_level(logging.INFO)
