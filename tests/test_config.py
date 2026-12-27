@@ -13,6 +13,7 @@ from bluepowmon.config import (
     NotifyConfig,
     PollConfig,
     ServerConfig,
+    WebConfig,
     load_config,
     validate_config,
 )
@@ -56,7 +57,8 @@ def test_example_config_shows_the_defaults():
     cfg = load_config(EXAMPLE)
     raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
     for name, cls in (("control", ControlConfig), ("poll", PollConfig),
-                      ("notify", NotifyConfig), ("mcp", McpConfig), ("server", ServerConfig)):
+                      ("notify", NotifyConfig), ("mcp", McpConfig), ("web", WebConfig),
+                      ("server", ServerConfig)):
         assert getattr(cfg, name) == cls()
         assert set(raw[name]) == {f.name for f in fields(cls)}  # none left out
     assert cfg.alerts == {}
@@ -257,16 +259,23 @@ def test_charger_hold_open_default_and_override(tmp_path):
     assert device(load_config(write(tmp_path, text)), "charger").hold_open is True
 
 
-# --- [mcp], [server] and the reusable checks ---------------------------------
+# --- [mcp], [web], [server] and the reusable checks ---------------------------------
 
-def test_defaults_without_the_mcp_and_server_sections(tmp_path):
+def test_defaults_without_the_network_sections(tmp_path):
     cfg = load_config(write(tmp_path, BASE))
-    assert cfg.mcp == McpConfig(enabled=True)
+    assert cfg.mcp == McpConfig(enabled=True) and cfg.web == WebConfig(enabled=True)
     assert cfg.server == ServerConfig(host="0.0.0.0", port=8765, token="", allowed_hosts="")
 
 
-def test_mcp_can_be_switched_off(tmp_path):
-    assert load_config(write(tmp_path, BASE + "\n[mcp]\nenabled = false\n")).mcp.enabled is False
+@pytest.mark.parametrize("off, on", [("mcp", "web"), ("web", "mcp")])
+def test_mcp_and_web_are_switched_off_separately(tmp_path, off, on):
+    cfg = load_config(write(tmp_path, BASE + f"\n[{off}]\nenabled = false\n"))
+    assert getattr(cfg, off).enabled is False and getattr(cfg, on).enabled is True
+
+
+def test_enabled_must_be_true_or_false(tmp_path):
+    with pytest.raises(ConfigError, match=r"^web\.enabled"):
+        load_config(write(tmp_path, BASE + '\n[web]\nenabled = "no"\n'))
 
 
 @pytest.mark.parametrize("port", [1, 65535])
@@ -289,17 +298,19 @@ def test_bad_server_value_rejected(tmp_path, line, key):
     assert "abcdefgh" not in str(err.value)  # the message is logged
 
 
+@pytest.mark.parametrize("section", ["mcp", "web"])
 @pytest.mark.parametrize("line, key", [
     ('host = "127.0.0.1"', "host"), ("port = 8765", "port"),
     ('token = "abcdefghijklmnop"', "token"), ('allowed_hosts = "pi.example"', "allowed_hosts"),
 ])
-def test_network_key_under_mcp_points_to_server(tmp_path, line, key):
+def test_network_key_under_mcp_or_web_points_to_server(tmp_path, section, line, key):
     with pytest.raises(ConfigError) as err:
-        load_config(write(tmp_path, BASE + f"\n[mcp]\n{line}\n"))
-    assert str(err.value) == f"mcp.{key}: moved to the [server] section"  # no value: it is logged
+        load_config(write(tmp_path, BASE + f"\n[{section}]\n{line}\n"))
+    assert str(err.value) == (
+        f"{section}.{key}: moved to the [server] section")  # no value: it is logged
 
 
-@pytest.mark.parametrize("section", ["mcp", "server"])
+@pytest.mark.parametrize("section", ["mcp", "web", "server"])
 def test_unknown_network_key_rejected(tmp_path, section):
     with pytest.raises(ConfigError, match=rf"^unknown key {section}\.bogus$"):
         load_config(write(tmp_path, BASE + f"\n[{section}]\nbogus = 1\n"))

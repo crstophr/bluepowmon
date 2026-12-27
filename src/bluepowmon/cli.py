@@ -9,7 +9,9 @@ import signal
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import fields
+from typing import Any
 
 import httpx
 
@@ -20,7 +22,7 @@ from bluepowmon.delivery import Delivery
 from bluepowmon.drivers import Driver, DriverError
 from bluepowmon.drivers.registry import load_driver
 from bluepowmon.drivers.scan import SharedScanner
-from bluepowmon.mcp_server import serve
+from bluepowmon.listener import serve, unless_stopped
 from bluepowmon.notify import HTTP_TIMEOUT_S
 from bluepowmon.service import Service, build_dispatcher
 from bluepowmon.store import Store, open_store
@@ -28,8 +30,8 @@ from bluepowmon.store import Store, open_store
 # sysexits EX_CONFIG: the unit has RestartPreventExitStatus=78, so a bad
 # config stops the service instead of restarting it every 10 s for ever
 EXIT_CONFIG = 78
-MCP_END_S = 9.0  # for MCP to end by itself after everything else has ended...
-MCP_CANCEL_S = 1.0  # ...and then for its cancellation
+NETWORK_END_S = 9.0  # for the listener to end by itself after everything else has ended...
+NETWORK_CANCEL_S = 1.0  # ...and then for its cancellation
 
 log = logging.getLogger("bluepowmon")
 
@@ -94,40 +96,85 @@ async def _snapshot_device(name: str, driver: Driver, full: bool) -> bool:
     return True
 
 
-def _start_mcp(cfg: Config, service: Service, store: Store,
-               stop: asyncio.Event) -> asyncio.Task[None] | None:
-    """MCP beside the service until ``stop`` is set. Never raises: a fault costs only MCP."""
-    if not cfg.mcp.enabled:
+def _load_mcp() -> Callable[[ControlApi], Any]:
+    from bluepowmon.mcp_server import build_app, import_libraries
+
+    import_libraries()
+    return build_app
+
+
+def _load_web() -> Callable[[ControlApi], Any]:
+    from bluepowmon.web import build_app
+
+    return build_app
+
+
+async def _build_app(name: str, load: Callable[[], Callable[[ControlApi], Any]],
+                     api: ControlApi, stop: asyncio.Event) -> Any | None:
+    """The app of MCP or the web page; None if that is broken, or ``stop`` is set."""
+    try:
+        build = await unless_stopped(load, stop)  # can take a Pi many seconds
+    except Exception as exc:
+        log.error("%s is off: its libraries cannot be loaded: %r", name, exc)
+        return None
+    if build is None:
+        return None
+    try:
+        return build(api)  # not in the thread: the service belongs to the event loop
+    except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException:  # a crash in Rust code is no Exception
+        log.exception("%s is off: it could not be set up", name)
+        return None
+
+
+def _start_network(cfg: Config, service: Service, store: Store,
+                   stop: asyncio.Event) -> asyncio.Task[None] | None:
+    """MCP and the web page beside the service until ``stop`` is set.
+
+    Never raises: a fault in one costs only that one, a fault in what they share
+    only the two of them.
+    """
+    faces = []
+    if cfg.mcp.enabled:
+        faces.append(("/mcp", "MCP", _load_mcp))
+    if cfg.web.enabled:
+        faces.append(("/", "The web page", _load_web))
+    if not faces:
         return None
     try:
         api = ControlApi(service, store, cfg.db_path)
     except Exception:
-        log.exception("MCP is off: it could not be set up")
+        log.exception("The network interface is off: it could not be set up")
         return None
     if not cfg.server.token:
-        log.warning("MCP is open: anyone who can reach port %d can read this system and change "
-                    "it. Set server.token to require a token", cfg.server.port)
+        log.warning("The network interface is open: anyone who can reach port %d can read this "
+                    "system and change it. Set server.token to require a token", cfg.server.port)
 
     async def run() -> None:
         try:
-            await serve(cfg.server, api, stop)
+            apps = {prefix: app for prefix, name, load in faces
+                    if (app := await _build_app(name, load, api, stop)) is not None}
+            if apps:
+                await serve(cfg.server, apps, stop)
         except Exception:
-            log.exception("MCP is off: it failed")
+            log.exception("The network interface is off: it failed")
 
-    return asyncio.create_task(run(), name="mcp")
+    return asyncio.create_task(run(), name="network")
 
 
-async def _end_mcp(task: asyncio.Task[None] | None) -> None:
-    """Wait for MCP, which must not use the database after this. ``stop`` has been set."""
+async def _end_network(task: asyncio.Task[None] | None) -> None:
+    """Wait for the listener, whose apps must not use the database after this.
+    ``stop`` has been set."""
     if task is None:
         return
     try:
-        await asyncio.wait({task}, timeout=MCP_END_S)
+        await asyncio.wait({task}, timeout=NETWORK_END_S)
     finally:
         if not task.done():
-            log.warning("MCP did not end in time; stopping without it")
+            log.warning("The network interface did not end in time; stopping without it")
             task.cancel()
-            await asyncio.wait({task}, timeout=MCP_CANCEL_S)
+            await asyncio.wait({task}, timeout=NETWORK_CANCEL_S)
 
 
 async def _run(cfg: Config) -> int:
@@ -174,15 +221,15 @@ async def _run(cfg: Config) -> int:
             log.info("charger %s (%s), charges battery: %s",
                      d.name, d.config.driver, d.battery or "not set")
         # no await between this and the try, so that shutdown() follows in any case
-        mcp = _start_mcp(cfg, service, store, stop)
+        network = _start_network(cfg, service, store, stop)
         try:
             await service.run(stop)
         finally:
             stop.set()  # if run() failed, it may not be
             try:
-                await service.shutdown()  # does not wait for MCP, only for its device work
+                await service.shutdown()  # waits only for the device work of clients
             finally:
-                await _end_mcp(mcp)
+                await _end_network(network)
         return 0
     finally:
         store.close()

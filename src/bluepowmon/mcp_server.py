@@ -1,28 +1,17 @@
-"""MCP over HTTP inside the service: who may connect, the tools, and the server.
+"""The MCP face of the control API: its tools, and the app that ``listener`` serves.
 
-``mcp`` and ``uvicorn`` are imported inside the functions that need them. They
-load slowly on a Pi, the other commands do not need them, and a broken install
-must only cost MCP, not the monitoring.
+``mcp`` is imported inside the functions that need it. It loads slowly on a Pi, the
+other commands do not need it, and a broken install must only cost MCP.
 """
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import hmac
 import inspect
-import ipaddress
-import itertools
 import json
 import logging
 import math
-import re
-import socket
-import threading
-from collections.abc import Awaitable, Callable, Collection, Sequence
-from typing import TYPE_CHECKING, Any, TypeVar
-from urllib.parse import urlsplit
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any
 
-from bluepowmon.config import ServerConfig
 from bluepowmon.control_api import ApiError
 from bluepowmon.drivers import Field
 
@@ -32,125 +21,6 @@ if TYPE_CHECKING:
     from bluepowmon.control_api import ControlApi
 
 log = logging.getLogger(__name__)
-
-T = TypeVar("T")
-
-MAX_CONNECTIONS = 20
-MAX_BODY = 64 * 1024  # bytes in a request; tools need a few hundred
-REQUEST_S = 10  # for a client to send a complete request
-SHUTDOWN_S = 5  # for requests still running at the stop; then they are cancelled
-
-# --- who may connect ----------------------------------------------------------
-
-# endings that no public DNS name can have, except .ts.net, which Tailscale controls
-_LOCAL_SUFFIXES = (".local", ".lan", ".home.arpa", ".internal", ".ts.net")
-_NAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*")
-_HOST = re.compile(r"(\[[^\[\]]*\]|[^:\[\]]*)(:[0-9]*)?")
-
-
-def _bare_host(host: str) -> str:
-    """Lower case, without port, brackets and final dot; "" if malformed."""
-    match = _HOST.fullmatch(host.strip().lower())
-    return match[1].strip("[]").removesuffix(".") if match else ""
-
-
-def host_allowed(host: str, extra: Collection[str]) -> bool:
-    """Whether a Host value is one a web page from the internet cannot have.
-
-    Such a page can point its own domain name at this machine (DNS rebinding),
-    but it cannot make the browser send an address or a local name instead.
-    """
-    name = _bare_host(host)
-    if not name:
-        return False
-    if name in {_bare_host(entry) for entry in extra}:
-        return True
-    try:
-        ipaddress.ip_address(name)
-    except ValueError:
-        pass
-    else:
-        return True
-    return bool(_NAME.fullmatch(name)) and ("." not in name or name.endswith(_LOCAL_SUFFIXES))
-
-
-def _origin_allowed(origin: str, extra: Collection[str]) -> bool:
-    try:
-        parts = urlsplit(origin)
-    except ValueError:
-        return False
-    # "null", sent by sandboxed pages, has no host and so is refused
-    return parts.scheme in ("http", "https") and host_allowed(parts.netloc, extra)
-
-
-_TOO_LONG = 413, f"Request too long, at most {MAX_BODY} bytes\n"
-
-
-class Guard:
-    """ASGI wrapper that answers unwanted requests itself: 403 host, 401 token, 413 size."""
-
-    def __init__(self, app: Any, token: str, allowed_hosts: Collection[str]) -> None:
-        self._app = app
-        self._token = token.encode()
-        self._allowed_hosts = allowed_hosts
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] == "lifespan":
-            await self._app(scope, receive, send)
-            return
-        if scope["type"] != "http":
-            return  # uvicorn is set up without websockets
-        refusal = self._refusal(scope["headers"])
-        if refusal is not None:
-            await self._refuse(send, *refusal)
-            return
-        # Read here in full, so that a body without a declared length is limited too,
-        # and nothing parses one that is too long.
-        body, more = bytearray(), True
-        while more:
-            message = await receive()
-            if message["type"] != "http.request":
-                return  # the client has gone
-            body += message.get("body", b"")
-            more = message.get("more_body", False)
-            if len(body) > MAX_BODY:
-                await self._refuse(send, *_TOO_LONG)
-                return
-        unread = [{"type": "http.request", "body": bytes(body), "more_body": False}]
-
-        async def replay() -> Any:
-            return unread.pop() if unread else await receive()
-
-        await self._app(scope, replay, send)
-
-    @staticmethod
-    async def _refuse(send: Any, status: int, text: str) -> None:
-        headers = [(b"content-type", b"text/plain; charset=utf-8"),
-                   (b"content-length", str(len(text)).encode())]
-        if status == 401:
-            headers.append((b"www-authenticate", b"Bearer"))
-        await send({"type": "http.response.start", "status": status, "headers": headers})
-        await send({"type": "http.response.body", "body": text.encode()})
-
-    def _refusal(self, headers: Collection[tuple[bytes, bytes]]) -> tuple[int, str] | None:
-        def values(name: bytes) -> list[bytes]:
-            return [value for key, value in headers if key.lower() == name]
-
-        hosts, origins = values(b"host"), values(b"origin")
-        if len(hosts) != 1 or not host_allowed(hosts[0].decode("latin-1"), self._allowed_hosts):
-            return 403, "Host not allowed; the owner can add it to server.allowed_hosts\n"
-        if len(origins) > 1 or not all(
-                _origin_allowed(o.decode("latin-1"), self._allowed_hosts) for o in origins):
-            return 403, "Origin not allowed; the owner can add it to server.allowed_hosts\n"
-        if self._token:
-            sent = values(b"authorization")
-            scheme, _, token = sent[0].partition(b" ") if len(sent) == 1 else (b"", b"", b"")
-            if scheme.lower() != b"bearer" or not hmac.compare_digest(token, self._token):
-                return 401, "A valid bearer token is required\n"
-        if any(size.isdigit() and int(size) > MAX_BODY for size in values(b"content-length")):
-            return _TOO_LONG
-        return None
-
 
 # --- tools --------------------------------------------------------------------
 
@@ -307,184 +177,32 @@ def build_server(api: ControlApi) -> MCPServer:
     return server
 
 
-# --- the server ---------------------------------------------------------------
+# --- the app ------------------------------------------------------------------
 
 
-async def serve(
-    cfg: ServerConfig, api: ControlApi, stop: asyncio.Event,
-    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep, retry_s: float = 60.0,
-) -> None:
-    """Serve MCP until ``stop`` is set.
-
-    Raises only what is meant for the caller: cancellation and KeyboardInterrupt.
-    """
-    try:
-        await _unless_stopped(_import_libraries, stop)  # can take a Pi many seconds
-        while not stop.is_set():
-            try:
-                await _serve_once(cfg, api, stop)
-            except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit, ImportError):
-                raise
-            except OSError as exc:
-                log.error("MCP: cannot listen on %s port %d, trying again in %.0f s: %s",
-                          cfg.host, cfg.port, retry_s, exc)
-            except BaseException:  # uvicorn may exit, and a crash in Rust code is no Exception
-                log.exception("MCP: the server failed, trying again in %.0f s", retry_s)
-            if not stop.is_set():
-                await _wait(sleep(retry_s), stop)
-    except Exception as exc:
-        log.error("MCP is off: its libraries cannot be loaded: %r", exc)
-
-
-def _import_libraries() -> None:
+def import_libraries() -> None:
+    """Load what the rest needs. Can take a Pi many seconds, so call it in a thread."""
     import mcp.server.mcpserver  # noqa: F401
-    import uvicorn.lifespan.on  # noqa: F401
-    import uvicorn.protocols.http.h11_impl  # noqa: F401
+    import mcp.server.transport_security  # noqa: F401
 
 
-async def _wait(awaitable: Awaitable[Any], stop: asyncio.Event) -> None:
-    """Await ``awaitable``, but cancel it and return early if stop is set."""
-    tasks = [asyncio.ensure_future(awaitable), asyncio.ensure_future(stop.wait())]
-    try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-
-async def _unless_stopped(call: Callable[[], T], stop: asyncio.Event) -> T | None:
-    """The result of a slow ``call``, or None as soon as stop is set.
-
-    It runs in a daemon thread, because the process waits for the workers of
-    asyncio.to_thread before it ends. What the call raises arrives as an
-    Exception, so it cannot pass for a cancellation or interrupt of this task.
-    """
-    loop = asyncio.get_running_loop()
-    done: asyncio.Future[T] = loop.create_future()
-
-    def finish(result: Any, error: BaseException | None) -> None:
-        if done.done():
-            return  # stopped meanwhile; a socket closes when its last reference goes
-        if error is None:
-            done.set_result(result)
-        elif isinstance(error, Exception):
-            done.set_exception(error)
-        else:
-            done.set_exception(RuntimeError(f"crashed: {error!r}"))
-
-    def run() -> None:
-        result, error = None, None
-        try:
-            result = call()
-        except BaseException as exc:
-            error = exc
-        with contextlib.suppress(RuntimeError):  # the loop has ended
-            loop.call_soon_threadsafe(finish, result, error)
-
-    threading.Thread(target=run, name="mcp-start", daemon=True).start()
-    await _wait(done, stop)
-    return None if done.cancelled() else done.result()
-
-
-def _listen(host: str, port: int) -> socket.socket:
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    return socket.create_server((host, port), family=family)
-
-
-def _connection_class() -> type[asyncio.Protocol]:
-    """uvicorn's HTTP connection with a time limit for sending a request.
-
-    uvicorn itself waits for ever for a first request, or for the rest of one, so
-    silent clients could use up the file descriptors that monitoring needs.
-    """
-    from uvicorn.protocols.http.h11_impl import H11Protocol
-
-    turns = itertools.count()
-
-    class Connection(H11Protocol):
-        _limit: asyncio.TimerHandle | None = None  # set while a request is awaited
-        _turn = 0  # order in which connections began to wait; the clock is too coarse for it
-
-        def connection_made(self, transport: Any) -> None:
-            super().connection_made(transport)
-            self._await_request()
-            # When full, whoever has waited longest goes; running requests stay.
-            # This one is waiting too, so there is always one.
-            open_now = [c for c in self.connections if not c.transport.is_closing()]
-            if len(open_now) > MAX_CONNECTIONS:
-                waiting = [c for c in open_now if c._limit is not None]
-                min(waiting, key=lambda c: c._turn)._drop()
-
-        def connection_lost(self, exc: Exception | None) -> None:
-            self._request_is_complete()
-            super().connection_lost(exc)
-
-        def handle_events(self) -> None:
-            super().handle_events()
-            cycle = self.cycle
-            if cycle is not None and not cycle.more_body and not cycle.response_complete:
-                self._request_is_complete()
-
-        def on_response_complete(self) -> None:
-            self._await_request()  # first, as the next request may be here already
-            super().on_response_complete()
-
-        def _await_request(self) -> None:
-            self._request_is_complete()
-            self._turn = next(turns)
-            self._limit = self.loop.call_later(REQUEST_S, self._drop)
-
-        def _request_is_complete(self) -> None:
-            if self._limit is not None:
-                self._limit.cancel()
-                self._limit = None
-
-        def _drop(self) -> None:
-            self._request_is_complete()
-            self.transport.abort()
-
-    return Connection
-
-
-async def _serve_once(cfg: ServerConfig, api: ControlApi, stop: asyncio.Event) -> None:
-    import uvicorn
+def build_app(api: ControlApi) -> Any:
+    """The ASGI app with MCP at /mcp."""
     from mcp.server.transport_security import TransportSecuritySettings
 
-    class Server(uvicorn.Server):
-        @contextlib.contextmanager
-        def capture_signals(self):  # type: ignore[no-untyped-def]
-            yield  # SIGTERM and SIGINT belong to the service
+    server = build_server(api)
+    current: Any = None
 
-    # Guard does this check: the SDK's cannot express "any address or local name"
-    app = build_server(api).streamable_http_app(
-        stateless_http=True, json_response=True,
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-    allowed = [host for host in cfg.allowed_hosts.split(",") if host.strip()]
-    # The connection class limits connections, not limit_concurrency, which would
-    # answer everyone with 503 as soon as that many are open. The backlog is also
-    # how many asyncio accepts at once.
-    server = Server(uvicorn.Config(
-        Guard(app, cfg.token, allowed), http=_connection_class(), lifespan="on", ws="none",
-        log_config=None, access_log=False, timeout_graceful_shutdown=SHUTDOWN_S,
-        backlog=MAX_CONNECTIONS))
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        nonlocal current
+        if scope["type"] == "lifespan":
+            # A new one each time: the SDK's app can be started only once, and the
+            # listener starts it again after a failure. The listener's Guard checks
+            # hosts: the SDK's check cannot express "any address or local name".
+            current = server.streamable_http_app(
+                stateless_http=True, json_response=True,
+                transport_security=TransportSecuritySettings(
+                    enable_dns_rebinding_protection=False))
+        await current(scope, receive, send)
 
-    async def stop_server() -> None:
-        await stop.wait()
-        server.should_exit = True
-
-    # Bound here, because uvicorn ends the process when the port is taken. In a
-    # thread, because looking up a host name can block.
-    sock = await _unless_stopped(lambda: _listen(cfg.host, cfg.port), stop)
-    if sock is None:
-        return
-    stopper = asyncio.create_task(stop_server())
-    try:
-        log.info("MCP: listening on %s port %d", cfg.host, cfg.port)
-        await server.serve(sockets=[sock])
-    finally:
-        stopper.cancel()
-        # uvicorn leaves these open when it is cancelled or fails
-        for listener in getattr(server, "servers", ()):
-            listener.close()
-        sock.close()
+    return app

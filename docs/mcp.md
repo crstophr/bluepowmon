@@ -231,7 +231,7 @@ A token has at least 16 characters, without spaces. Keep the config file readabl
 enabled = false
 ```
 
-Restart the service. The port is then closed. Overrides made earlier stay in force, so remove them first if you do not want them.
+Restart the service. The port stays open for the web page unless `[web]` also has `enabled = false`. Overrides made earlier stay in force, so remove them first if you do not want them.
 
 ## Installing on a 32-bit Pi
 
@@ -257,13 +257,13 @@ None of this has been tried on a 32-bit Pi yet.
 
 ## Troubleshooting
 
-See what the service says with `journalctl -u bluepowmon`. Lines about the connection contain `MCP`, lines about failed requests to a device contain `control API`.
+See what the service says with `journalctl -u bluepowmon`. Lines about the connection contain `network interface`, lines about MCP alone contain `MCP`, lines about failed requests to a device contain `control API`.
 
 | Problem | Cause and remedy |
 |---|---|
-| Cannot connect | Look for `MCP: listening on` in the log. If it is there, check the address and that both are on the same network |
+| Cannot connect | Look for `Network interface: listening on` in the log. If it is there, check the address and that both are on the same network |
 | `cannot listen on` in the log | Another program uses the port. The service tries again every 60 s. Stop the other program, or set another `port` under `[server]` |
-| `its libraries cannot be loaded` in the log | The install is incomplete. Run `uv sync` again, then restart the service. Monitoring goes on without MCP |
+| `its libraries cannot be loaded` in the log | The install is incomplete. Run `uv sync` again, then restart the service. Monitoring goes on without what the line names |
 | 401 | The token is missing or wrong. Check the header for `Bearer`, one space, then the token |
 | 403 | The name in the address is not accepted. Use the IP address, or add the name to `allowed_hosts` under `[server]` |
 | The service stops with status 78 after you edited the config | The config has an error, and the log names the key. `token`, `host`, `port` and `allowed_hosts` belong under `[server]`, not `[mcp]` |

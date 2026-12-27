@@ -15,7 +15,7 @@ from mcp import Client
 from test_control_api import SERIAL, Battery, SlowQuery, battery_raw, charger_raw, takes_effect
 from test_service import bat, chg
 
-from bluepowmon import cli, control_api, mcp_server
+from bluepowmon import cli, control_api, listener
 from bluepowmon.config import load_config
 from bluepowmon.drivers.fake import FakeCharger
 from bluepowmon.store import Store
@@ -36,6 +36,8 @@ address = "AA:BB:CC:DD:EE:03"
 battery = "house"
 [mcp]
 enabled = {enabled}
+[web]
+enabled = false
 [server]
 host = "127.0.0.1"
 port = {port}
@@ -93,7 +95,7 @@ class System:
             close(store)
 
         monkeypatch.setattr(Store, "close", closing)
-        serve = mcp_server.serve
+        serve = listener.serve
 
         async def serving(*args):
             try:
@@ -211,8 +213,8 @@ async def test_reading(tmp_path, monkeypatch, caplog):
         texts = json.dumps([status, history, events, options, settings, live])
         assert "AA:BB:CC" not in texts and SERIAL not in texts
     system.assert_safe_end()
-    assert (f"MCP is open: anyone who can reach port {system.port} can read this system and "
-            "change it. Set server.token to require a token") in caplog.text
+    assert (f"The network interface is open: anyone who can reach port {system.port} can read this "
+            "system and change it. Set server.token to require a token") in caplog.text
 
 
 async def test_changing(tmp_path, monkeypatch):
@@ -268,24 +270,24 @@ async def test_token(tmp_path, monkeypatch, caplog):
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         accept = {"Accept": "application/json, text/event-stream"}
         async with httpx.AsyncClient() as http:
-            await until(lambda: "MCP: listening" in caplog.text)
+            await until(lambda: "Network interface: listening" in caplog.text)
             for token, code in ((None, 401), ("wrong", 401), (TOKEN, 200)):
                 headers = accept | ({"Authorization": f"Bearer {token}"} if token else {})
                 assert (await http.post(system.url, json=body, headers=headers)
                         ).status_code == code
     system.assert_safe_end()
     ours = [r.getMessage() for r in caplog.records if not r.name.startswith("http")]
-    assert not any(TOKEN in text or "MCP is open" in text for text in ours)
+    assert not any(TOKEN in text or "interface is open" in text for text in ours)
 
 
 @pytest.mark.parametrize("answered", [False, True])
 async def test_stop_during_an_apply(tmp_path, monkeypatch, answered):
     """The write is finished and recorded, whether or not the client hears of it."""
     if not answered:
-        monkeypatch.setattr(mcp_server, "SHUTDOWN_S", 0)  # its call is cancelled at once
+        monkeypatch.setattr(listener, "SHUTDOWN_S", 0)  # its call is cancelled at once
     else:
-        monkeypatch.setattr(mcp_server, "SHUTDOWN_S", LIMIT_S)
-        monkeypatch.setattr(cli, "MCP_END_S", LIMIT_S)
+        monkeypatch.setattr(listener, "SHUTDOWN_S", LIMIT_S)
+        monkeypatch.setattr(cli, "NETWORK_END_S", LIMIT_S)
     writing, go_on = asyncio.Event(), asyncio.Event()
 
     def hook(what):
@@ -343,7 +345,7 @@ async def test_a_taken_port_does_not_stop_the_monitoring(tmp_path, monkeypatch, 
     with socket.create_server(("127.0.0.1", system.port)):
         system.start()
         try:
-            await until(lambda: "MCP: cannot listen" in caplog.text)
+            await until(lambda: "Network interface: cannot listen" in caplog.text)
             before = [d.reads for d in (system.house, system.trailer, system.dcdc)]
             await until(lambda: system.polled and all(
                 d.reads > n + 3 for d, n in
@@ -356,17 +358,17 @@ async def test_a_taken_port_does_not_stop_the_monitoring(tmp_path, monkeypatch, 
     system.assert_safe_end()
 
 
-async def test_mcp_can_be_switched_off(tmp_path, monkeypatch, caplog):
+async def test_mcp_and_the_web_page_can_be_switched_off(tmp_path, monkeypatch, caplog):
     def no_port(*_args):
         raise AssertionError("listened")
 
-    monkeypatch.setattr(mcp_server, "_listen", no_port)
+    monkeypatch.setattr(listener, "_listen", no_port)
     async with running(tmp_path, monkeypatch, enabled=False) as system:
         with pytest.raises(OSError):
             await asyncio.open_connection("127.0.0.1", system.port)
-        assert not [t for t in asyncio.all_tasks() if t.get_name() == "mcp"]
+        assert not [t for t in asyncio.all_tasks() if t.get_name() == "network"]
     system.assert_safe_end(mcp=False)
-    assert "MCP" not in caplog.text
+    assert "MCP" not in caplog.text and "etwork interface" not in caplog.text
 
 
 async def test_cancelling_the_service_still_ends_it_well(tmp_path, monkeypatch):

@@ -3,6 +3,9 @@ import dataclasses
 import logging
 import sqlite3
 import struct
+import sys
+import threading
+import types
 
 import pytest
 
@@ -98,23 +101,35 @@ def test_snapshot_closes_the_drivers(tmp_path, monkeypatch, item):
     assert b.closes == 1 and c.closes == 1
 
 
-# --- MCP beside the service -----------------------------------------------------------
+# --- the network interface beside the service ----------------------------------------
 
 
 @pytest.fixture
 def service_run(tmp_path, monkeypatch):
     """`bluepowmon run` with one poll in place of the loops. Gives a function that runs it
-    and the order in which things ended; ``serve`` stands in for the MCP server."""
+    and the order in which things ended; ``serve`` stands in for the listener, and gets
+    MCP and the web page as "mcp app" and "web app". ``extra`` is added to the config."""
     order = []
+    monkeypatch.setattr(cli, "_load_mcp", lambda: lambda _api: "mcp app")
+    monkeypatch.setattr(cli, "_load_web", lambda: lambda _api: "web app")
 
-    def run(serve, after_poll=None):
+    def run(serve, after_poll=None, extra=""):
+        called = []
+
+        def noted_serve(*args):
+            called.append(args)
+            return serve(*args)
+
         battery = FakeBattery([dataclasses.replace(bat(), soc=61)])
         monkeypatch.setattr(cli, "build_drivers", lambda _cfg: {
             "battery": battery, "charger": FakeCharger([chg()])})
-        monkeypatch.setattr(cli, "serve", serve)
+        monkeypatch.setattr(cli, "serve", noted_serve)
 
         async def once(self, stop):
             await self.poll_once()
+            async with asyncio.timeout(20):  # the apps are built meanwhile
+                while not called and any(t.get_name() == "network" for t in asyncio.all_tasks()):
+                    await asyncio.sleep(0.01)
             if after_poll is not None:
                 after_poll()
 
@@ -133,7 +148,7 @@ def service_run(tmp_path, monkeypatch):
         monkeypatch.setattr(Store, "close", noted_close)
         path = write_config(tmp_path)
         with open(path, "a") as f:
-            f.write('[control]\nmode = "storage"\nallow_writes = true\n')
+            f.write('[control]\nmode = "storage"\nallow_writes = true\n' + extra)
         return cli.main(["run", "--config", path])
 
     return run, order
@@ -142,37 +157,37 @@ def service_run(tmp_path, monkeypatch):
 SAFE = "safe [False, True]"
 
 
-def test_the_store_closes_after_mcp_has_ended(service_run):
+def test_the_store_closes_after_the_listener_has_ended(service_run):
     run, order = service_run
 
-    async def serve(_cfg, _api, stop):
+    async def serve(_cfg, _apps, stop):
         await stop.wait()
         while SAFE not in order:  # the batteries do not wait for this
             await asyncio.sleep(0)
-        order.append("mcp ended")
+        order.append("network ended")
 
     assert run(serve) == 0
-    assert order == [SAFE, "mcp ended", "store closed"]
+    assert order == [SAFE, "network ended", "store closed"]
 
 
-def test_mcp_that_does_not_end_is_cancelled(service_run, monkeypatch, caplog):
+def test_a_listener_that_does_not_end_is_cancelled(service_run, monkeypatch, caplog):
     run, order = service_run
-    assert cli.MCP_END_S + cli.MCP_CANCEL_S <= 10
-    monkeypatch.setattr(cli, "MCP_END_S", 0.05)
+    assert cli.NETWORK_END_S + cli.NETWORK_CANCEL_S <= 10
+    monkeypatch.setattr(cli, "NETWORK_END_S", 0.05)
 
     async def serve(*_args):
         try:
             await asyncio.Event().wait()
         finally:
-            order.append("mcp cancelled")
+            order.append("network cancelled")
 
     assert run(serve) == 0
-    assert order == [SAFE, "mcp cancelled", "store closed"]
+    assert order == [SAFE, "network cancelled", "store closed"]
     assert "did not end in time" in caplog.text
 
 
 @pytest.mark.parametrize("broken", ["api", "serve"])
-def test_a_fault_in_mcp_costs_only_mcp(service_run, monkeypatch, caplog, broken):
+def test_a_fault_in_the_listener_costs_only_the_network(service_run, monkeypatch, caplog, broken):
     run, order = service_run
 
     def fail(*_args):
@@ -185,22 +200,129 @@ def test_a_fault_in_mcp_costs_only_mcp(service_run, monkeypatch, caplog, broken)
         monkeypatch.setattr(cli, "ControlApi", fail)
     assert run(serve) == 0
     assert order == [SAFE, "store closed"]
-    assert "MCP is off" in caplog.text
+    assert "network interface is off" in caplog.text
 
 
-def test_failure_of_the_service_ends_mcp_too(service_run):
+@pytest.fixture
+def served(service_run):
+    """Runs the service and gives the apps that would have been served, or None."""
+    def run(extra=""):
+        got = []
+
+        async def serve(_cfg, apps, _stop):
+            got.append(apps)
+
+        assert service_run[0](serve, extra=extra) == 0
+        assert service_run[1] == [SAFE, "store closed"]
+        return got[0] if got else None
+
+    return run
+
+
+MCP_OFF, WEB_OFF = "[mcp]\nenabled = false\n", "[web]\nenabled = false\n"
+
+
+@pytest.mark.parametrize("extra, apps", [
+    ("", {"/mcp": "mcp app", "/": "web app"}),
+    (WEB_OFF, {"/mcp": "mcp app"}),
+    (MCP_OFF, {"/": "web app"}),
+    (MCP_OFF + WEB_OFF, None),
+])
+def test_what_is_switched_on_is_served(served, caplog, extra, apps):
+    assert served(extra) == apps
+    assert ("The network interface is open: anyone who can reach port 8765 can read this system "
+            "and change it. Set server.token to require a token" in caplog.text) == bool(apps)
+
+
+def test_both_share_one_control_api(served, monkeypatch):
+    apis = []
+    for load in ("_load_mcp", "_load_web"):
+        monkeypatch.setattr(cli, load, lambda: lambda api: apis.append(api) or "app")
+    served()
+    assert len(apis) == 2 and apis[0] is apis[1]
+
+
+class Panic(BaseException):
+    """What a crash in a compiled (Rust) module raises."""
+
+
+@pytest.mark.parametrize("stage", ["import", "build"])
+@pytest.mark.parametrize("error", [ImportError("h11"), RuntimeError("broken"), SystemExit(3),
+                                   Panic()])
+@pytest.mark.parametrize("load, name, left", [
+    ("_load_mcp", "MCP", {"/": "web app"}), ("_load_web", "The web page", {"/mcp": "mcp app"})])
+def test_a_fault_in_one_leaves_the_other(served, monkeypatch, caplog, load, name, left, stage,
+                                         error):
+    def fail(*_args):
+        raise error
+
+    monkeypatch.setattr(cli, load, fail if stage == "import" else lambda: fail)
+    assert served() == left
+    [record] = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert record.getMessage().startswith(f"{name} is off")
+
+
+def test_a_fault_in_both_serves_nothing(served, monkeypatch, caplog):
+    def fail():
+        raise ImportError("h11")
+
+    monkeypatch.setattr(cli, "_load_mcp", fail)
+    monkeypatch.setattr(cli, "_load_web", fail)
+    assert served() is None
+    assert "MCP is off" in caplog.text and "The web page is off" in caplog.text
+
+
+@pytest.mark.parametrize("module, load", [
+    ("mcp.server.mcpserver", cli._load_mcp), ("bluepowmon.web", cli._load_web)])
+async def test_a_missing_module_is_logged(monkeypatch, caplog, module, load):
+    monkeypatch.setitem(sys.modules, module, None)
+    assert await cli._build_app("It", load, None, asyncio.Event()) is None
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    assert "It is off: its libraries cannot be loaded" in caplog.text
+
+
+async def test_the_web_app_comes_from_its_module(monkeypatch):
+    web = types.ModuleType("bluepowmon.web")
+    web.build_app = lambda api: ("web", api)
+    monkeypatch.setitem(sys.modules, "bluepowmon.web", web)
+    app = await cli._build_app("It", cli._load_web, "the api", asyncio.Event())
+    assert app == ("web", "the api")
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_interrupts_while_an_app_is_built_are_not_swallowed(error):
+    def interrupted(_api):
+        raise error
+
+    with pytest.raises(error):  # not in a task, which would end the test's loop
+        await cli._build_app("It", lambda: interrupted, None, asyncio.Event())
+
+
+async def test_a_slow_import_does_not_hold_up_the_stop():
+    release, stop = threading.Event(), asyncio.Event()
+    task = asyncio.create_task(cli._build_app("It", lambda: release.wait(20), None, stop))
+    try:
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        stop.set()
+        assert await asyncio.wait_for(task, 1) is None
+    finally:
+        release.set()
+
+
+def test_failure_of_the_service_ends_the_listener_too(service_run):
     run, order = service_run
 
-    async def serve(_cfg, _api, stop):
+    async def serve(_cfg, _apps, stop):
         await stop.wait()
-        order.append("mcp ended")
+        order.append("network ended")
 
     def fail():
         raise RuntimeError("broken")
 
     with pytest.raises(RuntimeError, match="broken"):
         run(serve, after_poll=fail)
-    assert sorted(order[:2]) == ["mcp ended", SAFE] and order[2:] == ["store closed"]
+    assert sorted(order[:2]) == ["network ended", SAFE] and order[2:] == ["store closed"]
 
 
 def stored(tmp_path, column, table):

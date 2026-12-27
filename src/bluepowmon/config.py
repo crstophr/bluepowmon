@@ -63,8 +63,13 @@ class McpConfig:
 
 
 @dataclass(frozen=True)
+class WebConfig:
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
 class ServerConfig:
-    """The HTTP listener."""
+    """The HTTP listener, shared by MCP and the web page."""
 
     host: str = "0.0.0.0"
     port: int = 8765
@@ -94,6 +99,7 @@ class Config:
     db_path: str = "/var/lib/bluepowmon/bluepowmon.db"
     keep_days: int = 90  # full-detail readings; older ones become hourly summaries; 0 = keep all
     mcp: McpConfig = field(default_factory=McpConfig)
+    web: WebConfig = field(default_factory=WebConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
 
     def enabled(self, kind: str) -> tuple[Device, ...]:
@@ -385,14 +391,14 @@ def _validate_server(server: ServerConfig) -> None:
             "without spaces, or empty for no token")
 
 
-def _mcp(raw: Any) -> McpConfig:
-    """[mcp], with its own message for a key that belongs in [server]."""
+def _face(name: str, raw: Any, cls: type) -> Any:
+    """[mcp] or [web], with its own message for a key that belongs in [server]."""
     if isinstance(raw, dict):
         for key in raw:
             if key in {f.name for f in fields(ServerConfig)}:
                 # the value must not be repeated: it may be the token
-                raise ConfigError(f"mcp.{key}: moved to the [server] section")
-    return _section("mcp", raw, McpConfig)
+                raise ConfigError(f"{name}.{key}: moved to the [server] section")
+    return _section(name, raw, cls)
 
 
 def load_config(path: str | Path) -> Config:
@@ -411,7 +417,8 @@ def load_config(path: str | Path) -> Config:
     control = _control(raw.get("control", {}))
     poll = _section("poll", raw.get("poll", {}), PollConfig)
     notify = _section("notify", raw.get("notify", {}), NotifyConfig)
-    mcp = _mcp(raw.get("mcp", {}))
+    mcp = _face("mcp", raw.get("mcp", {}), McpConfig)
+    web = _face("web", raw.get("web", {}), WebConfig)
     server = _section("server", raw.get("server", {}), ServerConfig)
     alerts = _alerts("alerts", raw.get("alerts", {}))
     devices = _devices(raw, control, alerts)
@@ -430,6 +437,7 @@ def load_config(path: str | Path) -> Config:
         db_path=db_path,
         keep_days=keep_days,
         mcp=mcp,
+        web=web,
         server=server,
     )
     validate_config(cfg)

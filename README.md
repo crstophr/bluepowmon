@@ -83,10 +83,13 @@ So do one of these when you [upgrade](#upgrading), before you start the new vers
   token = "<token>"
   ```
 
-- Or turn MCP off:
+- Or close the port, by turning off both MCP and the web page that shares it:
 
   ```toml
   [mcp]
+  enabled = false
+
+  [web]
   enabled = false
   ```
 

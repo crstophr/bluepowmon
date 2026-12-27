@@ -66,8 +66,8 @@ write_failed_retry_max_s = 21600
 # Sends that never reach the battery for this long (s) raise an alert and slow to write_failed_retry_s.
 write_undelivered_s = 600
 # Master switch. false = log what would be sent, write nothing.
-# true allows charge control, and also lets MCP change battery and charger settings
-# (see [mcp] and [server]). For chargers only the value here counts.
+# true allows charge control, and also lets MCP and the web page change battery and
+# charger settings (see [mcp], [web] and [server]). For chargers only the value here counts.
 allow_writes = false
 
 [poll]
@@ -98,7 +98,12 @@ urgent_repeat_s = 1800
 # Threshold overrides by alert name, for example: some_alert = 3.0
 
 [mcp]
-# Lets an LLM read this system and change it: see docs/mcp.md. false closes the port.
+# Lets an LLM read this system and change it: see docs/mcp.md.
+enabled = true
+
+[web]
+# The web page of this system, on the same port. The port is closed only if this
+# and [mcp] are both false.
 enabled = true
 
 [server]
@@ -111,8 +116,8 @@ port = 8765
 #   - change options such as the charge band and the alert limits
 #   - if allow_writes = true: change battery and charger settings, including cutting
 #     the battery's output, which switches off everything connected to it
-# The confirmation in chat does not protect against this. It is up to the program
-# that connects, and another program can leave it out.
+# The confirmation in chat or on the page does not protect against this. It is up to
+# the program that connects, and another program can leave it out.
 # Make a token with: openssl rand -hex 32   (at least 16 characters, no spaces)
 # Never forward this port to the internet, not even with a token: the connection is
 # not encrypted. Use a VPN such as Tailscale instead.
