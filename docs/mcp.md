@@ -99,7 +99,7 @@ You do not need to know these to use the server.
 
 These need `allow_writes = true`. For a battery the value in its own `control` section counts, or else the one in `[control]`. For chargers only the one in `[control]` counts.
 
-`allow_writes` is the same switch that allows charge control. If it is already `true`, the settings below can be changed as soon as MCP is on.
+`allow_writes` is the same switch that allows charge control. If it is already `true`, the settings below can be changed as soon as MCP or the web page is on.
 
 The service checks every value, both when it is proposed and when it is applied. Values outside the range are refused.
 
@@ -194,7 +194,7 @@ If you edit the config file so that an override no longer fits, the service igno
 
 ## Change log
 
-`get_changes` lists the changes made through MCP: time, device, setting, old and new value, result, and what was read back. The log is kept for good.
+`get_changes` lists the changes made through MCP or the web page: time, device, setting, old and new value, result, and what was read back. The log is kept for good.
 
 A device change is written to the log before anything is sent, because the change could cut the Pi's power. If the service ended before the result was known, the entry says `started`. At its next start the service changes that to `unverified` and sends a warning, so that you can look in the phone app.
 

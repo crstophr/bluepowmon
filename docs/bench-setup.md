@@ -73,7 +73,7 @@ sudo nano /etc/bluepowmon/config.toml
 
 Set the battery and charger addresses. The file may hold the ntfy topic and the access tokens, so it must be readable only by root and the service user (mode 640 as above). Leave `allow_writes = false`. Find the addresses with `bluetoothctl scan on` while the phone apps are closed.
 
-The service opens port 8765 for MCP, without a password by default. Set `token` under `[server]` now, or `enabled = false` under `[mcp]`. The example file explains both, and [mcp.md](mcp.md) has the details.
+The service opens port 8765 for MCP and the web page, without a password by default. Set `token` under `[server]` now, or `enabled = false` under both `[mcp]` and `[web]`. The example file explains both, and [mcp.md](mcp.md) has the details.
 
 A config error stops the service with exit status 78, and the unit does not restart it. Read the journal for the reason.
 
@@ -116,7 +116,7 @@ Open items, not yet done:
 - Current sign. The battery driver multiplies the library's current by `CURRENT_SIGN` (1). Confirm that charging current reads positive and discharge negative, by watching a snapshot while a charger runs and while a load is on. If the sign is reversed, change the constant and its tests.
 - Charger live fields. The charge current, alternator, solar, charging state and fault fields of the charger are unverified (see `docs/protocols.md`). Check them with the charger connected to a source.
 - Dry run. Run the service with `allow_writes = false` for a day and read the journal for the commands it says it would send.
-- Writes. Only after the checks above, and with the cold rule in mind, set `allow_writes = true` for the supervised part of the 48-hour run. This also allows changes to device settings through MCP, so set a token first.
+- Writes. Only after the checks above, and with the cold rule in mind, set `allow_writes = true` for the supervised part of the 48-hour run. This also allows changes to device settings through MCP and the web page (propose, then apply), so set a token first.
 - MCP. Not yet tried on the Pi or with real devices. Connect a client, compare `get_status` with the phone apps, then change one harmless setting, such as the battery's charge current limit from 210 to 209 A, and change it back.
 
 The acceptance run itself (48 hours, phone app connecting in between, adapter unplugged and replugged, network dropped and restored, and a test charge band set close to the current charge level) is described in the design spec.

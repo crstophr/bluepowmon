@@ -4,7 +4,7 @@ Read on 2026-12-26 from the installed apps: WattCycle 26.1.0 (`WattBleProtocolHa
 
 **Status:** "code" means the app contains it, not that this unit accepts it. "Captured" means the app was seen sending it on 2026-12-26, the device acknowledged it, and the old value was written back. Decoded logs of that session are in the git-ignored `captures/session-20261226/`.
 
-The service can write some of these settings on request through MCP: only captured ones, and often in a narrower range than the app's. [mcp.md](mcp.md#device-settings) lists them. Battery types 1 to 3, the charger's clock and everything marked "code" are not among them.
+With `allow_writes`, the service can write some of these settings on request through MCP or the web page (propose, then apply): only captured ones, and often in a narrower range than the app's. [mcp.md](mcp.md#device-settings) lists them. Battery types 1 to 3, the charger's clock and everything marked "code" are not among them.
 
 ## 1. Battery
 

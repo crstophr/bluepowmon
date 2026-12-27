@@ -6,7 +6,7 @@ Addresses in this document are placeholders: `AA:BB:CC:DD:EE:01` for the battery
 
 ## What the service writes
 
-On its own, the service writes exactly two frames, to the battery: Charge MOS off and Charge MOS on (section 1.4). When a client asks for it through MCP and `allow_writes` is true, it also writes the battery and charger settings listed in [mcp.md](mcp.md#device-settings). Their frames are built as captured from the phone apps. Sending them from the service has been tested with simulated devices only. Every other write in this document (clock set, firmware update, restart, factory reset and so on) is recorded for reference and is not implemented. The complete list of settings, with captured frames, is in [app-commands.md](app-commands.md).
+On its own, the service writes exactly two frames, to the battery: Charge MOS off and Charge MOS on (section 1.4). When asked through MCP or the web page, in two steps (propose, then apply), and `allow_writes` is true, it also writes the battery and charger settings listed in [mcp.md](mcp.md#device-settings). Their frames are built as captured from the phone apps. Sending them from the service has been tested with simulated devices only. Every other write in this document (clock set, firmware update, restart, factory reset and so on) is recorded for reference and is not implemented. The complete list of settings, with captured frames, is in [app-commands.md](app-commands.md).
 
 Three charger registers have been written from the bench Pi with one-off scripts in `spike/`, each echoed and read back: the boost voltage (`0xE008`, 2026-12-25), and for a test on 2026-12-26 the charge current limit (`0xE001`) and the low solar current shutdown (`0xE038`), both put back.
 
@@ -111,7 +111,7 @@ Observed behaviour, from the phone app and from a PC sending the same frames to 
 - After the on frame, it changed back from 4 to 6 immediately.
 - One send is enough. The phone app sends each write twice about 0.4 s apart; the second is not needed.
 - The acknowledgement is the same for on and off, so it does not say which state was applied. The service confirms by reading DP 141 afterwards.
-- The discharge MOS has its own data point, 131. Captured 2026-12-26 (frames in [app-commands.md](app-commands.md)). The service switches it only on request through MCP. Switching it off cuts power to everything on the battery, including the charger and its Bluetooth module.
+- The discharge MOS has its own data point, 131. Captured 2026-12-26 (frames in [app-commands.md](app-commands.md)). The service switches it only on request through MCP or the web page (propose, then apply), and only with `allow_writes`. Switching it off cuts power to everything on the battery, including the charger and its Bluetooth module.
 
 The service never re-sends a command that has been acknowledged.
 
@@ -124,7 +124,7 @@ The app has a Sleep Timeout setting (30 minutes on the unit tested). It is writt
 30 min: 1e 00 01 06 00 38 00 02 00 1e a6 37 0d
 ```
 
-What the timeout does to Bluetooth when the battery is idle is not established. A passive watch of the advertisements was started to find out; no result is recorded here. The service writes this setting only on request through MCP.
+What the timeout does to Bluetooth when the battery is idle is not established. A passive watch of the advertisements was started to find out; no result is recorded here. The service writes this setting only on request through MCP or the web page (propose, then apply), and only with `allow_writes`.
 
 ### 1.5a Full charge (bench, 2026-12-21)
 
@@ -223,7 +223,7 @@ Located from the app's code on 2026-12-26 ([app-commands.md](app-commands.md)): 
 
 ### 2.5 Setting writes
 
-The service writes to the charger only on request through MCP, with function 06, and never sets its clock. The phone app used function 06 (write single register; the device echoes the frame) and one function 16 (`0x10`):
+The service writes to the charger only on request through MCP or the web page (propose, then apply) and only with `allow_writes`, with function 06, and never sets its clock. The phone app used function 06 (write single register; the device echoes the frame) and one function 16 (`0x10`):
 
 | Setting | Register | Frame (device address `0x60`) |
 |---|---|---|
