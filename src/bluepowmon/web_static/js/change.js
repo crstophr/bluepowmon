@@ -6,6 +6,8 @@ import { said } from "./format.js";
 
 export const DEVICE_TIMEOUT_MS = 240000; // the service gives up on a busy or slow device before
 
+const READ_MS = 800; // a proposal is on screen this long before it can be applied
+
 /** What a result means. "started" is only in the log of changes. */
 export const RESULTS = {
   confirmed: "Done. The new value was read back from the device.",
@@ -31,12 +33,36 @@ export function declared(catalogue, target, key) {
  *   ask(target, key, value)  propose this; null takes an option back to the config file
  *   waiting(target, key)     whether the answer to that is awaited
  * and for Sheet: `state`, null or {ask, step, shown, proposal, result, error, unknown}, where
- * step is "proposing", "confirm", "applying", "done" or "failed".
+ * step is "proposing", "confirm", "applying", "done" or "failed"; `watch`, for as long as a
+ * proposal is on screen; and `ready`, the one that has been there for READ_MS. Before that
+ * apply() does nothing: the button can appear where the one before it was, under the
+ * second tap of a double tap.
  */
 export function useChange(after) {
   const [state, setState] = useState(null);
   const latest = useRef(null); // not a render behind, so a double tap does nothing
   const set = (next) => setState(latest.current = next);
+  const seen = useRef({}); // {proposal, at}: on screen since then
+  const [ready, setReady] = useState(null);
+
+  function watch(proposal) {
+    let timer;
+    const frame = requestAnimationFrame(() => {
+      const at = performance.now(); // unlike the time of day, nothing sets it back
+      seen.current = { proposal, at };
+      const check = () => {
+        const left = READ_MS - (performance.now() - at);
+        if (left > 0) timer = setTimeout(check, left);
+        else setReady(proposal);
+      };
+      check();
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      seen.current = {};
+    };
+  }
 
   async function propose(ask, shown) {
     const mine = { ask, shown, step: "proposing" };
@@ -54,9 +80,10 @@ export function useChange(after) {
 
   async function apply() {
     const { step, ...rest } = latest.current;
-    if (step !== "confirm") return;
-    set({ ...rest, step: "applying" });
     const { ask, proposal } = rest;
+    const { proposal: shown, at } = seen.current;
+    if (step !== "confirm" || shown !== proposal || !(performance.now() - at >= READ_MS)) return;
+    set({ ...rest, step: "applying" });
     let next;
     try {
       const result = await request(`/api/changes/${proposal.change_id}/apply`,
@@ -76,7 +103,7 @@ export function useChange(after) {
     return () => removeEventListener("hashchange", close);
   }, []);
   return {
-    state, apply, close,
+    state, apply, close, watch, ready,
     ask: (target, key, value) => latest.current || propose({ target, key, value }, false),
     again: () => propose(latest.current.ask, true),
     waiting: (target, key) => state?.step === "proposing"
@@ -95,7 +122,7 @@ export function Buttons({ label, choices, value, choose }) {
 }
 
 /** The dialog of a change, over everything else. The browser keeps the focus in it. */
-export function Sheet({ change: { state, apply, close, again }, catalogue }) {
+export function Sheet({ change: { state, apply, close, again, watch, ready }, catalogue }) {
   const dialog = useRef(null), heading = useRef(null);
   const [understood, setUnderstood] = useState(null); // the proposal that was ticked
   const { ask: { target, key, value }, step, proposal, result, error, unknown } = state;
@@ -106,6 +133,7 @@ export function Sheet({ change: { state, apply, close, again }, catalogue }) {
     return () => shown.close();
   }, []);
   useEffect(() => heading.current.focus(), [step]); // the button that had it may be gone
+  useEffect(() => (step === "confirm" ? watch(proposal) : undefined), [step, proposal]);
   const busy = step === "applying";
   const end = () => dialog.current.close();
   const closed = ({ target: shown }) => {
@@ -145,8 +173,9 @@ export function Sheet({ change: { state, apply, close, again }, catalogue }) {
         <button type="button" disabled=${busy} onClick=${end}>
           ${step === "confirm" || busy || step === "proposing" ? "Cancel" : "Close"}</button>
         ${(step === "confirm" || busy) && html`
-          <button type="button" class="go" onClick=${apply}
-            disabled=${busy || (proposal.dangerous && understood !== proposal)}>
+          <button type="button" class="go"
+            onClick=${(event) => event.detail > 1 || apply()}
+            disabled=${busy || ready !== proposal || (proposal.dangerous && understood !== proposal)}>
             ${own ? `Write to ${target}` : "Save option"}</button>`}
         ${refused && html`<button type="button" class="go" onClick=${again}>Propose again</button>`}
       </div>
