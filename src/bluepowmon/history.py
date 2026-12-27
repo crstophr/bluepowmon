@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 
@@ -19,6 +19,7 @@ CHARGER_FIELDS: tuple[str, ...] = (
     "battery_voltage", "charge_current", "controller_temp_c", "battery_temp_c",
     "alternator_voltage", "alternator_current", "pv_voltage", "pv_current",
 )
+STOP_CHECK_STEPS = 10_000  # SQLite instructions between two looks at ``stop``
 # the kind is also the name of its detail table
 _FIELDS = {"battery": BATTERY_FIELDS, "charger": CHARGER_FIELDS}
 
@@ -82,7 +83,7 @@ def _sql(kind: str, fields: Sequence[str]) -> str:
 
 def query_history(
     db_path: str, device: str, kind: str, fields: Sequence[str], start: float, end: float,
-    max_points: int = 200,
+    max_points: int = 200, stop: Callable[[], bool] = lambda: False,
 ) -> dict[str, object]:
     """``fields`` of one device between ``start`` and ``end`` (both included).
 
@@ -92,6 +93,9 @@ def query_history(
     A point holds ``ts`` (start of its bucket), ``n`` (readings in it) and
     avg/min/max of each field that has data. Pruned readings survive only as
     hourly summaries, which lack some fields and statistics (None).
+
+    ``stop`` is asked all the time; when it says True, the query ends at once with
+    sqlite3.OperationalError.
     """
     if kind not in _FIELDS:
         raise ValueError(f"unknown device kind {kind!r}; use one of {', '.join(_FIELDS)}")
@@ -110,6 +114,7 @@ def query_history(
     # as_uri() escapes characters such as # and ? that would end the path
     uri = Path(db_path).absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.set_progress_handler(stop, STOP_CHECK_STEPS)
         rows = db.execute(_sql(kind, fields), params).fetchall()
     points = []
     for row in rows:

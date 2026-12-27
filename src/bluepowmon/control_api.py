@@ -12,6 +12,7 @@ import logging
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -313,6 +314,7 @@ class ControlApi:
         self._mono = mono
         self._sleep = sleep
         self._proposals: dict[str, _Proposal] = {}  # by id, oldest first
+        self._history_turn = asyncio.Lock()
         self._config_secrets = _config_secrets(service.file_config)
         # by device name and private setting, as far as known; old ones stay, as old
         # texts can hold them
@@ -470,15 +472,31 @@ class ControlApi:
             _check_number("end_hours_ago", end_hours_ago, 0, MAX_HOURS)
             _check_number("max_points", max_points, 1, MAX_ROWS)
             end = self._wall() - end_hours_ago * 3600
-            found: dict[str, Any] = await asyncio.to_thread(
-                query_history, self._db_path, device, kind, fields,
-                end - hours * 3600, end, int(max_points))
+            found = await self._query_history(
+                device, kind, fields, end - hours * 3600, end, int(max_points))
             points = [
                 {k: {stat: v if v is None else round(v, 3) for stat, v in entry.items()}
                  if isinstance(entry, dict) else entry for k, entry in point.items()}
                 for point in map(_with_time, found["points"])]
             return self._clean({**found, "start": _iso(found["start"]),
                                 "end": _iso(found["end"]), "points": points})
+
+    async def _query_history(self, *query: Any) -> dict[str, Any]:
+        """In a thread, and one at a time: the alerts need the same few threads to look
+        up their server. The query ends when the caller goes away or the service stops,
+        because the process waits for its threads before it ends."""
+        gone = threading.Event()
+        async with self._history_turn:
+            try:
+                return await asyncio.to_thread(
+                    query_history, self._db_path, *query,
+                    stop=lambda: gone.is_set() or self._service.stopping)
+            except sqlite3.OperationalError:
+                if self._service.stopping:
+                    raise ApiError("the service is stopping") from None
+                raise
+            finally:
+                gone.set()
 
     def events(self, hours: float, limit: int) -> list[dict]:
         """Past alerts and notes, newest first."""

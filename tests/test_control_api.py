@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import sqlite3
+import threading
 import time
 from dataclasses import replace
 
@@ -815,6 +816,55 @@ async def test_history(rig):
 async def test_history_out_of_bounds(rig, args):
     with pytest.raises(ApiError):
         await rig.api.history("house", *args)
+
+
+class SlowQuery:
+    """Stands in for query_history: runs until it is told to stop."""
+
+    def __init__(self, monkeypatch):
+        self.began, self.ended = threading.Semaphore(0), threading.Semaphore(0)
+        self.running = self.most = 0
+        monkeypatch.setattr(control_api, "query_history", self)
+
+    def __call__(self, *_query, stop):
+        self.running += 1
+        self.most = max(self.most, self.running)
+        self.began.release()
+        limit = time.monotonic() + 20
+        while not stop() and time.monotonic() < limit:
+            time.sleep(0.005)
+        self.running -= 1
+        if time.monotonic() < limit:
+            self.ended.release()
+        raise sqlite3.OperationalError("interrupted")
+
+
+async def in_thread(semaphore):
+    assert await asyncio.to_thread(semaphore.acquire, timeout=10)
+
+
+async def test_a_history_query_ends_with_its_caller(rig, monkeypatch):
+    query = SlowQuery(monkeypatch)
+    asks = [asyncio.create_task(rig.api.history("house", None, 1, 0, 1)) for _ in range(5)]
+    for ask in asks:
+        await in_thread(query.began)
+        if ask is asks[0]:
+            await asyncio.sleep(0.05)
+            assert query.most == 1  # the alerts need threads too
+        ask.cancel()
+        await in_thread(query.ended)
+        with pytest.raises(asyncio.CancelledError):
+            await ask
+
+
+async def test_a_history_query_ends_when_the_service_stops(rig, monkeypatch):
+    query = SlowQuery(monkeypatch)
+    ask = asyncio.create_task(rig.api.history("house", None, 1, 0, 1))
+    await in_thread(query.began)
+    rig.svc._rt.stop.set()
+    with pytest.raises(ApiError, match="stopping"):
+        await ask
+    assert query.ended.acquire(timeout=10)  # by being told to, not by its own limit
 
 
 async def test_events_and_changes(rig):

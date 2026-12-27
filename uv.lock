@@ -78,6 +78,7 @@ dependencies = [
     { name = "bleak" },
     { name = "httpx" },
     { name = "mcp" },
+    { name = "uvicorn" },
     { name = "wattcycle-ble" },
 ]
 
@@ -93,6 +94,7 @@ requires-dist = [
     { name = "bleak" },
     { name = "httpx" },
     { name = "mcp", specifier = ">=2.4,<3" },
+    { name = "uvicorn", specifier = ">=0.58,<0.59" },
     { name = "wattcycle-ble", git = "https://github.com/qume/wattcycle_ble?rev=624428dab56bf7f927581eb56a866e36333592f7" },
 ]
 

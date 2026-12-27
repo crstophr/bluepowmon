@@ -48,6 +48,18 @@ def test_field_tuples():
     )
 
 
+def test_a_query_can_be_stopped(db):
+    path, s = db
+    for i in range(500):
+        s.add_battery("battery", bat(T0 + i))
+    query = (path, "battery", "battery", BATTERY_FIELDS, T0, T0 + 500)
+    asked = []
+    assert len(query_history(*query, stop=lambda: bool(asked.append(1)))["points"]) == 200
+    assert len(asked) > 2
+    with pytest.raises(sqlite3.OperationalError):
+        query_history(*query, stop=lambda: True)
+
+
 def test_detail_rows_are_bucketed(db):
     path, s = db
     for ts, soc in ((T0, 40), (T0 + 10, 60), (T0 + 60, 70), (T0 + 100, 90)):

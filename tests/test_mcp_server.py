@@ -194,6 +194,89 @@ async def test_guard_token(headers, status):
     assert TOKEN not in response.text
 
 
+LIMIT = mcp_server.MAX_BODY
+
+
+async def post(content, headers=(), token=""):
+    """POST through Guard; the response and the body that the app behind it got."""
+    seen = []
+
+    async def app(scope, receive, send):
+        body, more = b"", True
+        while more:
+            message = await receive()
+            body, more = body + message["body"], message["more_body"]
+        seen.append(body)
+        await inner(scope, receive, send)
+
+    transport = httpx.ASGITransport(app=Guard(app, token, ()))
+    async with httpx.AsyncClient(transport=transport, base_url="http://pi.local") as client:
+        return await client.post("/mcp", content=content, headers=dict(headers)), seen
+
+
+async def in_chunks(data, size=1000):
+    for i in range(0, len(data), size):
+        yield data[i:i + size]
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("size", [0, 1, LIMIT, LIMIT + 1, 5 * LIMIT])
+async def test_body_size_limit(chunked, size):
+    data = bytes(i % 251 for i in range(size))
+    response, seen = await post(in_chunks(data) if chunked else data)
+    assert ("content-length" in response.request.headers) != chunked
+    if size > LIMIT:
+        assert response.status_code == 413 and seen == []
+    else:
+        assert response.status_code == 200 and seen == [data]
+
+
+async def test_declared_length_is_refused_before_anything_is_read():
+    async def receive():
+        raise AssertionError("read")
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "headers": [(b"host", b"localhost"), (b"content-length", b"65537")]}
+    await Guard(inner, "", ())(scope, receive, send)
+    assert sent[0]["status"] == 413
+
+
+async def test_token_is_checked_before_the_size():
+    response, seen = await post(b"x" * (LIMIT + 1), token=TOKEN)
+    assert response.status_code == 401 and seen == []
+
+
+async def test_client_that_leaves_within_its_body_is_dropped():
+    messages = [{"type": "http.request", "body": b"{", "more_body": True},
+                {"type": "http.disconnect"}]
+
+    async def receive():
+        return messages.pop(0)
+
+    async def unwanted(*_args):
+        raise AssertionError("called")
+
+    scope = {"type": "http", "headers": [(b"host", b"localhost")]}
+    await Guard(unwanted, "", ())(scope, receive, unwanted)
+
+
+async def test_endless_chunked_body_is_refused_while_it_grows():
+    api = StubApi()
+    async with running(api) as (url, _, _):
+        reader, writer = await asyncio.open_connection("127.0.0.1", httpx.URL(url).port)
+        writer.write(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
+                     b"Content-Type: application/json\r\n\r\n")
+        for _ in range(LIMIT // 1024 + 1):  # and the end never comes
+            writer.write(b"400\r\n" + b" " * 1024 + b"\r\n")
+        assert b"413" in await asyncio.wait_for(reader.readline(), 5)
+        writer.close()
+    assert api.calls == []
+
+
 async def test_refusals_over_the_wire_are_plain_http():
     api = StubApi()
     async with running(api, token=TOKEN) as (url, _, _), httpx.AsyncClient() as client:
@@ -352,7 +435,8 @@ async def test_texts_explain_every_result():
 
 @pytest.mark.parametrize("tool, phrases", [
     ("get_changes", ['"started" means the outcome is not known', "still running",
-                     "power was cut"]),
+                     "power was cut", "detail", "read back", "what else changed"]),
+    ("get_device_settings", ["whose meaning is not known are left out"]),
     ("get_options", ['"override", "config file" or "default"']),
     ("apply_change", ["third value, given as actual", "also_changed lists other settings"]),
     ("refresh", ["error if the device sent no new reading"]),

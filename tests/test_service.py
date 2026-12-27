@@ -680,12 +680,13 @@ def test_sd_notify_send_error_is_swallowed():
 # --- CLI ---------------------------------------------------------------------
 
 def write_config(tmp_path, extra=""):
+    """MCP is off: these tests must not open a port."""
     path = tmp_path / "config.toml"
     path.write_text(
         f'db_path = "{(tmp_path / "x.db").as_posix()}"\n'
         '[battery]\naddress = "AA:BB:CC:DD:EE:01"\n'
         '[charger]\naddress = "AA:BB:CC:DD:EE:02"\n'
-        '[control]\nallow_writes = true\nmode = "storage"\n' + extra
+        '[control]\nallow_writes = true\nmode = "storage"\n[mcp]\nenabled = false\n' + extra
     )
     return str(path)
 
