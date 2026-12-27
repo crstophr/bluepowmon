@@ -814,15 +814,26 @@ class BatteryMonitor(DeviceMonitor):
         """Judge "charge on" again right before it is sent, by limits that are at most
         LIMITS_BEFORE_ON_S old: someone may have changed them with another app. If they
         cannot be read they are in doubt from now on."""
-        assert self.controller is not None
+        if not self._limits_young() and not await self._refresh_limits():
+            self._doubt_limits()
+        return self._on_allowed()
+
+    def _limits_young(self) -> bool:
+        """Whether the limits were read recently enough to send "charge on" by them."""
         at = self._limits_at
-        certain = at is not None and self._rt.mono() - at <= LIMITS_BEFORE_ON_S
-        if not certain:
-            certain = await self._refresh_limits()
-            if not certain and self._limits_at is not None:
-                self._limits_at = None
+        return at is not None and self._rt.mono() - at <= LIMITS_BEFORE_ON_S
+
+    def _doubt_limits(self) -> None:
+        if self._limits_at is not None:
+            self._limits_at = None
+            if self.controller is not None:
                 self.controller.doubt_limits()
-        return self.controller.may_send_on(self.reading, self.age(self._rt.mono()), certain)
+
+    def _on_allowed(self) -> bool:
+        """The cold rule for the last reading at its present age."""
+        assert self.controller is not None
+        return self.controller.may_send_on(
+            self.reading, self.age(self._rt.mono()), certain=self._limits_at is not None)
 
     def _limits_unread_s(self, mono: float) -> float | None:
         """Seconds for which the limits have not been readable, None if they have been
@@ -973,13 +984,15 @@ class BatteryMonitor(DeviceMonitor):
                 await self._shutdown_command()
 
     async def _shutdown_limits(self) -> None:
-        """The limits are in doubt: then only a cell at the highest possible limit may
-        be charged, so try to read them as often as "charge on"."""
+        """Read limits that are in doubt or too old for "charge on". Without them only a
+        cell at the highest possible limit may be charged, so try as often as "charge
+        on". Takes at most SHUTDOWN_WRITE_ATTEMPTS driver calls and the waits between."""
         for attempt in range(1, SHUTDOWN_WRITE_ATTEMPTS + 1):
             if await self._refresh_limits():
                 return
             if attempt < SHUTDOWN_WRITE_ATTEMPTS:
                 await self._rt.sleep(SHUTDOWN_RETRY_S)
+        self._doubt_limits()
         log.warning("%s shutdown: the cold limits cannot be read", self.name)
 
     async def _shutdown_command(self) -> None:
@@ -993,13 +1006,21 @@ class BatteryMonitor(DeviceMonitor):
         cmd = self.controller.shutdown_command(reading, self.age(self._rt.mono()))
         if cmd is not Command.CHARGE_ON:
             return
-        if self.control.allow_writes:
-            await self._shutdown_charge_on()
-        else:
+        if not self.control.allow_writes:
             log.info("%s shutdown: would send CHARGE_ON (allow_writes = false)", self.name)
+            return
+        # as before an "on" in a poll; limits in doubt have been tried already
+        if self._limits_at is not None and not self._limits_young():
+            await self._shutdown_limits()
+            self._save_limits()
+        await self._shutdown_charge_on()
 
     async def _shutdown_charge_on(self) -> None:
         for attempt in range(1, SHUTDOWN_WRITE_ATTEMPTS + 1):
+            if not self._on_allowed():  # each time: the reading gets older
+                log.warning("%s shutdown: CHARGE_ON not sent: too cold by the limits known "
+                            "now, or these or the temperature are not certain", self.name)
+                return
             try:
                 await self._bounded(self.driver.set_charge_mos(True))
             except Exception as exc:

@@ -2351,3 +2351,72 @@ async def test_shutdown_after_a_restart_reads_the_limits_again(
     assert b.limit_reads == 4 and b.writes == writes
     if failures == 3:
         assert json.loads(store.get_state("limits"))["trip_c"] == limits.trip_c
+
+
+async def stopping_with_old_limits(clock, store, temp, limits, failures=0, allow_writes=True,
+                                   age=7200):
+    """Shut down with Charge MOS off, by limits (0 and 2 C) read ``age`` seconds ago."""
+    b = FakeBattery([bat(55, on=False, temp=temp)])
+    rig = Rig(clock, store, config(allow_writes=allow_writes), b)
+    await rig.svc.poll_once()
+    assert b.limit_reads == 1 and b.writes == []
+    clock.advance(age)
+    b._limits, b._limit_failures = limits, 1 + failures
+    await rig.svc.shutdown()
+    return rig, b
+
+
+@pytest.mark.parametrize(("temp", "limits", "failures", "reads", "writes"), [
+    (3.0, ColdLimits(5.0, 7.0), 0, 2, []),  # the trip was raised since
+    (3.0, ColdLimits(5.0, 7.0), NEVER, 4, []),
+    (9.9, ColdLimits(0.0, 2.0), NEVER, 4, []),
+    (12.0, ColdLimits(5.0, 7.0), NEVER, 4, [True]),
+    (3.0, ColdLimits(0.0, 2.0), 0, 2, [True]),
+    (3.0, ColdLimits(0.0, 2.0), 2, 4, [True]),  # the third try works
+    (3.0, ColdLimits(5.0, 7.0), 2, 4, []),
+])
+async def test_shutdown_reads_old_limits_again_before_on(
+        clock, store, temp, limits, failures, reads, writes):
+    rig, b = await stopping_with_old_limits(clock, store, temp, limits, failures)
+    assert b.limit_reads == reads and b.writes == writes
+    if failures < NEVER:
+        assert json.loads(store.get_state("limits"))["trip_c"] == limits.trip_c
+
+
+async def test_shutdown_with_fresh_limits_reads_them_only_once(clock, store):
+    rig, b = await stopping_with_old_limits(clock, store, 3.0, ColdLimits(0.0, 2.0), age=3600)
+    assert b.limit_reads == 1 and b.writes == [True] and rig.sleeps == []
+
+
+async def test_shutdown_reads_no_limits_when_nothing_is_to_be_sent(clock, store):
+    b = FakeBattery([bat(55, on=True)])
+    rig = Rig(clock, store, config(), b)
+    await rig.svc.poll_once()
+    clock.advance(7200)
+    await rig.svc.shutdown()
+    assert b.limit_reads == 1 and b.writes == []
+
+
+async def test_a_dry_run_shutdown_reads_no_extra_limits_and_sends_nothing(clock, store):
+    rig, b = await stopping_with_old_limits(
+        clock, store, 12.0, ColdLimits(0.0, 2.0), allow_writes=False)
+    assert b.limit_reads == 1 and b.writes == []
+
+
+@pytest.mark.parametrize(("slow", "writes"), [("limits", []), ("write", [True])])
+async def test_shutdown_sends_nothing_by_a_reading_that_got_too_old(
+        clock, store, slow, writes):
+    b = FakeBattery([bat(55, on=False)], write_error=DriverError("no ack"))
+    rig = Rig(clock, store, config(), b)
+    await rig.svc.poll_once()
+    clock.advance(7200)
+    name = {"limits": "read_cold_limits", "write": "set_charge_mos"}[slow]
+    real = getattr(b, name)
+
+    async def takes_long(*a):
+        clock.advance(301)
+        return await real(*a)
+
+    setattr(b, name, takes_long)
+    await rig.svc.shutdown()
+    assert b.writes == writes  # no second try
