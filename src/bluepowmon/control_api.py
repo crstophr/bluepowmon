@@ -1,6 +1,736 @@
-"""What a client may ask of the running service, independent of the protocol."""
+"""What a client may ask of the running service, independent of the protocol.
+
+Reading, and changes in two steps: ``propose`` checks a change and writes nothing,
+``apply`` carries it out once. Every result and every ApiError passes ``_clean``, since
+clients may hand them to an LLM provider: no addresses, serial numbers, URLs or tokens.
+"""
 from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import re
+import secrets
+import sqlite3
+import time
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Any
+from urllib.parse import urlsplit
+
+from bluepowmon.alerts import AlertEvent, Tier
+from bluepowmon.config import Config, ControlConfig
+from bluepowmon.controller import Decision
+from bluepowmon.drivers import BatteryDriver, DriverError, WriteRejected
+from bluepowmon.history import query_history
+from bluepowmon.monitor import (
+    OP_SETTLE_S,
+    BatteryMonitor,
+    ChargerMonitor,
+    DeviceBusy,
+    DeviceMonitor,
+    OperationTimeout,
+)
+from bluepowmon.options import (
+    ALERT_PREFIX,
+    CHARGING,
+    device_settings,
+    option_values,
+    service_settings,
+)
+from bluepowmon.service import SERVICE, Service
+from bluepowmon.settings import Setting, Value, same
+from bluepowmon.store import Store
+
+log = logging.getLogger(__name__)
+
+PROPOSAL_S = 600  # how long a proposal can be applied
+MAX_PROPOSALS = 20
+READING_MAX_AGE_S = 180  # an older reading does not count as the present state
+MAX_HOURS = 10 * 366 * 24
+MAX_ROWS = 500
+DEFAULT_FIELDS = {
+    "battery": ("soc", "voltage", "current", "cell_temp_c"),
+    "charger": ("battery_voltage", "charge_current", "alternator_voltage", "pv_voltage"),
+}
+NEXT_STEP = (
+    "Nothing has been changed yet. Show the user the old value, the new value and any warnings, "
+    "and call apply_change only after they explicitly say yes.")
+_NO_DATABASE = "the database cannot be used at the moment; see the service log"
+_NO_WRITES = ("{}: changes are not allowed, because allow_writes is false; only the owner can "
+              "set it, in the config file")
 
 
 class ApiError(Exception):
     """A request that cannot be carried out. The message is meant for the client."""
+
+
+# --- private data -------------------------------------------------------------
+
+_REMOVED = "[removed]"
+_SECRET_MIN = 4  # shorter ones would also match ordinary text
+_PRIVATE_MIN = 6  # likewise for pieces of a private block
+_PATH_SECRET_MIN = 16  # part of a URL's path that is a key by itself
+_ALWAYS_PRIVATE = (
+    r"\b[a-z][a-z0-9+.-]*://\S+",
+    # six or more pairs of hex digits: a Bluetooth address, also as in a BlueZ path
+    r"(?<![0-9a-f])[0-9a-f]{2}([:_-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4,}(?![0-9a-f])",
+    r"(?<![0-9a-z])[0-9a-f]{12}(?![0-9a-z])",
+)
+
+
+def _hex_pattern(digits: str) -> str:
+    """These hex digits in pairs, with or without a separator between them."""
+    return "[^0-9a-z]?".join(digits[i:i + 2] for i in range(0, len(digits), 2))
+
+
+def _config_patterns(cfg: Config) -> list[str]:
+    """Matches the addresses, URLs and tokens of the config file."""
+    literals = [cfg.notify.ntfy_token, cfg.mcp.token]
+    patterns = []
+    for device in cfg.devices:
+        address = device.config.address.strip()
+        literals.append(address)
+        digits = re.sub(r"[:_-]", "", address)
+        if re.fullmatch(r"[0-9A-Fa-f]{12}", digits):
+            patterns.append(_hex_pattern(digits))
+    for url in (cfg.notify.ntfy_url, cfg.notify.deadman_url):
+        parts = urlsplit(url)
+        literals += [url, url.partition("://")[2], parts.netloc, parts.path, parts.query,
+                     parts.password or ""]
+        if "." in (parts.hostname or ""):
+            literals.append(parts.hostname or "")
+        literals += [p for p in parts.path.split("/") if len(p) >= _PATH_SECRET_MIN]
+    literals = [text for text in literals if len(text) >= _SECRET_MIN]
+    return patterns + [re.escape(text) for text in sorted(literals, key=len, reverse=True)]
+
+
+def _private_patterns(blocks: Iterable[bytes]) -> list[str]:
+    """Matches what a device's private settings hold, as text and as hex."""
+    patterns = []
+    for block in blocks:
+        for piece in re.split(rb"\x00+", block):
+            piece = piece.strip()
+            if len(piece) < _PRIVATE_MIN:
+                continue
+            patterns.append(_hex_pattern(piece.hex()))
+            if piece.isascii():
+                patterns.append(re.escape(piece.decode("ascii")))
+    return patterns
+
+
+# --- small helpers ------------------------------------------------------------
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _with_time(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A row with its ``ts`` as a readable ``time``."""
+    return {"time": _iso(row["ts"]), **{k: v for k, v in row.items() if k != "ts"}}
+
+
+def _check_number(name: str, value: object, lo: float, hi: float) -> None:
+    # comparisons with NaN are false
+    if (not isinstance(value, (int, float)) or isinstance(value, bool)
+            or not lo <= value <= hi):
+        raise ApiError(f"{name}: must be a number from {lo:g} to {hi:g}")
+
+
+def _shown(setting: Setting, value: Value | None) -> str | None:
+    return None if value is None else setting.show(value)
+
+
+def _unchanged(a: Value | None, b: Value | None) -> bool:
+    """Unlike same(), two unknown values count as equal."""
+    return (a is None and b is None) or same(a, b)
+
+
+def _find(settings: Iterable[Setting], key: str) -> Setting | None:
+    return next((s for s in settings if s.key == key), None)
+
+
+def _reason(d: Decision, m: BatteryMonitor) -> str:
+    """The controller's decision in words."""
+    if d.wanted_on is None:
+        return "no recent reading, so nothing is decided"
+    if not d.wanted_on:
+        why = (f"storage mode: charging stops at {m.control.high_soc}% and starts again at "
+               f"{m.control.low_soc}%")
+        if m.charging == "off":
+            why = "charging is switched off by the option charging"
+    elif d.guard_active:
+        why = "a load is discharging the battery, so charging is allowed"
+    elif m.charging == "on":
+        why = "charging is switched on by the option charging"
+    elif d.calibrating:
+        why = "a calibration charge to 100% is running"
+    elif m.mode.value == "travel":
+        why = "travel mode: charging is always allowed"
+    else:
+        why = f"storage mode: charging is allowed up to {m.control.high_soc}%"
+    if d.cold_blocked:
+        why += ("; held back because the cells are too cold, or their temperature or limit "
+                "is not known")
+    if d.self_protecting:
+        why += "; the battery itself refuses to charge, see its protections"
+    if d.write_failed:
+        why += "; the battery does not follow the command"
+    if d.write_undelivered:
+        why += "; commands do not reach the battery"
+    if not m.allow_writes:
+        why += "; nothing is sent, because allow_writes is false"
+    return why
+
+
+@dataclass(frozen=True)
+class _Proposal:
+    target: str
+    setting: Setting
+    value: Value | None  # None removes the override of an option
+    old: Value | None
+    new: Value
+    option: bool
+    expires: float  # monotonic
+
+
+@dataclass(frozen=True)
+class _Present:
+    """The state of a device, from one driver call."""
+
+    raw: dict[int, bytes]  # empty for a live setting
+    values: dict[str, Value]
+
+
+@dataclass
+class _Attempt:
+    """How far applying a proposal to a device has come."""
+
+    record: int
+    before: _Present | None = None
+    after: _Present | None = None
+    sent: bool = False  # the write has begun
+    rejected: bool = False
+    flag_before: bool | None = None  # discharge_off_requested, if this has set it
+    notes: list[str] = field(default_factory=list)
+
+
+class ControlApi:
+    """Used from the event loop only. Raises ApiError for whatever the client can
+    understand; anything else is a fault in this program."""
+
+    def __init__(
+        self, service: Service, store: Store, db_path: str,
+        wall: Callable[[], float] = time.time,
+        mono: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._service = service
+        self._store = store
+        self._db_path = db_path
+        self._wall = wall
+        self._mono = mono
+        self._sleep = sleep
+        self._proposals: dict[str, _Proposal] = {}  # by id, oldest first
+        self._config_secrets = _config_patterns(service.file_config)
+        self._device_secrets: dict[str, list[str]] = {}  # by device name, once known
+
+    # --- what leaves ------------------------------------------------------------
+
+    def _learn_private(self, name: str, raw: Mapping[int, bytes]) -> None:
+        """Remember a device's serial number and the like, to recognise it in texts."""
+        private = self._service.devices[name].driver.private_settings
+        patterns = _private_patterns(raw[key] for key in private & raw.keys())
+        if patterns:
+            self._device_secrets[name] = patterns
+
+    def _secrets(self) -> re.Pattern[str]:
+        for name, m in self._service.devices.items():
+            if m.driver.private_settings and name not in self._device_secrets:
+                try:
+                    self._learn_private(name, self._stored_settings(name))
+                except Exception:
+                    log.warning("%s: private settings not read from the database", name,
+                                exc_info=True)
+        patterns = [*_ALWAYS_PRIVATE, *self._config_secrets,
+                    *(p for found in self._device_secrets.values() for p in found)]
+        return re.compile("|".join(patterns), re.IGNORECASE)
+
+    def _clean(self, value: Any) -> Any:
+        """``value`` without private data in any of its strings."""
+        private = self._secrets()
+
+        def clean(item: Any) -> Any:
+            if isinstance(item, str):
+                return private.sub(_REMOVED, item)
+            if isinstance(item, dict):
+                return {clean(key): clean(v) for key, v in item.items()}
+            if isinstance(item, (list, tuple)):
+                return [clean(v) for v in item]
+            return item
+
+        return clean(value)
+
+    @contextlib.contextmanager
+    def _errors(self) -> Iterator[None]:
+        """Turns what a client can understand into an ApiError without private data."""
+        try:
+            yield
+        except sqlite3.Error:
+            log.warning("control API: database error", exc_info=True)
+            text = _NO_DATABASE
+        except (ApiError, ValueError, DeviceBusy, DriverError, OperationTimeout) as exc:
+            text = str(exc)
+        else:
+            return
+        raise ApiError(self._clean(text)) from None
+
+    # --- lookups ------------------------------------------------------------------
+
+    def _monitor(self, name: str) -> DeviceMonitor:
+        monitor = self._service.devices.get(name)
+        if monitor is None:
+            raise ApiError(f"no enabled device is called {name!r}; "
+                           f"the devices are {', '.join(self._service.devices)}")
+        return monitor
+
+    def _stored_settings(self, name: str) -> dict[int, bytes]:
+        return {address: bytes.fromhex(raw)
+                for address, raw in self._store.latest_settings(name).items()}
+
+    def _recent_reading(self, m: DeviceMonitor) -> Any:
+        age = m.age(self._mono())
+        return m.reading if age is not None and age <= READING_MAX_AGE_S else None
+
+    async def _on_device(self, work: Any) -> Any:
+        """Run a coroutine that uses a device to its end, even if the caller goes away."""
+        return await asyncio.shield(self._service.run_operation(work))
+
+    # --- reading --------------------------------------------------------------------
+
+    def status(self) -> dict:
+        """The latest state of every device; reads nothing from them."""
+        with self._errors():
+            return self._clean({
+                "time": _iso(self._wall()),
+                "devices": {name: self._device_status(self._monitor(name), state)
+                            for name, state in self._service.snapshot().items()}})
+
+    def _device_status(self, m: DeviceMonitor, state: dict[str, Any]) -> dict[str, Any]:
+        reading = state["reading"]
+        if reading is not None:
+            # the details and registers are raw or repeat what the other fields say
+            reading = _with_time({k: v for k, v in asdict(reading).items()
+                                  if k not in ("details", "registers")})
+        age = state["age_s"]
+        out = {
+            "kind": state["kind"], "reading": reading,
+            "age_s": None if age is None else round(age, 1),
+            "last_poll_ok": state["last_poll_ok"], "allow_writes": state["allow_writes"],
+            "alerts": state["alerts"]}
+        if isinstance(m, ChargerMonitor):
+            out["charges_battery"] = m.device.battery or None
+        if isinstance(m, BatteryMonitor):
+            decision, limits = state["decision"], state["limits"]
+            if decision is not None:
+                decision = {**asdict(decision), "command": decision.command.name.lower(),
+                            "reason": _reason(decision, m)}
+            out |= {"mode": state["mode"], "charging": state["charging"], "decision": decision,
+                    "cold_limits": None if limits is None else asdict(limits)}
+        return out
+
+    async def refresh(self, device: str) -> dict:
+        """Poll a device now, then the status."""
+        with self._errors():
+            if not await self._monitor(device).request_poll():
+                raise ApiError(f"{device} gave no new reading; the status has the last one "
+                               "and its age")
+            return self.status()
+
+    async def history(self, device: str, fields: list[str] | None, hours: float,
+                      end_hours_ago: float, max_points: int) -> dict:
+        with self._errors():
+            kind = self._monitor(device).kind
+            _check_number("hours", hours, 0, MAX_HOURS)
+            _check_number("end_hours_ago", end_hours_ago, 0, MAX_HOURS)
+            _check_number("max_points", max_points, 1, MAX_ROWS)
+            end = self._wall() - end_hours_ago * 3600
+            found: dict[str, Any] = await asyncio.to_thread(
+                query_history, self._db_path, device, kind, fields or DEFAULT_FIELDS[kind],
+                end - hours * 3600, end, int(max_points))
+            points = [
+                {k: {stat: v if v is None else round(v, 3) for stat, v in entry.items()}
+                 if isinstance(entry, dict) else entry for k, entry in point.items()}
+                for point in map(_with_time, found["points"])]
+            return self._clean({**found, "start": _iso(found["start"]),
+                                "end": _iso(found["end"]), "points": points})
+
+    def events(self, hours: float, limit: int) -> list[dict]:
+        """Past alerts and notes, newest first."""
+        with self._errors():
+            _check_number("hours", hours, 0, MAX_HOURS)
+            if hours == 0:
+                raise ApiError("hours: must be above 0")
+            _check_number("limit", limit, 1, MAX_ROWS)
+            rows = self._store.events(self._wall() - hours * 3600, int(limit))
+            return self._clean([_with_time(row) for row in rows])
+
+    def changes(self, limit: int) -> list[dict]:
+        """The log of changes, newest first."""
+        with self._errors():
+            _check_number("limit", limit, 1, MAX_ROWS)
+            return self._clean([_with_time(row) for row in self._store.changes(int(limit))])
+
+    async def device_settings(self, device: str, live: bool) -> dict:
+        """From the last daily copy, or read now. A read on request is not stored: the
+        daily check compares with the last copy and must still find what has changed."""
+        with self._errors():
+            m = self._monitor(device)
+            if live:
+                raw, reading = await self._on_device(self._read_all(m))
+                as_of: float | None = self._wall()
+                self._learn_private(device, raw)
+            else:
+                as_of = self._store.settings_time(device)
+                raw, reading = self._stored_settings(device), self._recent_reading(m)
+            values = m.driver.setting_values(raw, reading)
+            public = {k: v for k, v in raw.items() if k not in m.driver.private_settings}
+            return self._clean({
+                "device": device, "source": "read now" if live else "daily copy",
+                "as_of": _iso(as_of), "allow_writes": m.allow_writes,
+                "writable": [{**s.describe(), "value": values.get(s.key)}
+                             for s in m.driver.settings],
+                "decoded": [{"name": name, "value": value}
+                            for name, value in m.driver.describe_settings(public)]})
+
+    async def _read_all(self, m: DeviceMonitor) -> tuple[dict[int, bytes], Any]:
+        async with m.operation():
+            raw = await m.call(m.driver.read_settings())
+            if any(s.live for s in m.driver.settings):
+                return raw, await m.call(m.driver.read())  # type: ignore[attr-defined]
+        return raw, self._recent_reading(m)
+
+    # --- options ----------------------------------------------------------------------
+
+    def _option_table(self, target: str) -> list[dict[str, Any]]:
+        """Every option of a target: its Setting and where its value comes from."""
+        cfg = self._service.file_config
+        overrides = self._service.option_overrides().get(target, {})
+        set_in_file: set[str] = set()
+        if target == SERVICE:
+            settings = service_settings()
+            present = option_values(self._service.config)
+            file, default = option_values(cfg), option_values(Config(devices=()))
+        else:
+            m = self._monitor(target)
+            controllable = isinstance(m.driver, BatteryDriver) and m.driver.controls_charge
+            settings = device_settings(m.device, controllable)
+            in_file = next(d for d in cfg.devices if d.name == target)
+            set_in_file = {ALERT_PREFIX + name for name in in_file.alerts}
+            charging = str(overrides.get(CHARGING, "auto"))
+            present, file, default = (
+                option_values(device, state, controllable, alert_defaults=m.driver.alert_defaults)
+                for device, state in (
+                    (m.device, charging), (in_file, "auto"),
+                    (replace(in_file, control=ControlConfig(), alerts={}), "auto")))
+        table = []
+        for s in settings:
+            source = "default"
+            if s.key in overrides:
+                source = "override"
+            elif s.key in set_in_file or not same(file[s.key], default[s.key]):
+                source = "config file"
+            table.append({"setting": s, "value": present[s.key], "file": file[s.key],
+                          "default": default[s.key], "source": source})
+        return table
+
+    def options(self) -> dict:
+        """The service options by target."""
+        with self._errors():
+            return self._clean({
+                target: [
+                    {**o["setting"].describe(), "value": o["value"], "default": o["default"],
+                     "source": o["source"],
+                     **({"without_override": o["file"]} if o["source"] == "override" else {})}
+                    for o in self._option_table(target)]
+                for target in (SERVICE, *self._service.devices)})
+
+    def _option(self, target: str, key: str) -> dict[str, Any]:
+        for option in self._option_table(target):
+            if option["setting"].key == key:
+                return option
+        where = "get_options" if target == SERVICE else "get_device_settings and get_options"
+        raise ApiError(f"{target} has no setting or option {key!r}; see {where}")
+
+    # --- proposing ----------------------------------------------------------------------
+
+    async def propose(self, target: str, key: str, value: Value | None) -> dict:
+        """Check a change and keep it for ``apply``. Changes nothing."""
+        with self._errors():
+            if target == SERVICE:
+                return self._propose_option(target, key, value)
+            m = self._monitor(target)
+            setting = _find(m.driver.settings, key)
+            if setting is None:
+                return self._propose_option(target, key, value)
+            if not m.allow_writes:
+                raise ApiError(_NO_WRITES.format(target))
+            if value is None:
+                raise ApiError(f"{key}: null is only for options; a setting of the device "
+                               "needs a value")
+            new = setting.parse(value)
+            present = await self._on_device(self._read_for(m, setting))
+            old = present.values.get(key)
+            if same(old, new):
+                raise ApiError(f"{key} is already {setting.show(old)}")
+            m.driver.check_setting(key, new, present.values)
+            warnings = [setting.warning] if setting.warning else []
+            if old is None:
+                warnings.append("The present value is not known.")
+            return self._keep(_Proposal(target, setting, new, old, new, False, self._expiry()),
+                              warnings)
+
+    def _propose_option(self, target: str, key: str, value: Value | None) -> dict:
+        option = self._option(target, key)
+        setting, old = option["setting"], option["value"]
+        if value is None:
+            if option["source"] != "override":
+                raise ApiError(f"{key}: there is no override to remove")
+            new = option["file"]
+        else:
+            value = new = setting.parse(value)
+            if same(old, new):
+                raise ApiError(f"{key} is already {setting.show(old)}")
+        self._service.set_option(target, key, value, check_only=True)
+        return self._keep(_Proposal(target, setting, value, old, new, True, self._expiry()),
+                          [setting.warning] if setting.warning else [])
+
+    def _expiry(self) -> float:
+        return self._mono() + PROPOSAL_S
+
+    def _keep(self, p: _Proposal, warnings: list[str]) -> dict:
+        change_id = secrets.token_hex(8)
+        self._proposals[change_id] = p
+        while len(self._proposals) > MAX_PROPOSALS:
+            del self._proposals[next(iter(self._proposals))]
+        return self._clean({
+            "change_id": change_id, "target": p.target, "key": p.setting.key,
+            "title": p.setting.title, "old": _shown(p.setting, p.old),
+            "new": p.setting.show(p.new), "warnings": warnings,
+            "expires_at": _iso(self._wall() + PROPOSAL_S), "next_step": NEXT_STEP})
+
+    # --- applying -------------------------------------------------------------------------
+
+    async def apply(self, change_id: str) -> dict:
+        """Carry out a proposal. Its id is used up, whatever comes of it."""
+        with self._errors():
+            p = self._proposals.pop(change_id, None)  # before anything is awaited
+            if p is None:
+                raise ApiError("unknown or already used change_id; make a new proposal")
+            if self._mono() >= p.expires:
+                raise ApiError("this proposal has expired; make a new one")
+            if p.option:
+                return self._clean(self._apply_option(p))
+            return self._clean(await self._on_device(self._apply_setting(p)))
+
+    def _apply_option(self, p: _Proposal) -> dict[str, Any]:
+        key, setting = p.setting.key, p.setting
+        present = self._option(p.target, key)["value"]
+        if not same(present, p.old):
+            raise ApiError(f"{key} is now {setting.show(present)}, no longer "
+                           f"{setting.show(p.old)} as in the proposal; nothing was changed, "
+                           "make a new proposal")
+        self._service.set_option(p.target, key, p.value)
+        notes = ["the override was removed"] if p.value is None else []
+        with self._noting(notes, "the change was not added to the log of changes"):
+            self._store.add_change(self._wall(), p.target, key, setting.show(p.old),
+                                   setting.show(p.new), "applied", "; ".join(notes))
+        self._announce(p, "applied", p.old, None, [], notes)
+        return self._result(p, "applied", p.old, self._option(p.target, key)["value"], [], notes)
+
+    async def _apply_setting(self, p: _Proposal) -> dict[str, Any]:
+        """Tracked by the service, so this runs to its end. Once the attempt is
+        recorded, every way out goes through _finish."""
+        m = self._monitor(p.target)
+        attempt: _Attempt | None = None
+        try:
+            async with m.operation():
+                attempt = _Attempt(self._start_record(p))
+                await self._write(m, p, attempt)
+        except Exception as exc:
+            if attempt is None:
+                raise  # the device was not free, or there is no record: nothing was sent
+            if not isinstance(exc, (DriverError, OperationTimeout)):
+                log.exception("control API: applying %s to %s failed", p.setting.key, p.target)
+            attempt.notes.append(str(exc) or repr(exc))
+        # No await from here on, so no poll comes between
+        result = self._finish(m, p, attempt)
+        if isinstance(m, BatteryMonitor) and attempt.flag_before is not None and (
+                result["result"] in ("refused", "not_changed")
+                or (attempt.rejected and result["result"] != "confirmed")):
+            m.discharge_off_requested = attempt.flag_before  # it was not switched off
+        m.wake.set()
+        return result
+
+    def _start_record(self, p: _Proposal) -> int:
+        """Durable, because the write can cut the Pi's own power."""
+        try:
+            return self._store.add_change(
+                self._wall(), p.target, p.setting.key, p.setting.show(p.old),
+                p.setting.show(p.new), "started", "")
+        except Exception as exc:
+            log.warning("control API: change not recorded", exc_info=True)
+            raise ApiError("the change could not be recorded in the database, so nothing "
+                           "was sent; see the service log") from exc
+
+    async def _read_for(self, m: DeviceMonitor, setting: Setting) -> _Present:
+        async with m.operation():
+            return await self._read_present(m, setting)
+
+    async def _read_present(self, m: DeviceMonitor, setting: Setting) -> _Present:
+        """Present values by one driver call, within operation()."""
+        if setting.live:
+            raw: dict[int, bytes] = {}
+            reading = await m.call(m.driver.read())  # type: ignore[attr-defined]
+        else:
+            raw = await m.call(m.driver.read_settings())
+            self._learn_private(m.name, raw)
+            reading = self._recent_reading(m)
+        return _Present(raw, m.driver.setting_values(raw, reading))
+
+    async def _write(self, m: DeviceMonitor, p: _Proposal, attempt: _Attempt) -> None:
+        """Read, check, write once, read back. An exception before attempt.sent means
+        that nothing was sent."""
+        key, setting = p.setting.key, p.setting
+        attempt.before = await self._read_present(m, setting)
+        old = attempt.before.values.get(key)
+        if not _unchanged(old, p.old):
+            attempt.notes.append(f"the value is now {setting.show(old)}, no longer "
+                                 f"{setting.show(p.old)} as in the proposal; make a new one")
+            return
+        try:
+            new = setting.parse(p.new)
+            m.driver.check_setting(key, new, attempt.before.values)
+        except ValueError as exc:
+            attempt.notes.append(str(exc))
+            return
+        if self._service.stopping:
+            attempt.notes.append("the service is stopping")
+            return
+        if not m.allow_writes:
+            attempt.notes.append(_NO_WRITES.format(p.target))
+            return
+
+        async def write() -> None:
+            attempt.sent = True  # not before: call() may refuse to start this
+            await m.driver.write_setting(key, new)
+
+        if isinstance(m, BatteryMonitor):
+            if key == "charge_low_temp":
+                m.forget_cold_limits()
+            if key == "discharge" and new is False:
+                attempt.flag_before = m.discharge_off_requested
+                m.discharge_off_requested = True
+        try:
+            await m.call(write())
+        except Exception as exc:  # never sent again: the read-back shows what it did
+            if not attempt.sent:
+                raise
+            attempt.rejected = isinstance(exc, WriteRejected)
+            if not isinstance(exc, DriverError):
+                log.exception("control API: writing %s to %s failed", key, p.target)
+            attempt.notes.append(
+                f"the device {'refused the write' if attempt.rejected else 'did not confirm it'}"
+                f": {exc}")
+        await self._sleep(OP_SETTLE_S)
+        attempt.after = await self._read_present(m, setting)
+
+    def _finish(self, m: DeviceMonitor, p: _Proposal, attempt: _Attempt) -> dict[str, Any]:
+        """Judge, record and announce. A failure here is noted, never raised."""
+        key, notes = p.setting.key, attempt.notes
+        before, after = attempt.before, attempt.after
+        old = p.old if before is None else before.values.get(key)
+        actual, moved = old if before is not None else None, []
+        if not attempt.sent:
+            result = "refused"
+            notes.insert(0, "nothing was sent")
+        else:
+            actual = None if after is None else after.values.get(key)
+            if actual is None:
+                result = "unverified"
+                notes.append("the value could not be read back" if after is None else
+                             "the value read back is not known; it may be partly changed")
+            else:
+                result = "confirmed" if same(actual, p.new) else "not_changed"
+        if before is not None and after is not None:
+            with self._noting(notes, "other settings could not be compared"):
+                moved = self._moved(m, p.setting, before, after)
+        if after is not None and after.raw:
+            with self._noting(notes, "the settings read back were not stored"):
+                self._store.add_settings(
+                    self._wall(), m.name, {k: raw.hex() for k, raw in after.raw.items()})
+        with self._noting(notes, "the outcome was not added to the log of changes"):
+            self._store.finish_change(attempt.record, p.setting.show(old), result,
+                                      self._clean("; ".join(notes)))
+        if attempt.sent:
+            self._announce(p, result, old, actual, moved, notes)
+        return self._result(p, result, old, actual, moved, notes)
+
+    @staticmethod
+    def _moved(m: DeviceMonitor, setting: Setting, before: _Present,
+               after: _Present) -> list[dict[str, Any]]:
+        """Other settings that differ. Decoded without a reading, because what comes
+        from one is measured, except for the settings declared as live."""
+        live = {s.key for s in m.driver.settings if s.live} if setting.live else set()
+        old, new = ({**m.driver.setting_values(state.raw, None),
+                     **{k: v for k, v in state.values.items() if k in live}}
+                    for state in (before, after))
+        same_blocks = before.raw.keys() == after.raw.keys()
+        moved = []
+        for key in dict.fromkeys((*old, *new)):
+            a, b = old.get(key), new.get(key)
+            if key == setting.key or _unchanged(a, b):
+                continue
+            if (a is None or b is None) and not same_blocks:
+                continue  # not read, which is no change
+            declared = _find(m.driver.settings, key) or Setting(
+                key=key, title=key.replace("_", " "), kind="number")
+            moved.append({"key": key, "title": declared.title,
+                          "old": _shown(declared, a), "new": _shown(declared, b)})
+        return moved
+
+    @staticmethod
+    def _result(p: _Proposal, result: str, old: Value | None, actual: Value | None,
+                moved: list[dict[str, Any]], notes: list[str]) -> dict[str, Any]:
+        return {"target": p.target, "key": p.setting.key, "title": p.setting.title,
+                "result": result, "old": _shown(p.setting, old), "new": p.setting.show(p.new),
+                "actual": _shown(p.setting, actual), "also_changed": moved,
+                "detail": "; ".join(notes)}
+
+    @contextlib.contextmanager
+    def _noting(self, notes: list[str], failure: str) -> Iterator[None]:
+        """For what follows a change: a failure must not hide the result."""
+        try:
+            yield
+        except Exception:
+            log.warning("control API: %s", failure, exc_info=True)
+            notes.append(failure)
+
+    def _announce(self, p: _Proposal, result: str, old: Value | None, actual: Value | None,
+                  moved: list[dict[str, Any]], notes: list[str]) -> None:
+        show = p.setting.show
+        change = f"{p.target}: {p.setting.title}: {show(old)} -> {show(p.new)}"
+        outcome = {
+            "not_changed": f" was sent but did not take effect; it is {show(actual)}",
+            "unverified": " was sent, but it is not known whether it took effect",
+        }.get(result, "")
+        also = "".join(f"; {c['title']}: {c['old'] or 'unknown'} -> {c['new'] or 'unknown'}"
+                       for c in moved)
+        with self._noting(notes, "the change was not announced"):
+            self._service.post(AlertEvent(
+                wall=self._wall(), key="setting_changed", tier=Tier.WARNING, kind="note",
+                message=self._clean(f"Changed on request: {change}{outcome}{also}"),
+                device="" if p.target == SERVICE else p.target))

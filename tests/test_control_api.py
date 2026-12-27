@@ -1,0 +1,920 @@
+"""The control API with fake devices and a real Service: what a client may read, and
+that a change is made once, checked, recorded and announced."""
+import asyncio
+import json
+import sqlite3
+from dataclasses import replace
+
+import pytest
+from test_service import WALL0, Clock, Recorder, bat, chg
+
+from bluepowmon import control_api
+from bluepowmon.config import Config, ControlConfig, Device, McpConfig, NotifyConfig
+from bluepowmon.control_api import ApiError, ControlApi
+from bluepowmon.drivers import DeviceConfig, DriverError, WriteRejected
+from bluepowmon.drivers.fake import FakeBattery, FakeCharger
+from bluepowmon.notify import Dispatcher
+from bluepowmon.options import CHARGING
+from bluepowmon.service import Service
+from bluepowmon.store import Store
+
+ADDRESS = "AA:BB:CC:DD:EE:0"  # + one digit per device
+OTHER_MAC = "12:34:56:78:9A:BC"
+SERIAL = "SERIAL-0000-TEST"
+NTFY = "https://ntfy.example/private-topic"
+DEADMAN = "https://ping.example/check/0000-1111-2222-3333"
+NTFY_TOKEN, MCP_TOKEN = "ntfy-token-for-tests", "mcp-token-for-tests"
+RAW_FRAME = "1e00010300deadbeef"
+SECRETS = (ADDRESS, ADDRESS.replace(":", ""), ADDRESS.replace(":", "_"), OTHER_MAC, SERIAL,
+           SERIAL.encode().hex(), "ntfy.example", "private-topic", "ping.example",
+           "0000-1111-2222-3333", "elsewhere.example", NTFY_TOKEN, MCP_TOKEN, RAW_FRAME)
+LEAK = " ".join((ADDRESS + "1", "dev_" + (ADDRESS + "2").replace(":", "_"),
+                 (ADDRESS + "1").replace(":", "").lower(), OTHER_MAC, SERIAL,
+                 SERIAL.encode().hex(), SERIAL.encode().hex(" "), NTFY, DEADMAN + "/fail",
+                 "https://elsewhere.example/x", NTFY_TOKEN, MCP_TOKEN))
+
+
+def put(raw, block, offset, word):
+    data = bytearray(raw[block])
+    data[offset:offset + 2] = word.to_bytes(2, "big")
+    raw[block] = bytes(data)
+
+
+def battery_raw(limit=14.6):
+    raw = {1: bytes(48), 30: b"\x00\x01", 50: bytes(43), 70: bytes(80),
+           146: b"FW-1\x00\x00" + SERIAL.encode() + b"\x00"}
+    for n, (trip, recover) in enumerate(((55, 50), (0, 5), (60, 55), (-20, -15))):
+        put(raw, 1, 12 * n, trip * 10 + 2730)
+        put(raw, 1, 12 * n + 6, recover * 10 + 2730)
+    put(raw, 50, 31, 30)
+    for offset, word in ((0, 3650), (6, 3350), (30, round(limit * 100)), (36, 1340),
+                         (45, 1000), (51, 1200), (66, 0x4000 | 2100), (75, 0xC000 | 2100)):
+        put(raw, 70, offset, word)
+    return raw
+
+
+def charger_raw():
+    raw = {0x000C: b"TEST-MODEL".ljust(16, b"\x00"), 0x0014: bytes(4),
+           0x001F: SERIAL.encode().ljust(18), 0xE001: bytes(94), 0xE034: bytes(10)}
+    for register, word in ((0xE001, 3000), (0xE004, 4), (0xE005, 160), (0xE007, 142),
+                           (0xE008, 142), (0xE009, 142), (0xE00B, 126), (0xE00C, 120),
+                           (0xE00D, 111), (0xE01B, 1)):
+        put(raw, 0xE001, 2 * (register - 0xE001), word)
+    return raw
+
+
+def takes_effect(driver, key, value):
+    """What the devices do with the writes used here."""
+    raw = driver.raw_settings
+    if key == "charge_voltage_limit":
+        put(raw, 70, 30, round(value * 100))
+    elif key == "charge_low_temp":
+        put(raw, 1, 12, round(value * 10) + 2730)
+    elif key == "boost_voltage":  # the charger moves others with it
+        for register in (0xE005, 0xE007, 0xE008, 0xE009):
+            put(raw, 0xE001, 2 * (register - 0xE001), round(value * 10))
+    elif key == "discharge":
+        driver.discharge = value
+
+
+class Battery(FakeBattery):
+    discharge = True
+    hook = None  # called with the name of each driver call, before it does anything
+
+    async def read(self):
+        await self.step("read")
+        r = await super().read()
+        return replace(r, discharge_mos_on=r.discharge_mos_on and self.discharge,
+                       details={"raw": {"140": RAW_FRAME}, "id": SERIAL})
+
+    async def read_settings(self):
+        await self.step("read_settings")
+        return await super().read_settings()
+
+    async def write_setting(self, key, value):
+        await self.step("write")
+        await super().write_setting(key, value)
+
+    async def step(self, what):
+        self.calls = [*getattr(self, "calls", []), what]
+        if self.hook is not None:
+            result = self.hook(what)
+            if result is not None:
+                await result
+
+
+class Rig:
+    def __init__(self, path, allow_writes=True):
+        self.clock, self.rec = Clock(), Recorder()
+        self.path = str(path / "test.db")
+        self.store = Store(self.path)
+        self.house = Battery([bat()], clock=self.clock.wall, settings=battery_raw(),
+                             on_setting_write=takes_effect)
+        self.second = Battery([bat(61)], clock=self.clock.wall, settings=battery_raw(),
+                              on_setting_write=takes_effect)
+        self.dcdc = FakeCharger([chg()], clock=self.clock.wall, settings=charger_raw(),
+                                on_setting_write=takes_effect)
+        control = ControlConfig(mode="storage", allow_writes=allow_writes)
+        self.cfg = Config(
+            devices=(
+                Device("house", "battery", DeviceConfig(ADDRESS + "1"), control,
+                       alerts={"soc_low": 25.0}),
+                Device("second", "battery", DeviceConfig(ADDRESS + "2"), control),
+                Device("dcdc", "charger", DeviceConfig(ADDRESS + "3"), battery="house"),
+                Device("spare", "charger", DeviceConfig(ADDRESS + "4", enabled=False)),
+            ),
+            control=control, mcp=McpConfig(token=MCP_TOKEN),
+            notify=NotifyConfig(ntfy_url=NTFY, ntfy_token=NTFY_TOKEN, deadman_url=DEADMAN))
+        self.settled = []
+        self.build()
+
+    def build(self):
+        self.svc = Service(
+            self.cfg, {"house": self.house, "second": self.second, "dcdc": self.dcdc},
+            self.store, Dispatcher(self.store, [self.rec], wall=self.clock.wall,
+                                   mono=self.clock.mono),
+            mono=self.clock.mono, wall=self.clock.wall, sleep=self.sleep,
+            http=object())
+        self.api = ControlApi(self.svc, self.store, self.path, wall=self.clock.wall,
+                              mono=self.clock.mono, sleep=self.sleep)
+
+    async def sleep(self, seconds):
+        self.settled.append(seconds)
+        await asyncio.sleep(0)
+
+    async def poll(self):
+        for m in self.svc.devices.values():
+            await m.poll()
+        for d in (self.house, self.second):
+            d.calls = []
+
+    async def change(self, target, key, value):
+        """Propose and apply."""
+        proposal = await self.api.propose(target, key, value)
+        self.house.calls = []
+        return await self.api.apply(proposal["change_id"])
+
+    def log(self):
+        return [(c["target"], c["key"], c["old"], c["new"], c["result"])
+                for c in self.store.changes()]
+
+    def announced(self):
+        return [e for e in self.store.events(0, 1000) if e["key"] == "setting_changed"]
+
+
+@pytest.fixture
+async def rig(tmp_path):
+    r = Rig(tmp_path)
+    await r.poll()
+    yield r
+    r.store.close()
+
+
+VOLTS = ("house", "charge_voltage_limit", 14.4)
+LOGGED = ("house", "charge_voltage_limit", "14.6 V", "14.4 V")
+
+
+# --- proposing ------------------------------------------------------------------------
+
+async def test_a_proposal_changes_nothing_and_says_what_it_would(rig):
+    p = await rig.api.propose("house", "discharge_current_limit", "150")
+    assert p.pop("change_id") and p.pop("next_step").startswith("Nothing has been changed yet.")
+    assert p.pop("warnings")[0].startswith("Switching discharge off, or a load")
+    assert p == {"target": "house", "key": "discharge_current_limit",
+                 "title": "Discharge current limit", "old": "210 A", "new": "150 A",
+                 "expires_at": "2027-01-15T08:10:00Z"}
+    assert rig.house.calls == ["read_settings"]
+    await rig.api.propose("dcdc", "boost_voltage", 14.0)
+    await rig.api.propose("house", "low_soc", 40)
+    assert not rig.house.setting_writes and not rig.dcdc.setting_writes
+    assert rig.svc.option_overrides() == {}
+    assert rig.log() == [] and rig.announced() == []
+
+
+@pytest.mark.parametrize("target,key,value,why", [
+    ("house", "charge_voltage_limit", 15, "13.8 V to 14.6 V"),
+    ("house", "charge_voltage_limit", float("nan"), "must be a number"),
+    ("house", "charge_voltage_limit", True, "must be a number"),
+    ("house", "charge_voltage_limit", None, "null"),
+    ("house", "charge_voltage_limit", 14.6, "already"),
+    ("house", "charge_low_temp", 6, "recover value"),
+    ("dcdc", "float_voltage", 13.5, "battery type user"),
+    ("house", "nonsense", 1, "nonsense"),
+    ("service", "low_soc", 40, "low_soc"),
+    ("service", "poll_interval_s", None, "no override"),
+    ("service", "poll_interval_s", 60, "already"),
+    ("house", "low_soc", 70, "must be below"),
+    ("house", CHARGING, "auto", "already"),
+])
+async def test_what_a_proposal_refuses(rig, target, key, value, why):
+    with pytest.raises(ApiError, match=why):
+        await rig.api.propose(target, key, value)
+    assert rig.api._proposals == {}
+
+
+async def test_nothing_is_proposed_without_allow_writes(tmp_path):
+    rig = Rig(tmp_path, allow_writes=False)
+    for target, key, value in (VOLTS, ("dcdc", "boost_voltage", 14.0), ("house", CHARGING, "on")):
+        with pytest.raises(ApiError, match="allow_writes.*config file"):
+            await rig.api.propose(target, key, value)
+    assert not hasattr(rig.house, "calls") and rig.dcdc.settings_reads == 0
+    assert (await rig.change("house", "low_soc", 40))["result"] == "applied"  # no device write
+    rig.store.close()
+
+
+async def test_the_present_current_must_be_recent(rig):
+    rig.clock.advance(180)
+    await rig.api.propose("house", "discharge_current_limit", 100)
+    rig.clock.advance(1)
+    with pytest.raises(ApiError, match="not known"):
+        await rig.api.propose("house", "discharge_current_limit", 100)
+
+
+async def test_an_unknown_present_value_is_said(rig):
+    put(rig.house.raw_settings, 70, 6, 1)  # no longer either set of Parallel Mode
+    p = await rig.api.propose("house", "parallel_mode", True)
+    assert p["old"] is None and "not known" in " ".join(p["warnings"])
+    assert (await rig.api.apply(p["change_id"]))["result"] == "unverified"  # the fake does nothing
+    p = await rig.api.propose("house", "parallel_mode", True)
+    put(rig.house.raw_settings, 70, 6, 3350)  # off
+    r = await rig.api.apply(p["change_id"])
+    assert r["result"] == "refused" and len(rig.house.setting_writes) == 1
+
+
+# --- ids ------------------------------------------------------------------------------
+
+async def test_an_id_works_once_and_for_ten_minutes(rig):
+    p = await rig.api.propose(*VOLTS)
+    rig.clock.advance(599)
+    assert (await rig.api.apply(p["change_id"]))["result"] == "confirmed"
+    for change_id in (p["change_id"], "unknown"):
+        with pytest.raises(ApiError, match="unknown or already used"):
+            await rig.api.apply(change_id)
+    p = await rig.api.propose("house", "charge_voltage_limit", 14.2)
+    rig.clock.advance(600)
+    with pytest.raises(ApiError, match="expired"):
+        await rig.api.apply(p["change_id"])
+    assert len(rig.house.setting_writes) == 1
+
+
+async def test_two_applies_at_once_write_once(rig):
+    p = await rig.api.propose(*VOLTS)
+    results = await asyncio.gather(*(rig.api.apply(p["change_id"]) for _ in range(2)),
+                                   return_exceptions=True)
+    assert results[0]["result"] == "confirmed" and isinstance(results[1], ApiError)
+    assert len(rig.house.setting_writes) == 1
+
+
+async def test_at_most_twenty_proposals_are_kept(rig):
+    ids = [(await rig.api.propose(*VOLTS))["change_id"] for _ in range(21)]
+    with pytest.raises(ApiError, match="unknown"):
+        await rig.api.apply(ids[0])
+    assert (await rig.api.apply(ids[1]))["result"] == "confirmed"
+
+
+# --- applying to a device -------------------------------------------------------------
+
+async def test_the_steps_of_a_change(rig):
+    p = await rig.api.propose(*VOLTS)
+    rig.clock.advance(5)
+    seen = []
+    rig.house.calls = []
+    rig.house.hook = lambda what: seen.append((what, rig.log()[0][4], list(rig.settled)))
+    rig.svc.devices["house"].wake.clear()
+    result = await rig.api.apply(p["change_id"])
+    assert result == {
+        "target": "house", "key": "charge_voltage_limit", "title": "Charge voltage limit",
+        "result": "confirmed", "old": "14.6 V", "new": "14.4 V", "actual": "14.4 V",
+        "also_changed": [{"key": "parallel_mode", "title": "Parallel mode",
+                          "old": "off", "new": None}],
+        "detail": ""}
+    # recorded first, and the settling wait between the write and the read-back
+    assert seen == [("read_settings", "started", []), ("write", "started", []),
+                    ("read_settings", "started", [3.0])]
+    assert rig.house.setting_writes == [("charge_voltage_limit", 14.4)]
+    assert rig.log() == [(*LOGGED, "confirmed")]
+    [event] = rig.announced()
+    assert (event["device"], event["tier"], event["kind"]) == ("house", "warning", "note")
+    assert "14.6 V" in event["message"] and "14.4 V" in event["message"]
+    # the read-back is the new copy, so the daily check has nothing to report
+    assert rig.store.settings_time("house") == WALL0 + 5
+    assert rig.store.latest_settings("house")[70] == rig.house.raw_settings[70].hex()
+    assert rig.svc.devices["house"].wake.is_set()
+    # the other battery was left alone
+    assert rig.second.calls == [] and rig.second.setting_writes == []
+    assert rig.store.settings_time("second") == WALL0
+
+
+async def test_a_change_of_the_charger_lists_what_moved_with_it(rig):
+    rig.house.hook = None
+    result = await rig.change("dcdc", "boost_voltage", 14.0)
+    assert result["result"] == "confirmed" and result["actual"] == "14.0 V"
+    assert {c["key"]: (c["old"], c["new"]) for c in result["also_changed"]} == {
+        "over_voltage_protection": ("16.0 V", "14.0 V"),
+        "equalization_voltage": ("14.2 V", "14.0 V"), "float_voltage": ("14.2 V", "14.0 V")}
+    assert "Float voltage" in rig.announced()[0]["message"]
+    assert rig.dcdc.setting_writes == [("boost_voltage", 14.0)]
+
+
+async def test_measured_values_are_not_reported_as_settings(rig):
+    p = await rig.api.propose("house", "sleep_timeout", 20)
+
+    def load_comes_on(what):
+        if what == "write":
+            m = rig.svc.devices["house"]
+            m.reading = replace(m.reading, current=-40.0, discharge_mos_on=False)
+            put(rig.house.raw_settings, 50, 31, 20)
+
+    rig.house.hook = load_comes_on
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "confirmed" and result["also_changed"] == []
+
+
+async def test_a_block_missing_from_the_read_back_is_not_a_change(rig):
+    p = await rig.api.propose("house", "sleep_timeout", 20)
+
+    def loses_a_block(what):
+        if what == "write":
+            put(rig.house.raw_settings, 50, 31, 20)
+            del rig.house.raw_settings[70]
+
+    rig.house.hook = loses_a_block
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "confirmed" and result["also_changed"] == []
+
+
+async def test_a_value_changed_since_the_proposal_is_refused(rig):
+    p = await rig.api.propose(*VOLTS)
+    put(rig.house.raw_settings, 70, 30, 1420)
+    result = await rig.api.apply(p["change_id"])
+    assert (result["result"], result["old"], result["actual"]) == ("refused", "14.2 V", "14.2 V")
+    assert "14.6 V" in result["detail"]
+    assert rig.house.setting_writes == [] and rig.announced() == []
+    assert rig.log() == [("house", "charge_voltage_limit", "14.2 V", "14.4 V", "refused")]
+
+
+async def test_the_rules_are_checked_again(rig):
+    p = await rig.api.propose("house", "charge_low_temp", 4)
+    put(rig.house.raw_settings, 1, 18, 2730 + 30)  # recover is now 3 C
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "refused" and "recover value" in result["detail"]
+    assert rig.house.setting_writes == []
+
+
+@pytest.mark.parametrize("what", ["allow_writes", "stopping"])
+async def test_permission_is_checked_right_before_the_write(rig, what):
+    p = await rig.api.propose(*VOLTS)
+    m = rig.svc.devices["house"]
+
+    def withdraw(call):
+        if what == "stopping":
+            rig.svc._rt.stop.set()
+        else:
+            m.control = replace(m.control, allow_writes=False)
+
+    rig.house.hook = withdraw
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "refused" and what in result["detail"]
+    assert rig.house.setting_writes == [] and rig.log() == [(*LOGGED, "refused")]
+
+
+async def test_present_values_that_cannot_be_read_stop_the_change(rig):
+    p = await rig.api.propose(*VOLTS)
+    rig.house._settings_failures = 99
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "refused" and result["actual"] is None
+    assert rig.house.setting_writes == [] and rig.log() == [(*LOGGED, "refused")]
+
+
+async def test_acknowledged_but_without_effect(rig):
+    rig.house._on_setting_write = None
+    result = await rig.change(*VOLTS)
+    assert (result["result"], result["actual"]) == ("not_changed", "14.6 V")
+    assert len(rig.house.setting_writes) == 1 and rig.log() == [(*LOGGED, "not_changed")]
+    assert "did not take effect" in rig.announced()[0]["message"]
+
+
+async def test_a_third_value_is_not_confirmed(rig):
+    rig.house._on_setting_write = lambda d, k, v: put(d.raw_settings, 70, 30, 1450)
+    result = await rig.change(*VOLTS)
+    assert (result["result"], result["actual"]) == ("not_changed", "14.5 V")
+
+
+async def test_a_rejected_write(rig):
+    rig.house._setting_write_error = WriteRejected("code 7")
+    result = await rig.change(*VOLTS)
+    assert result["result"] == "not_changed" and "code 7" in result["detail"]
+    assert rig.house.calls == ["read_settings", "write", "read_settings"]
+    assert len(rig.announced()) == 1
+
+
+@pytest.mark.parametrize("error", [DriverError("no ack"), RuntimeError("bug")])
+async def test_the_read_back_decides_not_the_acknowledgement(rig, error):
+    def lost(what):
+        if what == "write":
+            takes_effect(rig.house, "charge_voltage_limit", 14.4)
+            raise error
+
+    p = await rig.api.propose(*VOLTS)
+    rig.house.calls = []
+    rig.house.hook = lost
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "confirmed" and result["detail"]
+    assert rig.house.calls == ["read_settings", "write", "read_settings"]
+
+
+async def test_a_failed_read_back_is_unverified(rig):
+    p = await rig.api.propose(*VOLTS)
+    before = rig.store.latest_settings("house")
+    rig.house.calls = []
+
+    def fails(what):
+        if "write" in rig.house.calls[:-1]:
+            raise DriverError("away")
+
+    rig.house.hook = fails
+    result = await rig.api.apply(p["change_id"])
+    assert (result["result"], result["actual"]) == ("unverified", None)
+    assert "away" in result["detail"] and rig.log() == [(*LOGGED, "unverified")]
+    assert rig.store.latest_settings("house") == before
+    assert len(rig.announced()) == 1
+
+
+async def test_a_disconnected_client_does_not_stop_the_change(rig):
+    p = await rig.api.propose(*VOLTS)
+    writing, go_on = asyncio.Event(), asyncio.Event()
+
+    async def wait():
+        writing.set()
+        await go_on.wait()
+
+    rig.house.hook = lambda what: wait() if what == "write" else None
+    task = asyncio.create_task(rig.api.apply(p["change_id"]))
+    await writing.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert rig.log() == [(*LOGGED, "started")]
+    go_on.set()
+    await rig.svc._end_operations()  # as shutdown() does
+    assert rig.log() == [(*LOGGED, "confirmed")] and len(rig.announced()) == 1
+
+
+async def test_reads_are_tracked_for_the_shutdown_too(rig):
+    tracked = []
+    rig.house.hook = lambda what: tracked.append(len(rig.svc._operations))
+    await rig.api.propose(*VOLTS)
+    await rig.api.device_settings("house", True)
+    assert tracked and all(tracked)
+
+
+async def test_a_busy_device(rig):
+    p = await rig.api.propose(*VOLTS)
+    async with rig.svc.devices["house"].operation():
+        for work in (rig.api.apply(p["change_id"]), rig.api.propose(*VOLTS),
+                     rig.api.device_settings("house", True)):
+            with pytest.raises(ApiError, match="busy"):
+                await work
+        assert (await rig.change("second", "charge_voltage_limit", 14.4))["result"] == "confirmed"
+    assert rig.house.setting_writes == [] and len(rig.log()) == 1
+
+
+async def test_a_stopping_service_takes_no_changes(rig):
+    p = await rig.api.propose(*VOLTS)
+    rig.svc._rt.stop.set()
+    for work in (rig.api.apply(p["change_id"]), rig.api.refresh("house")):
+        with pytest.raises(ApiError, match="stopping|no new reading"):
+            await work
+    assert rig.house.setting_writes == [] and rig.log() == []
+
+
+@pytest.mark.parametrize("at", ["read_settings", "write"])
+async def test_an_operation_that_takes_too_long(rig, monkeypatch, at):
+    monkeypatch.setattr(type(rig.svc._rt), "operation_s", 0.3)
+    monkeypatch.setattr("bluepowmon.monitor.OP_MARGIN_S", 0)
+    rig.svc._rt.driver_timeout_s = 0.05
+    p = await rig.api.propose(*VOLTS)
+    if at == "write":  # the settling wait never ends
+        rig.api._sleep = lambda s: asyncio.Event().wait()
+    else:  # so much time is gone that the write may not start
+        real = rig.svc.devices["house"].call
+
+        async def late(work):
+            result = await real(work)
+            if rig.house.calls[-1] == "read_settings":
+                await asyncio.sleep(0.27)
+            return result
+
+        rig.svc.devices["house"].call = late
+    rig.house.calls = []
+    result = await rig.api.apply(p["change_id"])
+    sent = at == "write"
+    assert result["result"] == ("unverified" if sent else "refused")
+    assert len(rig.house.setting_writes) == sent == len(rig.announced())
+    assert rig.log() == [(*LOGGED, result["result"])]
+
+
+# --- recording ------------------------------------------------------------------------
+
+def broken(*args, **kwargs):
+    raise sqlite3.OperationalError("disk full at /secret/path")
+
+
+async def test_no_record_no_write(rig, monkeypatch):
+    p = await rig.api.propose(*VOLTS)
+    monkeypatch.setattr(rig.store, "add_change", broken)
+    with pytest.raises(ApiError, match="nothing was sent"):
+        await rig.api.apply(p["change_id"])
+    assert rig.house.setting_writes == []
+
+
+@pytest.mark.parametrize("name", ["finish_change", "add_settings", "add_event", "post"])
+async def test_a_failure_after_the_write_does_not_hide_the_result(rig, monkeypatch, name):
+    p = await rig.api.propose(*VOLTS)
+    monkeypatch.setattr(rig.svc if name == "post" else rig.store, name, broken)
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "confirmed" and "/secret" not in result["detail"]
+    assert bool(result["detail"]) == (name != "add_event")  # post() deals with that itself
+    assert len(rig.announced()) == (name not in ("add_event", "post"))
+    assert rig.log() == [(*LOGGED, "started" if name == "finish_change" else "confirmed")]
+
+
+# --- special settings -----------------------------------------------------------------
+
+@pytest.mark.parametrize("error", [None, WriteRejected("no")])
+async def test_changed_cold_limits_are_forgotten_before_the_write(rig, error):
+    rig.house._setting_write_error = error
+    m, seen = rig.svc.devices["house"], []
+    p = await rig.api.propose("house", "charge_low_temp", 3)
+    rig.house.hook = lambda what: seen.append((what, m._limits_at is None, m.lock.locked()))
+    await rig.api.apply(p["change_id"])
+    assert seen == [("read_settings", False, True), ("write", True, True),
+                    ("read_settings", True, True)]
+    assert m.wake.is_set()
+
+
+async def test_other_settings_keep_the_cold_limits(rig):
+    await rig.change(*VOLTS)
+    assert rig.svc.devices["house"]._limits_at is not None
+
+
+async def test_discharge_off_is_announced_to_the_monitor_first(rig):
+    m, seen = rig.svc.devices["house"], []
+    p = await rig.api.propose("house", "discharge", "off")
+    assert p["old"] == "on" and p["new"] == "off" and "phone app" in p["warnings"][0]
+    copy = rig.store.settings_time("house")
+    rig.clock.advance(5)
+    rig.house.calls = []
+    rig.house.hook = lambda what: seen.append(m.discharge_off_requested)
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "confirmed" and result["also_changed"] == []
+    assert rig.house.calls == ["read", "write", "read"]
+    assert seen == [False, True, True] and m.discharge_off_requested
+    assert rig.store.settings_time("house") == copy  # a reading is no settings copy
+
+
+async def test_a_refused_discharge_off_is_taken_back(rig):
+    rig.house._setting_write_error = WriteRejected("no")
+    assert (await rig.change("house", "discharge", False))["result"] == "not_changed"
+    assert not rig.svc.devices["house"].discharge_off_requested
+
+
+async def test_taking_back_does_not_undo_a_poll_in_between(rig):
+    m = rig.svc.devices["house"]
+    m.discharge_off_requested = True
+    rig.house._setting_write_error = WriteRejected("no")
+    p = await rig.api.propose("house", "discharge", False)
+    async with m.lock:
+        task = asyncio.create_task(rig.api.apply(p["change_id"]))
+        await asyncio.sleep(0.01)
+        m.discharge_off_requested = False  # a poll has seen discharge on
+    await task
+    assert not m.discharge_off_requested
+
+
+async def test_discharge_off_rejected_and_not_read_back_is_taken_back(rig):
+    p = await rig.api.propose("house", "discharge", False)
+    rig.house.calls = []
+    rig.house._setting_write_error = WriteRejected("no")
+
+    def fails(what):
+        if "write" in rig.house.calls[:-1]:
+            raise DriverError("away")
+
+    rig.house.hook = fails
+    assert (await rig.api.apply(p["change_id"]))["result"] == "unverified"
+    assert not rig.svc.devices["house"].discharge_off_requested
+
+
+async def test_discharge_off_without_an_answer_stays_expected(rig):
+    def fails(what):
+        if "write" in rig.house.calls:
+            raise DriverError("power is gone")
+
+    p = await rig.api.propose("house", "discharge", False)
+    rig.house.calls = []
+    rig.house.hook = fails
+    assert (await rig.api.apply(p["change_id"]))["result"] == "unverified"
+    assert rig.svc.devices["house"].discharge_off_requested
+
+
+# --- options --------------------------------------------------------------------------
+
+async def test_an_option_is_set_and_removed(rig):
+    result = await rig.change("house", "alert.soc_low", 22)
+    assert result["result"] == "applied"
+    assert (result["old"], result["new"], result["actual"]) == ("25", "22", "22")
+    assert rig.svc.option_overrides() == {"house": {"alert.soc_low": 22}}
+    p = await rig.api.propose("house", "alert.soc_low", None)
+    assert (p["old"], p["new"]) == ("22", "25")
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "applied" and "removed" in result["detail"]
+    assert rig.svc.option_overrides() == {}
+    assert rig.log() == [("house", "alert.soc_low", "22", "25", "applied"),
+                         ("house", "alert.soc_low", "25", "22", "applied")]
+    assert [e["device"] for e in rig.announced()] == ["house", "house"]
+    assert rig.house.setting_writes == []
+
+
+async def test_an_option_of_the_service_and_charging(rig):
+    assert (await rig.change("service", "poll_interval_s", "30"))["new"] == "30 s"
+    assert rig.svc.config.poll.interval_s == 30 and rig.announced()[0]["device"] == ""
+    p = await rig.api.propose("house", CHARGING, "off")
+    assert p["warnings"] and p["old"] == "auto"
+    await rig.api.apply(p["change_id"])
+    assert rig.svc.devices["house"].charging == "off"
+    assert rig.svc.devices["second"].charging == "auto"
+    await rig.change("house", CHARGING, "auto")
+    assert "house" not in rig.svc.option_overrides()
+
+
+async def test_an_option_changed_meanwhile_or_not_saved(rig, monkeypatch):
+    p = await rig.api.propose("house", "low_soc", 40)
+    rig.svc.set_option("house", "low_soc", 45)
+    with pytest.raises(ApiError, match="45 %"):
+        await rig.api.apply(p["change_id"])
+    p = await rig.api.propose("house", "low_soc", 40)
+    monkeypatch.setattr(rig.store, "set_state", broken)
+    with pytest.raises(ApiError, match="database") as caught:
+        await rig.api.apply(p["change_id"])
+    assert "/secret" not in str(caught.value)
+    assert rig.svc.config.devices[0].control.low_soc == 45 and rig.log() == []
+
+
+async def test_an_option_that_cannot_be_recorded_is_still_reported(rig, monkeypatch):
+    monkeypatch.setattr(rig.store, "add_change", broken)
+    result = await rig.change("house", "low_soc", 40)
+    assert result["result"] == "applied" and "not" in result["detail"]
+    assert len(rig.announced()) == 1
+
+
+async def test_options_say_where_a_value_comes_from(rig):
+    rig.svc.set_option("house", "low_soc", 40)
+    found = rig.api.options()
+    assert set(found) == {"service", "house", "second", "dcdc"}
+    house = {o["key"]: o for o in found["house"]}
+    low = house["low_soc"]
+    assert (low["value"], low["default"], low["source"]) == (40, 50, "override")
+    assert low["without_override"] == 50 and low["unit"] == "%" and low["max"] == 100
+    assert (house["alert.soc_low"]["value"], house["alert.soc_low"]["source"]) == (
+        25, "config file")
+    assert house["mode"]["source"] == "config file" and house["high_soc"]["source"] == "default"
+    assert house[CHARGING]["value"] == "auto" and house[CHARGING]["source"] == "default"
+    rig.svc.set_option("house", CHARGING, "off")
+    assert rig.api.options()["house"][1]["source"] == "override"
+    assert [o["key"] for o in found["service"]] == ["poll_interval_s", "urgent_repeat_s"]
+    assert all(o["key"].startswith("alert.") for o in found["dcdc"])
+
+
+# --- reading --------------------------------------------------------------------------
+
+async def test_status(rig):
+    rig.clock.advance(30)
+    status = rig.api.status()
+    assert status["time"] == "2027-01-15T08:00:30Z" and list(status["devices"]) == [
+        "house", "second", "dcdc"]
+    house, dcdc = status["devices"]["house"], status["devices"]["dcdc"]
+    assert house["reading"]["soc"] == 55 and house["reading"]["time"] == "2027-01-15T08:00:00Z"
+    assert house["age_s"] == 30 and house["allow_writes"] is True and house["alerts"] == []
+    assert house["mode"] == "storage" and house["charging"] == "auto"
+    assert house["cold_limits"] == {"trip_c": 0.0, "recover_c": 2.0}
+    assert house["decision"]["wanted_on"] is True and "storage" in house["decision"]["reason"]
+    assert dcdc["kind"] == "charger" and dcdc["charges_battery"] == "house"
+    assert not {"details", "registers"} & (house["reading"].keys() | dcdc["reading"].keys())
+
+
+@pytest.mark.parametrize("change,text", [
+    ({"wanted_on": None}, "no recent reading"),
+    ({"guard_active": True}, "load"),
+    ({"calibrating": True}, "calibration"),
+    ({"cold_blocked": True}, "cold"),
+    ({"self_protecting": True}, "refuses"),
+    ({"write_failed": True}, "does not follow"),
+    ({"write_undelivered": True}, "do not reach"),
+    ({"wanted_on": False}, "60%"),
+])
+async def test_the_reason_of_a_decision(rig, change, text):
+    m = rig.svc.devices["house"]
+    m.decision = replace(m.decision, **change)
+    assert text in rig.api.status()["devices"]["house"]["decision"]["reason"]
+
+
+async def test_status_before_the_first_poll(tmp_path):
+    rig = Rig(tmp_path)
+    house = rig.api.status()["devices"]["house"]
+    assert house["reading"] is None and house["age_s"] is None and house["decision"] is None
+    await rig.poll()
+    m = rig.svc.devices["house"]
+    m.control = replace(m.control, allow_writes=False)
+    assert "nothing is sent" in rig.api.status()["devices"]["house"]["decision"]["reason"]
+    m.control = replace(m.control, allow_writes=True)
+    rig.store._db.execute("DELETE FROM device_settings")
+    settings = await rig.api.device_settings("house", False)
+    assert settings["as_of"] is None and settings["writable"][0]["value"] is None
+    rig.store.close()
+
+
+async def test_refresh(rig):
+    stop = asyncio.Event()
+
+    async def forever(seconds):
+        await asyncio.Event().wait()
+
+    rig.svc._rt.sleep = rig.svc._sleep = forever
+    rig.svc._http = None
+    run = asyncio.create_task(rig.svc.run(stop))
+    await asyncio.sleep(0.05)
+    reads = rig.house.reads
+    assert "house" in (await rig.api.refresh("house"))["devices"]
+    assert rig.house.reads == reads + 1
+
+    def away(what):
+        raise DriverError("away")
+
+    rig.house.hook = away
+    with pytest.raises(ApiError, match="no new reading"):
+        await rig.api.refresh("house")
+    stop.set()
+    await run
+
+
+async def test_device_settings(rig):
+    rig.house.raw_settings[1] = battery_raw()[1][:36]  # later than the stored copy
+    copy = await rig.api.device_settings("house", False)
+    assert rig.house.calls == [] and copy["source"] == "daily copy"
+    assert copy["as_of"] == "2027-01-15T08:00:00Z" and copy["allow_writes"] is True
+    values = {s["key"]: s for s in copy["writable"]}
+    assert values["charge_voltage_limit"] == {
+        "key": "charge_voltage_limit", "title": "Charge voltage limit", "kind": "number",
+        "unit": "V", "min": 13.8, "max": 14.6, "step": 0.1, "value": 14.6}
+    assert values["discharge"]["value"] is True and values["parallel_mode"]["value"] is False
+    assert values["discharge_low_temp"]["value"] == -20
+    rig.clock.advance(300)
+    live = await rig.api.device_settings("house", True)
+    assert rig.house.calls == ["read_settings", "read"] and live["source"] == "read now"
+    values = {s["key"]: s for s in live["writable"]}
+    assert values["discharge"]["value"] is True and values["discharge_low_temp"]["value"] is None
+    assert live["as_of"] == "2027-01-15T08:05:00Z"
+    names = {row["name"] for row in live["decoded"]}
+    assert "charge low temperature" in names and not names & {"firmware", "identity"}
+    # a read on request must not hide a change from the daily check
+    assert rig.store.settings_time("house") == WALL0
+    charger = await rig.api.device_settings("dcdc", True)
+    assert "serial number" not in {row["name"] for row in charger["decoded"]}
+
+
+async def test_history(rig):
+    rig.clock.advance(60)
+    await rig.poll()
+    h = await rig.api.history("house", None, 1, 0, 10)
+    assert h["start"] == "2027-01-15T07:01:00Z" and h["end"] == "2027-01-15T08:01:00Z"
+    assert sum(p["n"] for p in h["points"]) == 2 and h["points"][-1]["soc"]["avg"] == 55
+    assert set(h["points"][-1]) == {"time", "n", *control_api.DEFAULT_FIELDS["battery"]}
+    assert h["points"][-1]["time"].endswith("Z")
+    assert (await rig.api.history("house", ["soc"], 1, 5, 10))["points"] == []
+    charger = await rig.api.history("dcdc", None, 1, 0, 1)
+    assert charger["points"][0]["battery_voltage"]["max"] == 13.2
+
+
+@pytest.mark.parametrize("args", [
+    (["nonsense"], 24, 0, 200), (None, 0, 0, 200), (None, float("nan"), 0, 200),
+    (None, float("inf"), 0, 200), (None, 1e9, 0, 200), (None, 10**400, 0, 200),
+    (None, 24, -1, 200), (None, 24, float("nan"), 200), (None, 24, 1e9, 200),
+    (None, 24, 0, 0), (None, 24, 0, 501), (None, True, 0, 200)])
+async def test_history_out_of_bounds(rig, args):
+    with pytest.raises(ApiError):
+        await rig.api.history("house", *args)
+
+
+async def test_events_and_changes(rig):
+    rig.store.add_event(WALL0 - 7200, "house", "soc_low", "warning", "raised", "Low")
+    assert rig.api.events(1, 10) == [e for e in rig.api.events(3, 10) if e["key"] != "soc_low"]
+    [event] = [e for e in rig.api.events(3, 10) if e["key"] == "soc_low"]
+    assert event == {"time": "2027-01-15T06:00:00Z", "device": "house", "key": "soc_low",
+                     "tier": "warning", "kind": "raised", "message": "Low"}
+    await rig.change(*VOLTS)
+    await rig.change("house", "low_soc", 40)
+    [change] = rig.api.changes(1)
+    assert change["key"] == "low_soc" and change["time"] == "2027-01-15T08:00:00Z"
+    for bad in (0, -1, 501, True, float("nan")):
+        with pytest.raises(ApiError):
+            rig.api.changes(bad)
+        with pytest.raises(ApiError):
+            rig.api.events(24, bad)
+    for bad in (0, float("inf"), 1e9):
+        with pytest.raises(ApiError):
+            rig.api.events(bad, 10)
+
+
+async def test_a_broken_database_gives_a_plain_message(rig, monkeypatch):
+    for name in ("events", "changes", "settings_time"):
+        monkeypatch.setattr(rig.store, name, broken)
+    monkeypatch.setattr(control_api, "query_history", broken)
+    for ask in (lambda: rig.api.events(1, 1), lambda: rig.api.changes(1),
+                lambda: rig.api.device_settings("house", False),
+                lambda: rig.api.history("house", None, 1, 0, 1)):
+        with pytest.raises(ApiError, match="database") as caught:
+            result = ask()
+            await result
+        assert "/secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize("name", ["spare", "nobody", "service", ADDRESS + "1"])
+async def test_an_unknown_or_disabled_device(rig, name):
+    asks = [rig.api.refresh(name), rig.api.history(name, None, 1, 0, 1),
+            rig.api.device_settings(name, True)]
+    if name != "service":
+        asks.append(rig.api.propose(name, "low_soc", 40))
+    for ask in asks:
+        with pytest.raises(ApiError, match="house, second, dcdc") as caught:
+            await ask
+        assert ADDRESS not in str(caught.value)
+
+
+# --- private data ---------------------------------------------------------------------
+
+def assert_clean(value):
+    text = json.dumps(value).lower()
+    for secret in SECRETS:
+        assert secret.lower() not in text, secret
+
+
+async def test_no_result_holds_private_data(rig):
+    """Every method, with private data planted wherever text comes from outside."""
+    m = rig.svc.devices["house"]
+    m.reading = replace(m.reading, warnings=(LEAK,))
+    m.engine.active = lambda: [{"key": "k", "tier": "warning", "title": LEAK, "message": LEAK}]
+    m.decision = replace(m.decision, events=(LEAK,))
+    charger = rig.svc.devices["dcdc"]
+    charger.reading = replace(charger.reading, model=LEAK)
+    rig.store.add_event(WALL0, "house", LEAK, "info", "note", LEAK)
+    rig.store.add_change(WALL0, "house", "k", LEAK, LEAK, "refused", LEAK)
+    rig.house.describe_settings = lambda raw: [(LEAK, LEAK + str(sorted(raw)))]
+    rig.house._setting_write_error = DriverError(LEAK)
+    proposal = await rig.api.propose(*VOLTS)
+    applied = await rig.api.apply(proposal["change_id"])
+    assert "[removed]" in applied["detail"]
+    results = [
+        rig.api.status(), rig.api.events(24, 100), rig.api.options(), proposal, applied,
+        rig.api.changes(100), await rig.api.history("house", None, 1, 0, 10),
+        await rig.api.device_settings("house", False),
+        await rig.api.device_settings("house", True),
+        await rig.api.device_settings("dcdc", True), await rig.change("house", "low_soc", 40)]
+    for result in results:
+        assert_clean(result)
+    assert "146" not in results[7]["decoded"][0]["value"]
+    assert_clean([e["message"] for e in rig.announced()])  # these go to the phone
+    assert_clean(rig.api._clean({LEAK: [(LEAK,)]}))  # keys too
+    assert results[0]["devices"]["house"]["reading"]["voltage"] == 13.2
+
+
+async def test_no_error_holds_private_data(rig, monkeypatch):
+    p = await rig.api.propose(*VOLTS)
+
+    def leak(what):
+        raise DriverError(LEAK)
+
+    async def refuse(*args):
+        raise ValueError(LEAK)
+
+    rig.house.hook = leak
+    asks = [
+        lambda: rig.api.propose(*VOLTS), lambda: rig.api.device_settings("house", True),
+        lambda: rig.api.propose("house", LEAK, 1), lambda: rig.api.propose(LEAK, "x", 1),
+        lambda: rig.api.propose("house", "low_soc", LEAK), lambda: rig.api.refresh(LEAK),
+        lambda: rig.api.history("house", [LEAK], 1, 0, 1), lambda: rig.api.apply(LEAK),
+    ]
+    for ask in asks:
+        with pytest.raises(ApiError) as caught:
+            await ask()
+        assert_clean(str(caught.value))
+    result = await rig.api.apply(p["change_id"])
+    assert result["result"] == "refused"
+    assert_clean(result)
+    assert_clean(rig.api.changes(10))
+
+
+async def test_what_is_not_private_stays(rig):
+    text = "14.0 V at 2026-12-26 10:11:12, DP 1 0x1234, SERIAL, 1.2.3, on/off"
+    rig.store.add_event(WALL0, "house", "k", "info", "note", text)
+    assert text in [e["message"] for e in rig.api.events(1, 100)]

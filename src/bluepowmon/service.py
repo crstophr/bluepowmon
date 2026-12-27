@@ -232,10 +232,11 @@ class Service:
         options = {**self._unused_options, **self.option_overrides(), **(changed or {})}
         self._store.set_state(OPTIONS_KEY, json.dumps({t: o for t, o in options.items() if o}))
 
-    def set_option(self, target: str, key: str, value: Value | None) -> None:
+    def set_option(self, target: str, key: str, value: Value | None, *,
+                   check_only: bool = False) -> None:
         """Change an option of the service or of a device; None goes back to the
         config file. ValueError says why a change is refused. That and a database
-        error, which is passed on, leave everything as it was."""
+        error, which is passed on, leave everything as it was, as check_only does."""
         monitor = self.devices.get(target)
         if target == SERVICE:
             settings, options = service_settings(), dict(self._options)
@@ -264,6 +265,8 @@ class Service:
             device = self._effective(file, monitor.driver, options)
             cfg = replace(self.config, devices=tuple(
                 device if d.name == target else d for d in self.config.devices))
+        if check_only:
+            return
         self._save_options({target: options})
         # nothing below can fail
         self.config = cfg
@@ -280,6 +283,11 @@ class Service:
         log.info("%s: option %s: %s", target, key, "removed" if value is None else value)
 
     # --- for the control API -------------------------------------------------------
+
+    @property
+    def file_config(self) -> Config:
+        """The config file, without any option changed while running."""
+        return self._file
 
     @property
     def stopping(self) -> bool:
