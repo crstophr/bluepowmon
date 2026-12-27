@@ -804,11 +804,27 @@ async def test_history(rig):
     h = await rig.api.history("house", None, 1, 0, 10)
     assert h["start"] == "2027-01-15T07:01:00Z" and h["end"] == "2027-01-15T08:01:00Z"
     assert sum(p["n"] for p in h["points"]) == 2 and h["points"][-1]["soc"]["avg"] == 55
-    assert set(h["points"][-1]) == {"time", "n", *control_api.DEFAULT_FIELDS["battery"]}
+    assert set(h["points"][-1]) == {"time", "n", "soc", "voltage", "current", "power",
+                                    "cell_temp_c"}
+    assert h["truncated_before"] == "2027-01-15T08:00:00Z"
     assert h["points"][-1]["time"].endswith("Z")
     assert (await rig.api.history("house", ["soc"], 1, 5, 10))["points"] == []
+    # the overview fields that are quantities: not charging_state
     charger = await rig.api.history("dcdc", None, 1, 0, 1)
+    assert set(charger["points"][0]) == {"time", "n", "charge_current", "pv_power",
+                                         "alternator_power"}
+    charger = await rig.api.history("dcdc", ["battery_voltage", "charging_state"], 1, 0, 1)
     assert charger["points"][0]["battery_voltage"]["max"] == 13.2
+
+
+async def test_history_of_an_unknown_field_lists_the_fields_of_the_device(rig):
+    with pytest.raises(ApiError, match="unknown battery field 'pv_voltage'.*soc.*cell_1_state"):
+        await rig.api.history("house", ["soc", "pv_voltage"], 1, 0, 1)
+
+
+def test_history_fields(rig):
+    got = rig.api.history_fields()
+    assert got["battery"] == type(rig.house).fields and got["charger"] == type(rig.dcdc).fields
 
 
 @pytest.mark.parametrize("args", [

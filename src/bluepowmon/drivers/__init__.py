@@ -93,6 +93,15 @@ _SOURCE_FORMS = {"column": 1, "json": 2, "json_min": 1, "json_max": 1, "json_spr
                  "product": 2}
 
 
+def _finite_nonzero(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value) and value != 0
+    except OverflowError:  # an integer too large for a float
+        return False
+
+
 def check_fields(fields: Sequence[Field]) -> None:
     """Raise ValueError unless every field is safe to build a query from: unique
     well-formed keys, known source forms, well-formed column names and JSON
@@ -116,8 +125,7 @@ def check_fields(fields: Sequence[Field]) -> None:
             raise ValueError(f"field {f.key}: bad column name {source[1]!r}")
         if source[0] == "json" and not _JSON_PATH.fullmatch(source[2]):
             raise ValueError(f"field {f.key}: bad JSON path {source[2]!r}")
-        if not (isinstance(f.scale, int | float) and not isinstance(f.scale, bool)
-                and math.isfinite(f.scale) and f.scale):
+        if not _finite_nonzero(f.scale):
             raise ValueError(f"field {f.key}: scale {f.scale!r} is not a finite non-zero number")
         if f.scale != 1 and (f.stepped or source[0] == "product"):
             raise ValueError(f"field {f.key}: a product or stepped field cannot be scaled")

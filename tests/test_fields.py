@@ -7,13 +7,13 @@ from importlib.metadata import EntryPoint
 import pytest
 import test_renogy
 import test_wattcycle
+from test_history import BATTERY_FIELDS, CHARGER_FIELDS
 
 from bluepowmon.drivers import Field, check_fields, registry
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.drivers.registry import DriverLoadError, load_driver
 from bluepowmon.drivers.renogy import RenogyCharger
 from bluepowmon.drivers.wattcycle import WattcycleBattery
-from bluepowmon.history import BATTERY_FIELDS, CHARGER_FIELDS
 from bluepowmon.store import Store
 
 DRIVERS = [WattcycleBattery, RenogyCharger, FakeBattery, FakeCharger]
@@ -38,6 +38,20 @@ def test_fields_are_valid(cls):
 def test_fakes_declare_the_real_fields():
     assert FakeBattery.fields is WattcycleBattery.fields
     assert FakeCharger.fields is RenogyCharger.fields
+
+
+@pytest.mark.parametrize("cls", DRIVERS)
+def test_no_field_reaches_identity(cls):
+    for f in cls.fields:
+        form, *args = f.source
+        if form == "product":
+            continue
+        column = args[0]
+        if column == "details":
+            # not $.raw, the replies as received: they hold the serial number
+            assert form == "json" and args[1].startswith(("$.analog.", "$.warning.")), f.key
+        else:
+            assert column not in ("device", "model"), f.key
 
 
 def test_battery_fields():
@@ -99,6 +113,7 @@ BAD_FIELDS = {
     "text scale": (field(scale="0.1"),),
     "boolean scale": (field(scale=True),),
     "scaled step": (field(scale=0.1, stepped=True),),
+    "huge scale": (field(scale=10**400),),
     "scaled product": (field(), field(key="p", source=("product", "a", "a"), scale=0.1)),
 }
 

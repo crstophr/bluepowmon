@@ -19,7 +19,7 @@ from uvicorn.server import ServerState
 from bluepowmon import mcp_server
 from bluepowmon.config import ServerConfig
 from bluepowmon.control_api import ApiError
-from bluepowmon.history import BATTERY_FIELDS, CHARGER_FIELDS
+from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.mcp_server import Guard, host_allowed, serve
 
 TOKEN = "test-token-0123456789"
@@ -49,6 +49,9 @@ class StubApi:
 
     async def refresh(self, device):
         return self._answer("refresh", device)
+
+    def history_fields(self):
+        return {"battery": FakeBattery.fields, "charger": FakeCharger.fields}
 
     async def history(self, device, fields, hours, end_hours_ago, max_points):
         return self._answer("history", device, fields, hours, end_hours_ago, max_points)
@@ -451,8 +454,8 @@ async def test_history_text_gives_the_unit_of_every_field():
     text = (await descriptions())["get_history"]
     units = {"voltage": "V", "current": "A", "soc": "%", "cell_spread": "V", "remaining_ah": "Ah",
              "cell_temp_c": "C", "pv_current": "A", "controller_temp_c": "C"}
-    for field in (*BATTERY_FIELDS, *CHARGER_FIELDS):
-        assert f"{field} (" in text
+    for field in (*FakeBattery.fields, *FakeCharger.fields):
+        assert f"{field.key} ({field.unit})" in text if field.unit else field.key in text
     for field, unit in units.items():
         assert f"{field} ({unit}" in text
 

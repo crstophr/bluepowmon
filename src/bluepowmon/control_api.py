@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ControlConfig
 from bluepowmon.controller import Decision
-from bluepowmon.drivers import BatteryDriver, DriverError, WriteRejected
+from bluepowmon.drivers import BatteryDriver, DriverError, Field, WriteRejected
 from bluepowmon.history import query_history
 from bluepowmon.monitor import (
     OP_SETTLE_S,
@@ -60,10 +60,6 @@ MAX_ARGUMENT = 100  # characters in a text from the client; longer ones are refu
 MAX_FIELDS = 50
 MAX_TEXT = 1500  # characters in any text that leaves; the rest is cut off
 MAX_ERROR_TEXT = 300  # likewise for the text of a driver's error
-DEFAULT_FIELDS = {
-    "battery": ("soc", "voltage", "current", "cell_temp_c"),
-    "charger": ("battery_voltage", "charge_current", "alternator_voltage", "pv_voltage"),
-}
 NEXT_STEP = (
     "Nothing has been changed yet. Show the user the old value, the new value and any warnings, "
     "and call apply_change only after they explicitly say yes.")
@@ -474,27 +470,42 @@ class ControlApi:
                                "and its age")
             return self.status()
 
+    def history_fields(self) -> dict[str, tuple[Field, ...]]:
+        """By kind of device, the fields that the drivers of the devices declare."""
+        found: dict[str, dict[str, Field]] = {"battery": {}, "charger": {}}
+        for m in self._service.devices.values():
+            for f in m.driver.fields:
+                found[m.kind].setdefault(f.key, f)
+        return {kind: tuple(fields.values()) for kind, fields in found.items()}
+
     async def history(self, device: str, fields: list[str] | None, hours: float,
                       end_hours_ago: float, max_points: int) -> dict:
         with self._errors():
-            kind = self._monitor(device).kind
-            fields = fields or list(DEFAULT_FIELDS[kind])
+            m = self._monitor(device)
+            declared = {f.key: f for f in m.driver.fields}
+            # stepped fields are states and switches, not quantities
+            fields = fields or [f.key for f in m.driver.fields if f.overview and not f.stepped]
             if len(fields) > MAX_FIELDS:
                 raise ApiError(f"fields: too many, at most {MAX_FIELDS}")
             for name in fields:
                 _check_text("fields", name)
+                if name not in declared:
+                    raise ApiError(f"unknown {m.kind} field {name!r}; "
+                                   f"use one of {', '.join(declared)}")
             _check_number("hours", hours, 0, MAX_HOURS)
             _check_number("end_hours_ago", end_hours_ago, 0, MAX_HOURS)
             _check_number("max_points", max_points, 1, MAX_ROWS)
             end = self._wall() - end_hours_ago * 3600
             found = await self._query_history(
-                device, kind, fields, end - hours * 3600, end, int(max_points))
+                device, m.kind, [declared[name] for name in fields], m.driver.fields,
+                end - hours * 3600, end, int(max_points))
             points = [
                 {k: {stat: v if v is None else round(v, 3) for stat, v in entry.items()}
                  if isinstance(entry, dict) else entry for k, entry in point.items()}
                 for point in map(_with_time, found["points"])]
             return self._clean({**found, "start": _iso(found["start"]),
-                                "end": _iso(found["end"]), "points": points})
+                                "end": _iso(found["end"]), "points": points,
+                                "truncated_before": _iso(found["truncated_before"])})
 
     async def _query_history(self, *query: Any) -> dict[str, Any]:
         """In a thread, and one at a time: the alerts need the same few threads to look
