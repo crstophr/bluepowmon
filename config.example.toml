@@ -55,13 +55,16 @@ shore_power_in_storage = true
 # The discharge guard: while charging is switched off, the current of a load heats the
 # battery's charge switch. So a load this large switches charging on (never while it is too
 # cold), also if the option charging is "off". The guard ends in one of two ways:
-# - A charger is there: the battery has been charging without a break for
+# - A charger is there: the battery has been charging, with no discharge in between, for
 #   discharge_release_s. Each such end in the last discharge_guard_linger_s doubles that
-#   time, up to 8 times.
+#   time, up to 8 times. It is not doubled while the state of charge is at or above
+#   high_soc and 3 points or more above where it was when the guard first came on.
 # - The loads have gone: discharge_guard_linger_s has passed since the last load this
 #   large, and the current has been below discharge_release_a for discharge_release_s.
 # Then the state of charge decides again. A load that comes and goes, like a fridge, so
 # does not switch charging on and off all day.
+# A strong charger with frequent large loads can still charge the battery far above
+# high_soc, 10 minutes for each load. The alert guard_above_band then warns.
 # Discharge current (A) that triggers the discharge guard.
 discharge_guard_a = 5.0
 # Seconds the guard current must be held before acting.

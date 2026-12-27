@@ -1021,8 +1021,8 @@ async def test_a_cycling_load_gives_one_discharge_guard_message_a_day(clock, sto
         "charge_on_sent", "discharge_guard", "guard_on"]
     [guard] = [e for e in rig.rec.events if e.key == "discharge_guard"]
     assert guard.kind == "raised" and guard.message == (
-        "Discharge guard on: charging stays allowed until the loads have been off for "
-        "some hours")
+        "Discharge guard on: charging stays allowed until a charger has kept charging the "
+        "battery for a while, or the loads have been off for some hours")
 
 
 async def test_a_cycling_load_on_weak_solar_gives_few_messages_a_day(clock, store):
@@ -1030,6 +1030,45 @@ async def test_a_cycling_load_on_weak_solar_gives_few_messages_a_day(clock, stor
     alerts = [(e.key, e.kind) for e in rig.rec.events if e.kind != "note"]
     assert len(alerts) <= 12, len(alerts)
     assert len(rig.rec.events) <= 36, len(rig.rec.events)  # with the notes
+
+
+class CyclingBattery(FakeBattery):
+    """800 Ah, read once a minute. The state of charge follows the current, and there is
+    no charge current while the Charge MOS is off."""
+
+    def __init__(self, soc, current):
+        super().__init__([bat(int(soc), on=False)])
+        self.soc = self.peak = soc
+        self._current, self._minute = current, 0
+
+    async def read(self):
+        r = await super().read()
+        amps = self._current(self._minute)
+        if not r.charge_mos_on or self.soc >= 100:
+            amps = min(amps, 0.0)
+        self.soc = min(100.0, self.soc + amps / 60 / 8)
+        self.peak = max(self.peak, self.soc)
+        r = replace(r, soc=int(self.soc), current=amps, ts=WALL0 + 60 * self._minute)
+        self._minute += 1
+        return r
+
+
+@pytest.mark.parametrize("current,soc,writes,alerts,notes", [
+    (lambda m: -6.0 if m % 30 < 12 else -0.3, 58, 1, 1, 2),  # a fridge
+    (lambda m: -6.0 if m % 27 < 12 else 2.0, 58, 24, 12, 24),  # weak solar, in the band all day
+    # a strong charger, above the band: two alerts and four notes for each load
+    (lambda m: -6.0 if m % 30 < 3 else 20.0, 65, 96, 97, 192),
+])
+async def test_messages_and_writes_of_a_day_with_loads(
+        clock, store, current, soc, writes, alerts, notes):
+    b = CyclingBattery(soc, current)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(24 * 60)
+    sent = [(e.key, e.kind) for e in rig.rec.events]
+    raised = [e for e in sent if e[1] != "note"]
+    assert len(b.writes) <= writes, len(b.writes)
+    assert len(raised) <= alerts, raised
+    assert len(sent) - len(raised) <= notes, len(sent) - len(raised)
 
 
 # --- a low cell --------------------------------------------------------------

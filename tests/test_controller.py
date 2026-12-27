@@ -391,10 +391,11 @@ def on(cur, soc=55, **kw):
     return reading(soc=soc, current=cur, charge_on=True, **kw)
 
 
-def simulate(c, hours, current, soc=58, start=0):
+def simulate(c, hours, current, soc=58, start=0, capacity_ah=None, seen=None):
     """A battery in storage mode, read once a minute, whose Charge MOS follows the
-    commands. current: of the time since the start, in minutes. The state of charge is
-    held, so that the band alone would leave charging off.
+    commands. current: of the time since the start, in minutes. The state of charge
+    follows the current if there is a capacity; else it is held, so that the band alone
+    would leave charging off. seen: gets each (state of charge, decision).
     Returns the commands and the guard's events, each with its time in seconds."""
     commands, events, charge_on = [], [], False
     for minute in range(round(hours * 60)):
@@ -402,7 +403,13 @@ def simulate(c, hours, current, soc=58, start=0):
         amps = current(minute)
         if not charge_on:
             amps = min(amps, 0.0)  # no charge current without the Charge MOS
-        d = step(c, t, S, reading(soc=soc, current=amps, charge_on=charge_on, ts=t))
+        if capacity_ah:
+            if soc >= 100:
+                amps = min(amps, 0.0)  # full
+            soc = min(100.0, soc + amps / 60 / capacity_ah * 100)
+        d = step(c, t, S, reading(soc=int(soc), current=amps, charge_on=charge_on, ts=t))
+        if seen is not None:
+            seen.append((soc, d))
         events += [(t, e) for e in d.events if e.startswith("guard")]
         if d.command is not Command.NONE:
             commands.append((t, d.command))
@@ -431,14 +438,21 @@ def test_with_a_charger_present_the_guard_ends_after_ten_minutes():
     assert events == [(60, "guard_on"), (900, "guard_off")]
 
 
-def test_only_an_unbroken_positive_current_shows_a_charger():
+def test_only_a_discharge_restarts_the_wait_for_a_charger():
     c = ctl()
     guarded(c)
     assert step(c, 100, S, on(8.0)).guard_active
-    assert step(c, 600, S, on(0.0)).guard_active  # not above 0: starts again
+    assert step(c, 600, S, on(-0.1)).guard_active  # starts again
     assert step(c, 660, S, on(8.0)).guard_active
+    assert step(c, 900, S, on(0.0)).guard_active  # goes on
     assert step(c, 1259, S, on(0.1)).guard_active
     assert "guard_off" in step(c, 1260, S, on(8.0)).events
+
+
+def test_no_current_at_all_is_not_a_charger():
+    # a battery can report 0 A for the small current of a load that pauses
+    commands, events = simulate(ctl(), 48, lambda m: -6.0 if m % 30 < 12 else 0.0)
+    assert len(commands) == 1 and [e for _, e in events] == ["guard_on"]
 
 
 def charger_release_s(c, start):
@@ -459,6 +473,123 @@ def test_each_release_with_a_charger_doubles_the_time_to_the_next():
         t += 60 + seen[-1] + 60
     assert seen == [600, 1200, 2400, 4800, 4800]  # at most 8 times
     assert charger_release_s(c, t + 21600) == 600  # the releases are long ago
+
+
+@pytest.mark.parametrize("soc,waits", [
+    (63, 4800),  # above the band, but not 3 points above the start
+    (64, 600)])
+def test_an_overshoot_ends_the_doubling(soc, waits):
+    c, t = ctl(), 0
+    for _ in range(3):  # the chain begins at 61 %
+        t += 120 + charger_release_s(c, t)
+    draw = reading(soc=61, current=-6.0, charge_on=False)
+    step(c, t, S, draw)
+    assert step(c, t + 30, S, draw).guard_active
+    assert step(c, t + 60, S, on(8.0, soc=soc)).guard_active
+    assert step(c, t + 60 + waits - 1, S, on(8.0, soc=soc)).guard_active
+    assert "guard_off" in step(c, t + 60 + waits, S, on(8.0, soc=soc)).events
+
+
+def test_a_guard_below_the_band_has_no_overshoot():
+    c = ctl()
+    guarded(c)  # at 55 %
+    for soc in (58, 59, 60):  # the band ends at 60 %
+        d = step(c, 120, S, on(8.0, soc=soc))
+        assert (d.guard_above_soc is not None) is (soc == 60)
+
+
+def test_a_guard_that_starts_again_keeps_the_start_of_the_chain():
+    def again(c, t, soc):
+        """The guard starts at this state of charge: does 64 % count as an overshoot?"""
+        draw = reading(soc=soc, current=-6.0, charge_on=False)
+        step(c, t, S, draw)
+        assert step(c, t + 30, S, draw).guard_active
+        return step(c, t + 60, S, on(8.0, soc=64)).guard_above_soc == 60
+
+    c = ctl()
+    off = 60 + charger_release_s(c, 0)  # the chain begins at 61 %
+    assert again(c, off + 21000, 63)
+    c = ctl()
+    charger_release_s(c, 0)
+    step(c, off + 21600, S, reading(soc=63, charge_on=False))  # off for 6 h: chain over
+    assert not again(c, off + 21660, 63)
+
+
+def test_loads_above_the_band_are_reported_once_in_a_chain():
+    c = ctl()
+    draw = reading(soc=61, current=-6.0, charge_on=False)
+    step(c, 0, S, draw)
+    assert step(c, 30, S, draw).guard_above_soc is None
+
+    def above(t, soc, cur=-3.0, mode=S):
+        return step(c, t, mode, on(cur, soc=soc)).guard_above_soc
+
+    assert above(60, 63) is None
+    assert above(120, 64) == 60
+    assert above(180, 60) == 60  # not yet back in the band
+    assert above(240, 59) is None
+    assert above(300, 70) is None  # once in a chain
+
+
+def test_the_report_of_loads_above_the_band_ends_with_the_chain_or_the_mode():
+    for t, mode, reported in ((900 + 21599, S, 60), (900 + 21600, S, None), (960, T, None)):
+        c = ctl()
+        step(c, 0, S, reading(soc=61, current=-6.0, charge_on=False))
+        step(c, 30, S, reading(soc=61, current=-6.0, charge_on=False))
+        step(c, 300, S, on(8.0, soc=70))
+        d = step(c, 900, S, on(8.0, soc=71))
+        assert not d.guard_active and d.guard_above_soc == 60  # the guard is off
+        assert step(c, t, mode, reading(soc=71, charge_on=False)).guard_above_soc == reported
+
+
+@pytest.mark.parametrize("why", ["on", "calibration", "low cell"])
+def test_charging_above_the_band_for_another_reason_is_not_put_on_the_loads(why):
+    c = low_cell_ctl() if why == "low cell" else ctl()
+    if why == "on":
+        c.set_charging("on")
+    c._calibrating = why == "calibration"
+    draw = reading(soc=61, current=-6.0, charge_on=False)
+    for t in (60, 90):
+        step(c, t, S, draw)
+    d = step(c, 120, S, on(-6.0, soc=70))
+    assert d.guard_active and d.guard_above_soc is None
+
+
+# (i) weak solar with loads ends the guard once, then a strong charger comes
+def solar_then_strong(m):
+    return -6.0 if m < 5 or 30 <= m < 35 else 2.0 if m < 35 else 60.0
+
+
+# (iii) a strong charger whose current reads 0 now and then
+def strong_with_gaps(m):
+    return -6.0 if m < 5 else 0.0 if m % 9 == 0 else 60.0
+
+
+@pytest.mark.parametrize("current,soc", [(solar_then_strong, 61), (strong_with_gaps, 65)])
+def test_a_strong_charger_does_not_charge_far_above_the_band(current, soc):
+    seen = []
+    commands, _ = simulate(ctl(), 24, current, soc=soc, capacity_ah=100, seen=seen)
+    # what 60 A gives a 100 Ah battery in the 10 minutes, and a minute more
+    assert max(s for s, _ in seen) - soc <= 11
+    assert commands[-1][1] is Command.CHARGE_OFF and len(commands) <= 4
+
+
+# (ii) a strong charger and a load every half hour
+def strong_and_loads(m):
+    return -6.0 if m % 30 < 3 else 20.0
+
+
+def test_a_strong_charger_with_frequent_loads():
+    # The costly case, and there is no bound on the overshoot: each load starts the guard
+    # again, and each time the charger adds 10 minutes of charge. It fills the battery in
+    # some hours. What holds: that much per load at most, and one report.
+    seen = []
+    commands, _ = simulate(ctl(), 24, strong_and_loads, soc=65, capacity_ah=100, seen=seen)
+    soc = [s for s, _ in seen]
+    assert all(b - a <= 4 for a, b in zip(soc, soc[30:], strict=False))
+    assert len(commands) <= 96
+    reported = [d.guard_above_soc is not None for _, d in seen]
+    assert reported == sorted(reported) and reported[-1]
 
 
 def test_the_guard_ends_after_the_loads_have_been_gone_for_hours():
@@ -501,6 +632,24 @@ def test_a_low_cell_goes_on_charging_when_the_guard_ends():
         d = step(c, t, S, on(8.0, cells=(3.3, 3.0, 3.3, 3.3), ts=t))
     assert d.events == ("guard_off", "low_cell_on")
     assert d.wanted_on and d.command is Command.NONE
+
+
+@pytest.mark.parametrize("why", [
+    {"temp": -1.0}, {"temp": None}, {"temp": 200.0}, {"stale": True}])
+def test_a_guard_above_the_band_respects_the_cold_rule(why):
+    why = dict(why)
+    age = 301.0 if why.pop("stale", False) else 5.0
+    c = ctl()
+    for t in (0, 30):
+        step(c, t, S, reading(soc=61, current=-6.0, charge_on=False))
+    assert step(c, 60, S, on(20.0, soc=70)).guard_above_soc == 60
+    for i in range(1, 30):  # a load again, and the battery has switched charging off
+        t = 60 + 600 * i
+        r = reading(soc=70, current=-6.0, charge_on=False, ts=t, **why)
+        d = step(c, t, S, r, age=age)
+        assert d.guard_active and d.command is Command.NONE
+        assert (d.wanted_on is None) if age > 300 else d.cold_blocked
+        assert c.shutdown_command(r, age) is Command.NONE
 
 
 def test_discharge_guard_respects_cold_rule():

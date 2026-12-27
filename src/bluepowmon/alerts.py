@@ -97,6 +97,7 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "soc_falling": 2, "soc_falling_clear": 1, "soc_falling_hold_s": 0,
     "unrequested_mos_off_hold_s": 120,
     "discharge_guard_hold_s": 0,
+    "guard_above_band_hold_s": 0,
     "mos_warm_charge_off": 60.0, "mos_warm_charge_off_clear": 55.0,
     "mos_warm_charge_off_hold_s": 60,
     "capacity_drop": 0.95, "capacity_drop_clear": 0.96, "capacity_drop_hold_s": 0,
@@ -368,6 +369,10 @@ def _above_band(r: BatteryReading, v: _View) -> bool:
     return v.ctx.mode is Mode.STORAGE and r.soc > v.th["above_band"]
 
 
+def _guard_above(v: _View) -> bool:
+    return v.ctx.decision.guard_above_soc is not None
+
+
 def _mos_warm_charge_off(r: BatteryReading, v: _View) -> bool | None:
     t = MOS_T(v)
     return None if t is None else not r.charge_mos_on and t > v.th["mos_warm_charge_off"]
@@ -473,8 +478,13 @@ RULES: list[Rule] = [
                     + " path without being asked"),
     _rule("discharge_guard", "Discharge guard", W, _flag("guard_active"),
           _not(_flag("guard_active")),
-          lambda v: "Discharge guard on: charging stays allowed until the loads "
-                    "have been off for some hours"),
+          lambda v: "Discharge guard on: charging stays allowed until a charger has kept "
+                    "charging the battery for a while, or the loads have been off for "
+                    "some hours"),
+    _rule("guard_above_band", "Loads keep charging on above the storage band", W,
+          _when_battery(lambda r, v: _guard_above(v)), _not(_guard_above),
+          lambda v: "Loads keep overriding the storage band: state of charge "
+                    f"{SOC(v)}% (limit {v.ctx.decision.guard_above_soc}%)"),
     _rule("mos_warm_charge_off", "MOS warm with charge off", W,
           _when_battery(_mos_warm_charge_off), _cmp(MOS_T, le, "mos_warm_charge_off_clear"),
           lambda v: f"MOS temperature {MOS_T(v):.1f} C "

@@ -119,6 +119,7 @@ ROWS = [
           "soc_24h_ago": 51}),
     ("unrequested_mos_off", Tier.WARNING, {"battery": bat(discharge_mos_on=False)}, {}),
     ("discharge_guard", Tier.WARNING, {"decision": dec(guard_active=True)}, {}),
+    ("guard_above_band", Tier.WARNING, {"mode": S, "decision": dec(guard_above_soc=60)}, {}),
     ("mos_warm_charge_off", Tier.WARNING,
      {"battery": bat(charge_mos_on=False, mos_temp_c=61.0), "decision": dec(wanted_on=False)},
      {"battery": bat(charge_mos_on=False, mos_temp_c=55.0), "decision": dec(wanted_on=False)}),
@@ -425,6 +426,25 @@ def test_no_charge_current_clears_when_not_wanted():
     run(eng, [0, 600], mode=S, battery=bat(current=0.1))
     events = run(eng, [601], mode=S, battery=bat(current=0.1), decision=dec(wanted_on=False))
     assert kinds(events, "no_charge_current") == ["cleared"]
+
+
+def test_loads_above_the_band_show_the_present_state_of_charge():
+    eng = engine()
+
+    def shown():
+        return [a["message"] for a in eng.active() if a["key"] == "guard_above_band"]
+
+    above = {"mode": S, "decision": dec(guard_above_soc=60)}
+    assert kinds(run(eng, [0], battery=None, **above), "guard_above_band") == []
+    [ev] = [e for e in run(eng, [60], battery=bat(soc=64), **above)
+            if e.key == "guard_above_band"]
+    text = "Loads keep overriding the storage band: state of charge {}% (limit 60%)"
+    assert ev.kind == "raised" and ev.message == text.format(64)
+    assert kinds(run(eng, [120], battery=bat(soc=71), **above), "guard_above_band") == []
+    assert shown() == [text.format(71)]
+    run(eng, [180], battery=None, **above)
+    assert shown() == [text.format(71)]
+    assert kinds(run(eng, [240], mode=S, battery=bat(soc=59)), "guard_above_band") == ["cleared"]
 
 
 def test_no_charge_current_waits_for_the_end_of_the_discharge_guard():
