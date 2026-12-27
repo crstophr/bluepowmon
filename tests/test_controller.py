@@ -625,6 +625,25 @@ def test_shutdown_none_without_reading():
     assert ctl().shutdown_command(reading(charge_on=False), 301) is Command.NONE
 
 
+def test_shutdown_judges_the_cold_latch_by_its_fresh_reading():
+    def latched():
+        c = ctl()
+        step(c, 0, T, reading(temp=-1.0, charge_on=False))
+        return c
+
+    def command(c, temp, age=5):
+        return c.shutdown_command(reading(temp=temp, charge_on=False), age)
+
+    assert command(latched(), 2.0) is Command.CHARGE_ON  # recovered since the last step
+    c = latched()
+    assert command(c, 1.9) is Command.NONE  # between trip and recover
+    assert command(c, 20.0, age=301) is Command.NONE  # stale: allows nothing...
+    assert command(c, 1.9) is Command.NONE  # ...and is not remembered
+    assert command(c, None) is command(c, 200.0) is Command.NONE
+    assert command(c, 1.9) is Command.NONE
+    c = ctl()  # cold for the first time at shutdown
+    assert command(c, -1.0) is command(c, 1.0) is Command.NONE
+
 
 # --- undelivered writes: alert after write_undelivered_s, then slow down ----------
 

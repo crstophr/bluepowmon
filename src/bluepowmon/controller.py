@@ -390,6 +390,7 @@ class ChargeController:
     ) -> Command:
         if not self._fresh(reading, reading_age_s):
             return Command.NONE
+        self._update_cold_latch(reading)  # it may be newer than the last step
         if reading.charge_mos_on or self._cold_blocks(reading):
             return Command.NONE
         return Command.CHARGE_ON
