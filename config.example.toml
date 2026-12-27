@@ -127,7 +127,7 @@ deadman_fail_suffix = "/fail"
 # Seconds between repeats of an urgent alert. A repeat has the values of the last reading,
 # or the present length of a silence. An alert that keeps coming back (raised 3 times
 # within 6 hours) is one alert until it has stayed away for 6 hours; an urgent one is
-# repeated only while its cause is present.
+# sent when it comes back, at most once in this time, and repeated while its cause is present.
 urgent_repeat_s = 1800
 
 [alerts]

@@ -1089,6 +1089,7 @@ AGAIN = (". This keeps coming back, so it is reported as one alert until it has 
          "for 6 hours")
 LOW, OK = {"battery": bat(soc=24)}, {"battery": bat(soc=55)}
 URGENT_LOW = {"battery": bat(soc=14)}
+BACK = "Back again: State of charge 14% (limit 15%)" + AGAIN
 
 
 def shown(eng, key):
@@ -1199,8 +1200,7 @@ def test_an_urgent_recurring_alert_repeats_in_one_stream():
     for m in range(2460, 2400 + 4 * HOUR, 60):
         sent += run(eng, [m], **(URGENT_LOW if (m // 600) % 2 == 0 else LOW))
     repeats = [e for e in sent if e.key == "soc_urgent"]
-    assert {e.kind for e in repeats} == {"repeat"}
-    assert repeats[0].message == "Still active: State of charge 14% (limit 15%)" + AGAIN
+    assert {(e.kind, e.message) for e in repeats} == {("raised", BACK)}
     times = [e.wall - WALL for e in repeats]
     assert all(b - a >= 1800 for a, b in zip(times, times[1:], strict=False))
     assert 5 <= len(times) <= 8
@@ -1209,9 +1209,83 @@ def test_an_urgent_recurring_alert_repeats_in_one_stream():
 def test_an_urgent_recurring_alert_does_not_repeat_while_it_is_away():
     eng = recurring(URGENT_LOW, LOW, repeat=1800)
     assert kinds(run(eng, range(3000, 3000 + 2 * HOUR, 60), **LOW), "soc_urgent") == []
-    # back after more than the repeat time: told at once
-    back = run(eng, [3000 + 2 * HOUR], **URGENT_LOW)
-    assert kinds(back, "soc_urgent") == ["repeat"]
+    # back after more than the repeat time: told at once, and repeated from then on
+    back = 3000 + 2 * HOUR
+    [ev] = run(eng, [back], **URGENT_LOW)
+    assert (ev.key, ev.kind, ev.message) == ("soc_urgent", "raised", BACK)
+    assert kinds(run(eng, [back + 60, back + 1799], **URGENT_LOW), "soc_urgent") == []
+    [ev] = run(eng, [back + 1800], **URGENT_LOW)
+    assert (ev.kind, ev.message) == (
+        "repeat", "Still active: State of charge 14% (limit 15%)" + AGAIN)
+
+
+def test_an_urgent_return_soon_after_a_message_is_told_when_the_next_one_is_due():
+    eng = recurring(URGENT_LOW, LOW, repeat=1800)  # the last message is of 2400
+    run(eng, [3000], **LOW)
+    assert run(eng, [3600, 4199], **URGENT_LOW) == []
+    [ev] = run(eng, [4200], **URGENT_LOW)
+    assert (ev.kind, ev.message) == ("raised", BACK)
+    assert kinds(run(eng, [5999, 6000], **URGENT_LOW), "soc_urgent") == ["repeat"]
+
+
+@pytest.mark.parametrize("first", [[], [URGENT_LOW]], ids=["away", "still there"])
+def test_an_urgent_alert_that_returns_after_a_restart_is_sent_at_once(first):
+    snap = json.loads(json.dumps(recurring(URGENT_LOW, LOW).snapshot()))
+    eng = engine(saved=snap, soc_low_hold_s=0, soc_urgent_hold_s=0)
+    for n, state in enumerate([*first, LOW]):
+        assert kinds(run(eng, [n * 60], **state), "soc_urgent") == []
+    [ev] = run(eng, [600], **URGENT_LOW)
+    assert (ev.key, ev.kind, ev.tier, ev.message) == (
+        "soc_urgent", "raised", Tier.URGENT, BACK)
+    # once per repeat time, also when it goes and comes back
+    run(eng, [660], **LOW)
+    assert run(eng, [720], **URGENT_LOW) == []
+
+
+def test_an_urgent_recurring_alert_still_present_after_a_restart_waits_for_its_repeat():
+    eng = engine(saved=recurring(URGENT_LOW, LOW).snapshot(), soc_urgent_hold_s=0)
+    assert kinds(run(eng, [0, 1799], **URGENT_LOW), "soc_urgent") == []
+    assert kinds(run(eng, [1800], **URGENT_LOW), "soc_urgent") == ["repeat"]
+
+
+MISMATCHED = {"charger": chg(battery_voltage=13.6)}
+# voltage_mismatch has no opinion then
+MOS_OFF = {"battery": bat(charge_mos_on=False), "decision": dec(wanted_on=False)}
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_recurring_alert_without_data_for_a_day_clears(restart):
+    eng = recurring(MISMATCHED, {}, voltage_mismatch_hold_s=0)
+    run(eng, [3000])
+    if restart:
+        eng = engine(saved=eng.snapshot())
+    day = 24 * HOUR
+    assert run(eng, [3060, 3060 + day - 1], **MOS_OFF) == []
+    [ev] = run(eng, [3060 + day, 3120 + 2 * day], **MOS_OFF)
+    assert (ev.key, ev.kind) == ("voltage_mismatch", "cleared")
+    assert eng.active() == []
+
+
+def test_a_day_without_data_does_not_clear_an_alert_that_was_present():
+    """As for any other alert: the battery may be silent because it is empty."""
+    eng = recurring(URGENT_LOW, LOW)
+    late = 2460 + 30 * 24 * HOUR
+    assert "cleared" not in kinds(run(eng, [2460, late], battery=None), "soc_urgent")
+    assert shown(eng, "soc_urgent") == "State of charge 14% (limit 15%)" + AGAIN
+    again = engine(saved=eng.snapshot())  # and after a restart, once it has been seen
+    run(again, [0], **URGENT_LOW)
+    assert "cleared" not in kinds(run(again, [60, late], battery=None), "soc_urgent")
+
+
+def test_a_silence_goes_on_after_a_day():
+    eng = engine()
+    gone = {"battery": None, "battery_age_s": 7200.0}
+    for t in (0, 1200):
+        run(eng, [t], **gone)
+        run(eng, [t + 600])
+    assert "cleared" not in kinds(
+        run(eng, range(2400, 2400 + 72 * HOUR, HOUR), **gone), "battery_silent_urgent")
+    assert "battery_silent_urgent" in eng.snapshot()["recurring"]
 
 
 def test_the_urgent_alert_is_sent_while_the_warning_is_recurring():
@@ -1281,6 +1355,7 @@ def test_raises_before_a_restart_are_counted_by_the_clock(off_s, counted):
     {"recurring": None}, {"recurring": "soc_low"}, {"recurring": [1, None, ["soc_low"], {}]},
     {"recurring": ["soc_urgent", "gone"]},  # not active, not known
     {"raises": None}, {"raises": [1]}, {"raises": {"soc_low": 5, "gone": [WALL, WALL]}},
+    {"raises": {"soc_low": [10**400, -10**400, 10**300]}},
     {"raises": {"soc_low": ["x", None, True, float("nan"), float("inf"), [1]]}}])
 def test_a_malformed_recurring_state_is_ignored(saved):
     eng = engine(saved={"active": {"soc_low": "warning"}, "notes": [], **saved},

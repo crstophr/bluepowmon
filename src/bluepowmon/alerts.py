@@ -11,7 +11,8 @@ hold; False resets it). One loop in AlertEngine.evaluate runs them all.
 
 An alert that keeps coming back is reported once. Its FLAP_COUNT-th raise within
 FLAP_WINDOW_S makes it recurring: from then on it stays active, and its returns and
-clears are not sent, until it has stayed away for FLAP_WINDOW_S.
+clears are not sent, until it has stayed away for FLAP_WINDOW_S. Only an urgent one
+is sent when it returns, at most once per repeat time.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from bluepowmon.readings import (
 
 FLAP_COUNT = 3  # raises...
 FLAP_WINDOW_S = 6 * 3600  # ...within this time make an alert recurring
+FLAP_NO_DATA_S = 24 * 3600  # a recurring alert that is away ends after so long without data
 _RECURRING_TEXT = ("This keeps coming back, so it is reported as one alert until it has stayed "
                    f"away for {FLAP_WINDOW_S // 3600} hours")
 
@@ -635,6 +637,7 @@ _EVENT_MESSAGES: dict[str, str] = {
     ),
 }
 _NOTE_KEYS = ("expected_cold_charge", "expected_over_voltage")
+_MAX_WALL = 1e11  # a saved time beyond this (the year 5138) is not one
 _AWAY = -1  # in place of a trigger's number: the timer of a recurring alert that is away
 
 
@@ -660,6 +663,10 @@ class AlertEngine:
         self._pending: dict[tuple[str, int], float] = {}
         self._paused: dict[tuple[str, int], float] = {}  # when each hold timer was paused
         self._last_repeat: dict[str, float | None] = {}
+        self._told: set[str] = set()  # active alerts with a message since the start
+        self._untold: set[str] = set()  # recurring ones that returned without a message
+        # recurring since before a restart, and no data yet that says if they are away
+        self._unseen: set[str] = set()
         self._cold_warm_since: float | None = None
         self._messages: dict[str, str] = {}
         if saved:
@@ -687,9 +694,14 @@ class AlertEngine:
 
     def _text(self, rule: Rule) -> str:
         """The message of an active alert, as it is shown and sent."""
-        text = (f"{rule.title}: cleared for now" if rule.key in self._away
-                else self._messages.get(rule.key, rule.title))
-        return f"{text}. {_RECURRING_TEXT}" if rule.key in self._recurring else text
+        key = rule.key
+        if key not in self._away:
+            text = self._messages.get(key, rule.title)
+        elif any((key, i) in self._pending for i in range(len(rule.triggers))):
+            text = f"{rule.title}: present again, but not yet long enough to count"
+        else:
+            text = f"{rule.title}: cleared for now"
+        return f"{text}. {_RECURRING_TEXT}" if key in self._recurring else text
 
     # --- persistence ---------------------------------------------------------
 
@@ -724,12 +736,13 @@ class AlertEngine:
         recurring = saved.get("recurring")
         if isinstance(recurring, list):
             self._recurring = {k for k in recurring if isinstance(k, str) and k in self._active}
+            self._unseen = set(self._recurring)
         raises = saved.get("raises")
         if isinstance(raises, dict):
             for key, walls in raises.items():
                 if key in keys and isinstance(walls, list):
                     times = [(None, w) for w in walls
-                             if type(w) in (int, float) and math.isfinite(w)]
+                             if type(w) in (int, float) and 0 <= w < _MAX_WALL]
                     if times:
                         self._raises[key] = times
 
@@ -753,10 +766,20 @@ class AlertEngine:
         key, mono = rule.key, v.ctx.mono
         if key in self._active and key not in self._away:
             if not rule.clear(v):
+                if key in self._unseen:
+                    if all(t.cond(v) is None for t in rule.triggers):
+                        if self._no_data_long(key, mono):
+                            return self._clear(rule, v)
+                    else:
+                        self._unseen.discard(key)
                 return self._still_active(rule, v)
             if key not in self._recurring:
                 return self._clear(rule, v)
             self._away.add(key)
+            self._unseen.discard(key)
+            self._untold.discard(key)
+            if key not in self._told:  # its repeat time ran from the restart, not a message
+                self._last_repeat.pop(key, None)
             self._held_s((key, _AWAY), True, mono)
             return None
         opinion = None
@@ -769,9 +792,14 @@ class AlertEngine:
                 opinion = True
         if key in self._away:
             away = self._held_s((key, _AWAY), opinion, mono)
-            if away is not None and away >= FLAP_WINDOW_S:
+            if (self._no_data_long(key, mono) if away is None else away >= FLAP_WINDOW_S):
                 return self._clear(rule, v)
         return None
+
+    def _no_data_long(self, key: str, mono: float) -> bool:
+        """Whether there was nothing to judge the alert by for FLAP_NO_DATA_S. Call it on
+        each evaluate without data."""
+        return mono - self._paused.setdefault((key, _AWAY), mono) >= FLAP_NO_DATA_S
 
     def _held_s(self, k: tuple[str, int], result: bool | None, mono: float) -> float | None:
         """How long the condition with this timer has been true, None if it is not now."""
@@ -794,7 +822,8 @@ class AlertEngine:
         self._messages.pop(key, None)
         self._members.pop(key, None)
         self._recurring.discard(key)
-        self._away.discard(key)
+        for keys in (self._away, self._told, self._untold, self._unseen):
+            keys.discard(key)
         self._stop_timers(rule)
         return AlertEvent(v.ctx.wall, key, tier, "cleared", f"Cleared: {rule.title}")
 
@@ -806,20 +835,28 @@ class AlertEngine:
     def _still_active(self, rule: Rule, v: _View, worse: bool = False) -> AlertEvent | None:
         """Follow an alert whose condition is present. It is sent again if its tier is
         worse now or a new flag joined it, and repeated if it is urgent."""
-        key, mono, wall = rule.key, v.ctx.mono, v.ctx.wall
-        tier = self._active[key]
+        key, mono = rule.key, v.ctx.mono
         if self._update(rule, v) or worse:
-            self._last_repeat[key] = mono
-            return AlertEvent(wall, key, tier, "raised", self._text(rule))
-        if tier is Tier.URGENT:
+            return self._tell(rule, v, "raised")
+        if self._active[key] is Tier.URGENT:
             last = self._last_repeat.get(key)
+            due = last is not None and mono - last >= self._repeat_s
+            if key in self._untold and (due or last is None):
+                # not a repeat: the dispatcher drops one that it cannot deliver at once
+                return self._tell(rule, v, "raised", "Back again: ")
+            if due:
+                return self._tell(rule, v, "repeat", "Still active: ")
             if last is None:
                 self._last_repeat[key] = mono
-            elif mono - last >= self._repeat_s:
-                self._last_repeat[key] = mono
-                return AlertEvent(wall, key, tier, "repeat",
-                                  f"Still active: {self._text(rule)}")
         return None
+
+    def _tell(self, rule: Rule, v: _View, kind: str, prefix: str = "") -> AlertEvent:
+        """A message about an active alert. The time to its next repeat starts."""
+        key = rule.key
+        self._last_repeat[key] = v.ctx.mono
+        self._told.add(key)
+        self._untold.discard(key)
+        return AlertEvent(v.ctx.wall, key, self._active[key], kind, prefix + self._text(rule))
 
     def _update(self, rule: Rule, v: _View) -> bool:
         """Bring the message of an active alert up to date, if there is data for it.
@@ -850,18 +887,18 @@ class AlertEngine:
         self._stop_timers(rule)
         if key in self._recurring:  # it was away and is back
             self._away.discard(key)
+            self._untold.add(key)
             tiers = list(Tier)
             worse = tiers.index(tier) < tiers.index(self._active[key])
             if worse:
                 self._active[key] = tier
             return self._still_active(rule, v, worse)
         self._active[key] = tier
-        self._last_repeat[key] = v.ctx.mono
         if rule.members is not None:
             self._members[key] = set(rule.members(v) or ())
         self._messages[key] = rule.message(v)
         self._count_raise(key, v.ctx)
-        return AlertEvent(v.ctx.wall, key, tier, "raised", self._text(rule))
+        return self._tell(rule, v, "raised")
 
     def _count_raise(self, key: str, ctx: Context) -> None:
         """Note the raise. The alert is recurring if there were enough of them lately."""

@@ -1053,10 +1053,13 @@ async def test_weak_solar_below_the_band_reports_no_charge_current_as_one_alert(
     again = (". This keeps coming back, so it is reported as one alert until it has stayed "
              "away for 6 hours")
     for n in range(3 * 27, 24 * 60):
-        if n % 27 >= 12:
-            assert seen[n] == {key: "No charge current: cleared for now" + again}, n
-        elif n % 27 >= 10:
-            assert seen[n] == {key: "Charging wanted but current is -6.0 A" + again}, n
+        if n % 27 < 10:  # within the hold time of 600 s
+            text = "No charge current: present again, but not yet long enough to count"
+        elif n % 27 < 12:
+            text = "Charging wanted but current is -6.0 A"
+        else:
+            text = "No charge current: cleared for now"
+        assert seen[n] == {key: text + again}, n
     # the alert state is written once at the start and with each of the five
     assert len([c for c in spy.calls if c == ("set_state", "alerts")]) == 6
 
