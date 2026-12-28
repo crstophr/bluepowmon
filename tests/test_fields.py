@@ -8,6 +8,7 @@ import pytest
 import test_renogy
 import test_wattcycle
 from test_history import BATTERY_FIELDS, CHARGER_FIELDS
+from wattcycle_ble.models import WarningInfo
 
 from bluepowmon.drivers import Field, check_fields, registry
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
@@ -44,7 +45,7 @@ def test_fakes_declare_the_real_fields():
 def test_no_field_reaches_identity(cls):
     for f in cls.fields:
         form, *args = f.source
-        if form == "product":
+        if form in ("product", "words"):
             continue
         column = args[0]
         if column == "details":
@@ -69,6 +70,7 @@ def test_battery_fields():
     assert fields["charge_mos_on"].stepped and fields["discharge_mos_on"].stepped
     assert {k for k, f in fields.items() if f.overview} == {
         "soc", "voltage", "current", "power", "cell_temp_c"}
+    assert {k for k, f in fields.items() if f.signed} == {"current", "power"}
 
 
 def test_charger_fields():
@@ -85,9 +87,12 @@ def test_charger_fields():
         "max_battery_voltage_today": ("V", 0.1),
         "max_charge_current_today": ("A", 0.01),
     }
-    assert fields["total_energy_high"].unit == ""
+    # the two words stay, for the links to their charts
+    assert fields["total_energy"].source == ("words", "total_energy_high", "total_energy_low")
+    assert fields["total_energy"].unit == "Wh" and not fields["total_energy"].raw
     assert {k for k, f in fields.items() if f.overview} == {
         "charging_state", "charge_current", "pv_power", "alternator_power"}
+    assert not any(f.signed for f in fields.values())  # its registers are unsigned
 
 
 BAD_FIELDS = {
@@ -106,7 +111,27 @@ BAD_FIELDS = {
     "product of a product": (
         field(), field(key="p", source=("product", "a", "a")),
         field(key="q", source=("product", "p", "a"))),
+    "one word": (field(), field(key="w", source=("words", "a"))),
+    "missing word": (field(), field(key="w", source=("words", "a", "b"))),
+    "words of a product": (
+        field(), field(key="p", source=("product", "a", "a")),
+        field(key="w", source=("words", "p", "a"))),
+    "product of words": (
+        field(), field(key="w", source=("words", "a", "a")),
+        field(key="p", source=("product", "w", "a"))),
+    "scaled words": (field(), field(key="w", source=("words", "a", "a"), scale=0.1)),
     "not a field": ("soc",),
+    "bits of a quantity": (field(bits=((1, "Hot"),)),),
+    "bits and states": (field(stepped=True, bits=((1, "Hot"),), states=((0, "Off"),)),),
+    "bits without names": (field(stepped=True, bits=(1, 2)),),
+    "bits in a list": (field(stepped=True, bits=[(1, "Hot")]),),
+    "bit twice": (field(stepped=True, bits=((1, "Hot"), (1, "Cold"))),),
+    "empty bit name": (field(stepped=True, bits=((1, ""),)),),
+    "no bit": (field(stepped=True, bits=((0, "Hot"),)),),
+    "two bits": (field(stepped=True, bits=((3, "Hot"),)),),
+    "negative bit": (field(stepped=True, bits=((-1, "Hot"),)),),
+    "bit too high for the page": (field(stepped=True, bits=((1 << 31, "Hot"),)),),
+    "text bit": (field(stepped=True, bits=(("1", "Hot"),)),),
     "states of a quantity": (field(states=((0, "Off"),)),),
     "states without names": (field(stepped=True, states=(0, 1)),),
     "states in a list": (field(stepped=True, states=[(0, "Off")]),),
@@ -136,6 +161,10 @@ def test_states_of_numbers_and_texts_are_good():
     check_fields((field(stepped=True, states=((0, "Off"), (2, "Boost"), ("idle", "Idle"))),))
 
 
+def test_bits_are_good():
+    check_fields((field(stepped=True, bits=((1, "Hot"), (1 << 30, "Cold"))),))
+
+
 def test_states_are_named_where_their_meaning_is_known():
     """As docs/protocols.md and docs/app-commands.md have them, and no others."""
     battery, charger = (
@@ -147,7 +176,59 @@ def test_states_are_named_where_their_meaning_is_known():
         (10, "Hybrid"))}
     switches = {"charge_mos_on", "discharge_mos_on",
                 *(f"cell_{n}_balancing" for n in range(1, 5))}
-    assert battery == dict.fromkeys(switches, ((0, "off"), (1, "on")))
+    normal = {"cell_temp_1_state", "cell_temp_2_state", *(f"warning_{name}_state" for name in (
+        "voltage", "charge_current", "discharge_current", "mos_temperature", "pcb_temperature"))}
+    assert battery == {
+        **dict.fromkeys(switches, ((0, "off"), (1, "on"))),
+        **dict.fromkeys(normal, ((0, "normal"),)),
+        **{f"cell_{n}_state": ((0, "normal"), (2, "over-voltage warning"))
+           for n in range(1, 5)},
+        "warning_battery_mode": ((0, "not charging"), (1, "charging"))}
+
+
+# how the library names what our bits are called
+LIBRARY_NAMES = {
+    "cell over-voltage": "cell_overcharge", "cell under-voltage": "cell_overdischarge",
+    "pack over-voltage": "total_overcharge", "pack under-voltage": "total_overdischarge",
+    "charge over-current": "charge_overcurrent",
+    "discharge over-current": "discharge_overcurrent", "hardware": "hardware",
+    "charge voltage high": "charge_voltage_high", "charge too hot": "charge_high_temp",
+    "discharge too hot": "discharge_high_temp", "charge too cold": "charge_low_temp",
+    "discharge too cold": "discharge_low_temp", "MOS too hot": "mos_high_temp",
+    "surroundings too hot": "env_high_temp", "surroundings too cold": "env_low_temp",
+    "cell": "cell", "charge MOS": "charge_mos", "discharge MOS": "discharge_mos",
+    "temperature sensor": "temperature"}
+
+
+@pytest.mark.parametrize("register, said", [
+    ("status_register_1", "protections"), ("status_register_2", "protections"),
+    ("status_register_5", "faults"), ("warning_register_1", "warnings"),
+    ("warning_register_2", "warnings")])
+def test_battery_bits_are_those_of_the_library(register, said):
+    names = dict(by_key(WattcycleBattery)[f"warning_{register}"].bits)
+    for bit in range(16):
+        flags = getattr(WarningInfo(**{register: 1 << bit}), said)
+        assert flags == [LIBRARY_NAMES[names[1 << bit]]] if 1 << bit in names else not flags
+
+
+def test_charger_fault_bits():
+    """As docs/app-commands.md has them."""
+    fields = by_key(RenogyCharger)
+    first, second = dict(fields["fault_bits"].bits), dict(fields["fault_bits_2"].bits)
+    assert first[1 << 1] == "starter battery low voltage" and first[1 << 11] == "low temperature"
+    assert second[1 << 0] == "battery over-discharge" and second[1 << 12] == "solar reversed"
+    assert (len(first), len(second)) == (7, 11)
+
+
+def test_raw_fields():
+    battery, charger = ({k for k, f in by_key(cls).items() if f.raw}
+                        for cls in (WattcycleBattery, RenogyCharger))
+    assert battery == {f"{part}_{name}_count" for part in ("analog", "warning")
+                       for name in ("cell", "temperature")}
+    assert charger == {"solar_power_reported", "charge_power_reported", "total_energy_high",
+                       "total_energy_low", *(k for k in by_key(RenogyCharger)
+                                             if k.startswith("register_"))}
+    assert "register_36" in charger
 
 
 def test_good_paths_and_a_product_before_its_factors():
@@ -197,9 +278,11 @@ async def charger_reading():
 def value(db, table, fields, key):
     """What a field's source yields for the one stored row."""
     form, *args = fields[key].source
-    if form == "product":
+    if form in ("product", "words"):
         a, b = (value(db, table, fields, k) for k in args)
-        return None if a is None or b is None else a * b
+        if a is None or b is None:
+            return None
+        return a * b if form == "product" else a * 65536 + b
     column, params = args[0], ()
     if form == "column":
         sql = column

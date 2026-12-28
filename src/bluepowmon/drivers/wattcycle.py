@@ -147,36 +147,54 @@ def _coldest_cell(reading: BatteryReading) -> float | None:
 _SETTINGS = (
     Setting(key="charge_voltage_limit", title="Charge voltage limit", kind="number",
             unit="V", lo=13.8, hi=14.6, step=0.1,
+            help="The battery stops charging above this voltage, until it has fallen to the "
+                 "recover value.",
             limit=Limit(_voltage, above=True, stops="charging")),
     Setting(key="charge_current_limit", title="Charge current limit", kind="number",
             unit="A", lo=10, hi=210, step=1,
+            help="The battery stops charging when more current than this flows into it.",
             limit=Limit(lambda r: r.current, above=True, stops="charging")),
     Setting(key="discharge_current_limit", title="Discharge current limit", kind="number",
             unit="A", lo=10, hi=210, step=1, warning=_CURRENT_WARNING, dangerous=True,
+            help="The battery cuts its output when more current than this is drawn.",
             limit=Limit(lambda r: -r.current, above=True, stops="discharging")),
     Setting(key="discharge_cutoff_voltage", title="Discharge cut-off voltage",
             kind="number", unit="V", lo=10.0, hi=12.0, step=0.1,
+            help="The battery cuts its output below this voltage, until it has risen to the "
+                 "recover value.",
             warning=_CUTOFF_WARNING, limit=Limit(_voltage, above=False, stops="discharging")),
     Setting(key="charge_high_temp", title="Charge high temperature limit", kind="number",
             unit="C", lo=40, hi=55, step=1,
+            help="The battery stops charging while a cell is hotter than this, until it has "
+                 "cooled to the recover value.",
             limit=Limit(_hottest_cell, above=True, stops="charging")),
     Setting(key="charge_low_temp", title="Charge low temperature limit", kind="number",
             unit="C", lo=0, hi=10, step=1,
+            help="Below this cell temperature the battery stops charging, and bluepowmon does "
+                 "not switch charging on, until the recover value is reached.",
             limit=Limit(_coldest_cell, above=False, stops="charging")),
     Setting(key="discharge_high_temp", title="Discharge high temperature limit",
             kind="number", unit="C", lo=45, hi=60, step=1,
+            help="The battery cuts its output while a cell is hotter than this, until it has "
+                 "cooled to the recover value.",
             warning=_DISCHARGE_HOT_WARNING,
             limit=Limit(_hottest_cell, above=True, stops="discharging")),
     Setting(key="discharge_low_temp", title="Discharge low temperature limit",
             kind="number", unit="C", lo=-20, hi=5, step=1,
+            help="The battery cuts its output while a cell is colder than this, until it has "
+                 "warmed to the recover value.",
             warning=_DISCHARGE_COLD_WARNING,
             limit=Limit(_coldest_cell, above=False, stops="discharging")),
     Setting(key="sleep_timeout", title="Sleep timeout", kind="number",
             unit="min", lo=5, hi=60, step=1),
     Setting(key="parallel_mode", title="Parallel mode", kind="switch",
+            help="After a cell over-voltage, charging resumes once the cell is down to 3.54 V "
+                 "with this on, and 3.35 V with it off.",
             warning="Writes several protection voltages; it also resets the charge "
                     "voltage limit to 14.6 V."),
     Setting(key="discharge", title="Discharge", kind="switch", live=True,
+            help="The battery's output: off cuts the power to everything on it, and only the "
+                 "phone app can switch it on again.",
             warning=_DISCHARGE_WARNING, warning_value=False, dangerous=True),
 )
 
@@ -184,6 +202,37 @@ _SETTINGS = (
 
 
 _ON_OFF = ((0, "off"), (1, "on"))
+_NORMAL = ((0, "normal"),)
+# 2 was seen once, while that cell had the over-voltage warning
+_CELL_STATES = (*_NORMAL, (2, "over-voltage warning"))
+# seen: 1 while charging, 0 at rest
+_BATTERY_MODES = ((0, "not charging"), (1, "charging"))
+
+
+def _flags(*names: str) -> tuple[tuple[int, str], ...]:
+    """Names of the bits from the lowest on."""
+    return tuple((1 << i, name) for i, name in enumerate(names))
+
+
+# The bits as wattcycle_ble's WarningInfo has them. The order of the last three
+# differs between the second protection and the second warning register.
+_VOLTAGE_BITS = _flags(
+    "cell over-voltage", "cell under-voltage", "pack over-voltage", "pack under-voltage",
+    "charge over-current", "discharge over-current", "hardware", "charge voltage high")
+_TEMP_BITS = ("charge too hot", "discharge too hot", "charge too cold", "discharge too cold")
+_REGISTERS = (  # (name in the details, title, bits)
+    ("status_register_1", "Protections (register 1)", _VOLTAGE_BITS),
+    ("status_register_2", "Protections (register 2)", _flags(
+        *_TEMP_BITS, "MOS too hot", "surroundings too hot", "surroundings too cold")),
+    # confirmed on the bench (docs/protocols.md)
+    ("status_register_3", "Switch state (register 3)", (
+        (_CHARGE_MOS_BIT, "charging switch on"), (_DISCHARGE_MOS_BIT, "discharging switch on"))),
+    ("status_register_5", "Faults (register 5)", _flags(
+        "cell", "charge MOS", "discharge MOS", "temperature sensor")),
+    ("warning_register_1", "Warnings (register 1)", _VOLTAGE_BITS),
+    ("warning_register_2", "Warnings (register 2)", _flags(
+        *_TEMP_BITS, "surroundings too hot", "surroundings too cold", "MOS too hot")),
+)
 
 
 def _column(key: str, title: str, unit: str, group: str, **kw: Any) -> Field:
@@ -195,12 +244,12 @@ def _detail(key: str, title: str, unit: str, group: str, path: str,
     return Field(key, title, unit, group, ("json", "details", path), **kw)
 
 
-def _reported(part: str, name: str, title: str, unit: str = "", *, code: bool = False) -> Field:
+def _reported(part: str, name: str, title: str, unit: str = "", **kw: Any) -> Field:
     """A number of details["analog"] or details["warning"] that has no column
     field. The key says which reply it is from."""
     return _detail(f"{part}_{name}", title, unit,
                    "Status codes" if part == "warning" else "Battery report",
-                   f"$.{part}.{name}", stepped=code)
+                   f"$.{part}.{name}", **kw)
 
 
 # The unit tested has four cells; the recorded reading has two cell sensors.
@@ -211,8 +260,9 @@ _CELLS, _CELL_SENSORS = range(4), range(2)
 _FIELDS = (
     _column("soc", "State of charge", "%", "Charge", overview=True),
     _column("voltage", "Voltage", "V", "Charge", overview=True),
-    _column("current", "Current", "A", "Charge", overview=True),
-    Field("power", "Power", "W", "Charge", ("product", "voltage", "current"), overview=True),
+    _column("current", "Current", "A", "Charge", overview=True, signed=True),
+    Field("power", "Power", "W", "Charge", ("product", "voltage", "current"), overview=True,
+          signed=True),
     _column("remaining_ah", "Remaining capacity", "Ah", "Charge"),
     _column("full_ah", "Full capacity", "Ah", "Charge"),
     *(Field(f"cell_{n + 1}", f"Cell {n + 1} voltage", "V", "Cells",
@@ -223,12 +273,13 @@ _FIELDS = (
     *(_detail(f"cell_{n + 1}_balancing", f"Cell {n + 1} balancing", "", "Cells",
               f"$.warning.balance_states[{n}]", stepped=True, states=_ON_OFF) for n in _CELLS),
     *(_detail(f"cell_{n + 1}_state", f"Cell {n + 1} state", "", "Cells",
-              f"$.warning.cell_states[{n}]", stepped=True) for n in _CELLS),
+              f"$.warning.cell_states[{n}]", stepped=True, states=_CELL_STATES) for n in _CELLS),
     _column("cell_temp_c", "Coldest cell temperature", "C", "Temperatures", overview=True),
     *(_detail(f"cell_temp_{n + 1}", f"Cell sensor {n + 1} temperature", "C", "Temperatures",
               f"$.analog.cell_temperatures[{n}]") for n in _CELL_SENSORS),
     *(_detail(f"cell_temp_{n + 1}_state", f"Cell sensor {n + 1} state", "", "Temperatures",
-              f"$.warning.cell_temperature_states[{n}]", stepped=True) for n in _CELL_SENSORS),
+              f"$.warning.cell_temperature_states[{n}]", stepped=True, states=_NORMAL)
+      for n in _CELL_SENSORS),
     _column("mos_temp_c", "MOS temperature", "C", "Temperatures"),
     _column("pcb_temp_c", "Board temperature", "C", "Temperatures"),
     _column("charge_mos_on", "Charging switch", "", "Switches", stepped=True,
@@ -237,20 +288,18 @@ _FIELDS = (
             states=_ON_OFF),
     _reported("analog", "design_capacity", "Design capacity", "Ah"),
     _reported("analog", "cycle_number", "Charge cycles"),
-    _reported("analog", "cell_count", "Cell count"),
-    _reported("analog", "temperature_count", "Temperature sensor count"),
-    _reported("warning", "battery_mode", "Battery mode", code=True),
-    *(_reported("warning", f"status_register_{n}", f"Status register {n}", code=True)
-      for n in (1, 2, 3, 5)),
-    *(_reported("warning", f"warning_register_{n}", f"Warning register {n}", code=True)
-      for n in (1, 2)),
-    _reported("warning", "voltage_state", "Voltage state", code=True),
-    _reported("warning", "charge_current_state", "Charge current state", code=True),
-    _reported("warning", "discharge_current_state", "Discharge current state", code=True),
-    _reported("warning", "mos_temperature_state", "MOS temperature state", code=True),
-    _reported("warning", "pcb_temperature_state", "Board temperature state", code=True),
-    _reported("warning", "cell_count", "Cell count in status reply"),
-    _reported("warning", "temperature_count", "Sensor count in status reply"),
+    _reported("analog", "cell_count", "Cell count", raw=True),
+    _reported("analog", "temperature_count", "Temperature sensor count", raw=True),
+    _reported("warning", "battery_mode", "Battery mode", stepped=True, states=_BATTERY_MODES),
+    *(_reported("warning", name, title, stepped=True, bits=bits)
+      for name, title, bits in _REGISTERS),
+    *(_reported("warning", f"{name}_state", f"{title} state", stepped=True, states=_NORMAL)
+      for name, title in (
+          ("voltage", "Voltage"), ("charge_current", "Charge current"),
+          ("discharge_current", "Discharge current"), ("mos_temperature", "MOS temperature"),
+          ("pcb_temperature", "Board temperature"))),
+    _reported("warning", "cell_count", "Cell count in status reply", raw=True),
+    _reported("warning", "temperature_count", "Sensor count in status reply", raw=True),
 )
 
 

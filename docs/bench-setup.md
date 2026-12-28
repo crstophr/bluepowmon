@@ -212,7 +212,7 @@ What to know:
 - If the service was killed while Bluetooth was off, or Bluetooth cannot be switched on again, the service switches it on when it starts, and tries again every minute until it works. So Bluetooth that you switch off by hand is switched on at the next start of the service, unless `recover = false`.
 - No step begins while a device is being talked to, or while the service is stopping. Open connections are ended first.
 - After a restart of the service `bluetooth` the adapter must be switched on by itself: `bluetoothctl show` must say `Powered: yes`. BlueZ does that by default from 5.65 on; with an older one set `AutoEnable=true` in `/etc/bluetooth/main.conf`.
-- Wi-Fi and Bluetooth share one radio on many Pi boards. Whether the steps disturb Wi-Fi has not been tried.
+- Wi-Fi and Bluetooth share one radio on many Pi boards. Whether the steps disturb Wi-Fi, or the hotspot of the [Wi-Fi service](wifi.md), has not been tried.
 
 ## 10. Checks for the first bench session
 
@@ -287,10 +287,28 @@ On a new card:
    journalctl -u bluepowmon -f
    ```
 
-6. Do section 8, and section 9 if you had set up its commands.
+6. Do section 8, section 9 if you had set up its commands, and section 12 if you used the Wi-Fi service: its networks, options and hotspot password were on the old card.
 7. Check the mode and the other options of each battery on the web page: they are those of the backup. Charging is not switched on until each battery has been seen warm enough.
 
 None of this has been tried on a Pi.
+
+## 12. Wi-Fi service (optional)
+
+A second unit keeps the Pi reachable over Wi-Fi. Read [wifi.md](wifi.md) first: its hotspot is open until you set a password, and it has not yet run on a Pi. For the first tries, have a network cable in, so that a mistake does not cut you off. But while the hotspot is open, anyone nearby can use the internet connection of that cable and reach the devices on its network, and SSH on the Pi. So set the hotspot password right after the start, as below, and do not leave the cable in without one. It uses the service user's group from step 4.
+
+```
+sudo apt install -y network-manager dnsmasq-base iw
+sudo cp /opt/bluepowmon/deploy/bluepowmon-net.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bluepowmon-net
+journalctl -u bluepowmon-net -f
+```
+
+Then set a hotspot password, before the hotspot comes up for the first time (after 90 seconds without Wi-Fi). A token (step 5) does not replace it: on an open hotspot others can read the token.
+
+```
+sudo /opt/bluepowmon/.venv/bin/bluepowmon net hotspot-password
+```
 
 ## Results
 

@@ -32,7 +32,7 @@ def mcp():
 
 @pytest.mark.parametrize("host", [
     "192.168.1.20", "192.168.1.20:8765", "[::1]:8765", "[::1]", "localhost", "LOCALHOST:8765",
-    "camperpower", "pi.local", "pi.local.", "pi.lan:8765", "pi.home.arpa", "pi.internal",
+    "camperpi", "pi.local", "pi.local.", "pi.lan:8765", "pi.home.arpa", "pi.internal",
     "x.ts.net", "power.example.com", "power.example.com:8765",
 ])
 def test_host_allowed(host):
@@ -86,7 +86,7 @@ async def test_guard_refusal_names_the_setting(header):
 @pytest.mark.parametrize(("site", "status"), [
     (b"cross-site", 403), (b"Cross-Site", 403), (b"same-site", 200), (b"same-origin", 200),
     (b"none", 200)])
-@pytest.mark.parametrize("path", ["/api/devices/a/settings", "/mcp"])
+@pytest.mark.parametrize("path", ["/api/devices/a/settings", "/api/wifi/keep", "/mcp"])
 async def test_a_request_from_a_page_of_another_site_is_refused(path, site, status):
     """A GET has no Origin, but could make the service talk to a device."""
     sent = [(b"sec-fetch-site", site)]
@@ -135,7 +135,8 @@ async def ask_path(path, token=TOKEN, headers=(), host=b"pi.local"):
 
 OPEN = ["/", "/index.html", "/js/app.js", "/js/api/x.js", "/mcpfoo", "/apiary", "/api.js", "/x..y",
         "/js/100%.js"]
-PROTECTED = ["/mcp", "/mcp/", "/mcp/x", "/api", "/api/", "/api/status"]
+PROTECTED = ["/mcp", "/mcp/", "/mcp/x", "/api", "/api/", "/api/status", "/api/wifi",
+             "/api/wifi/networks"]
 DISGUISED = ["//api/status", "/API/status", "/Mcp", "/api%2Fstatus", "/%61pi/status",
              "/%2561pi/status", "/x/../api/status", "/../api/status", "/./api/status",
              "/x/%2e%2e/api/status", "\\api\\status", "/api\\status", "/api/../index.html",

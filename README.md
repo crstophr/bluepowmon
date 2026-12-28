@@ -1,6 +1,6 @@
 # bluepowmon
 
-A small asyncio service for a Raspberry Pi that monitors camper batteries and chargers over Bluetooth LE. It sends alerts when something is wrong or heading that way and, when enabled, keeps a battery at 50-60% charge in storage by switching its Charge MOS. You can read the values and change settings from a [web page](#web-page) on your phone or laptop, and an LLM can do the same through its [MCP server](#control-through-an-llm-mcp).
+A small asyncio service for a Raspberry Pi that monitors camper batteries and chargers over Bluetooth LE. It sends alerts when something is wrong or heading that way and, when enabled, keeps a battery at 50-60% charge in storage by switching its Charge MOS. You can read the values and change settings from a [web page](#web-page) on your phone or laptop, and an LLM can do the same through its [MCP server](#control-through-an-llm-mcp). A second service can keep the Pi [reachable over Wi-Fi](#wi-fi).
 
 ## Safety
 
@@ -25,7 +25,7 @@ It also needs:
 
 ## Install
 
-Follow [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/bluepowmon.service`; it expects the install in `/opt/bluepowmon` and the config in `/etc/bluepowmon/config.toml`. In short, and none of it tried on hardware for this version:
+Follow [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/bluepowmon.service`; it expects the install in `/opt/bluepowmon` and the config in `/etc/bluepowmon/config.toml`. The unit of the optional [Wi-Fi service](#wi-fi) is `deploy/bluepowmon-net.service`. In short, and none of it tried on hardware for this version:
 
 1. On a Zero 2 W use 64-bit Raspberry Pi OS Lite: ready-made packages exist for all dependencies.
 2. Switch Wi-Fi power saving off (`sudo nmcli connection modify <name> 802-11-wireless.powersave 2`, then reboot), or the page and MCP can be slow to reach or not reachable.
@@ -81,9 +81,19 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
 
    The first start converts the old database, which needs at least twice its size free on the disk and can take a while. Do not switch the Pi off meanwhile.
 
+6. If you use the [Wi-Fi service](docs/wifi.md), copy its unit again and restart it. If you had changed `wlan0` in the unit, [change it again](docs/wifi.md#install) before the `daemon-reload`.
+
+   ```
+   sudo cp /opt/bluepowmon/deploy/bluepowmon-net.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl restart bluepowmon-net
+   ```
+
+Coming from a version without the Wi-Fi service? It stays off until you [install and enable its unit](docs/wifi.md#install); nothing in the config switches it on. The `uv sync` above is needed in any case, because the `bluepowmon` command itself changed.
+
 An install from before these steps were written does not have them yet: see the memory controller and Wi-Fi power saving in [section 2](docs/bench-setup.md#2-operating-system) of the bench setup, and `hold_open` in [section 5](docs/bench-setup.md#5-config).
 
-To go back, stop the service and restore all of it: the old code, then `uv sync` and the line after it again, the database, the old config and the old unit. The old code refuses `[bluetooth]`, `[backup]` and the new keys in `[control]` (`low_cell_v`, `discharge_guard_linger_s`) and stops with exit status 78, so a config with those does not work with it. `<time>` is that of the folder of this upgrade:
+To go back, stop the service and restore all of it: the old code, then `uv sync` and the line after it again, the database, the old config and the old unit. The old code refuses `[bluetooth]`, `[backup]` and the new keys in `[control]` (`low_cell_v`, `discharge_guard_linger_s`) and stops with exit status 78, so a config with those does not work with it. A version from before the Wi-Fi service also refuses `[wifi]` and has no `net` command: if you go back to one, first stop that service with `sudo systemctl disable --now bluepowmon-net`, and [take its hotspot down](docs/wifi.md#how-it-behaves) if it is up. `<time>` is that of the folder of this upgrade:
 
 ```
 old=/var/lib/bluepowmon.backup-<time>
@@ -122,6 +132,8 @@ As before: `keep_days` is 90, the mode is travel, `allow_writes` is false. `reco
 - `db_path` that is not a full path, for example one that starts with `~`, or that is a directory.
 - Times of alerts below 0.
 
+What is in `[wifi]` is not checked by this service or by `check`: a wrong key or value there never stops the monitoring. The Wi-Fi service then runs on its defaults, with changes from the page off, and says why in its log and on the page.
+
 ## Configuration
 
 Copy [config.example.toml](config.example.toml) to `config.toml` and edit it. Every key is shown with its default. The keys in `[battery]` and `[charger]` depend on the driver chosen there.
@@ -137,7 +149,7 @@ If you give a battery's section another name, the mode and the other options set
 - When no device has given a reading for 15 minutes and Bluetooth on the Pi may be stuck, the service switches it off and on, and on request also runs a command to restart the Bluetooth service, then one to restart the Pi. If that does not help it is repeated less and less often, in the end every 6 hours. These pauses go on when the service is restarted, and end with a restart of the Pi or when readings have lasted for 6 hours. If Bluetooth sticks again before that, it is the same problem: the next step follows, but after a whole round no sooner than an hour after its last step. One device that reads is enough for nothing to be done. The signs that Bluetooth is stuck must last: one failed connection is not enough. If other Bluetooth devices are heard and only yours are missing, they are out of range or off, and nothing is done either. What was heard counts for 5 minutes: with many devices, where the only other Bluetooth device nearby is heard every 20 minutes or less often, Bluetooth can be switched off and on, and `recovery_command` run, although nothing is wrong with it; the Pi is not restarted then. The Pi is not restarted if any Bluetooth device, yours or not, was heard in the last 2 hours; a reading counts too. It is restarted only when it has been up for 6 hours; 12, then 24 hours after restarts that did not help. So a Pi that hears devices but cannot connect to one is not restarted by itself; the alert still tells you. Where no Bluetooth device at all is heard, the service cannot tell the two apart, so it also happens when the devices are far away. You get the alert `bluetooth_recovery` at the first step, as urgent at the second, and then once a day at most, whatever `urgent_repeat_s` says. When the service has restarted the Pi and that did not help, it is sent once more, as urgent at once. If only the service is restarted while this goes on, the alert is shown again after a few polls, as urgent as it was, and no further message is sent before the day has passed. If you restart the Pi, it begins anew with the warning. When readings are back, the alert stays, as a warning that says so, and ends when they have lasted for 6 hours. Only after that is the next time that Bluetooth gets stuck told as a new problem, without waiting for the day to pass. If the devices turn out to be away it is lowered to a warning that says so, and one failed connection does not raise it again. Every step is in the events. Bluetooth that is off is switched on when the service starts, and if that fails it is tried again every minute. This acts on the Pi only, never on a device, so it does not depend on `allow_writes`; turn it off with `recover = false` under `[bluetooth]`. See [Bluetooth that gets stuck](docs/bench-setup.md#9-bluetooth-that-gets-stuck). Not tried on a Pi yet.
 - Each battery is controlled by itself. Do not enable `allow_writes` for batteries wired in series: one of them switching charging off stops the whole string, and the service does not coordinate them.
 - `hold_open` keeps a charger's connection open all the time, and those connections come on top of `max_parallel`. It is refused for chargers that share one Bluetooth module.
-- With several devices of a kind, alerts start with the device's name.
+- With several devices of a kind, the messages that are sent start with the device's name.
 - An alert that keeps coming back does not fill your phone. When the same alert is raised for the third time within 6 hours, that message says so, and it is the last one: the alert then counts as one that is still active, on the page and in MCP too, until its cause has stayed away for 6 hours, or there has been no data to judge it by for a day after it went away. Then you get one message that it cleared, or that it ended without data. In between, an urgent alert is still sent when it comes back, at most once per `urgent_repeat_s`, and repeats while its cause is present. If its cause is there at the first reading after a restart, it is sent at once, unless it is known to have been sent within the last hour. So a cause that stays present is sent at most once an hour while the service restarts over and over, besides the usual repeats within a run. An alert that clears and comes back after a restart is sent each time. After a reboot of the Pi it is always sent again, so a Pi that keeps rebooting sends one message per reboot. A new protection or warning flag, or a rise to a higher level, is still sent. This has been tested with simulated batteries only.
 
 The ntfy topic name is effectively a password: anyone who knows it can read your alerts. Keep it and the server token in the config file only, and make that file readable only by root and the service user. Give `ntfy_url` and `deadman_url` as `https://` addresses: the service warns when one is not. It does not write them to its log. A bad config stops the service with exit status 78 and the unit does not restart it.
@@ -172,6 +184,10 @@ So do one of these when you [upgrade](#upgrading), before you start the new vers
 Then restart the service. Never forward the port to the internet; from outside your network, use a VPN such as Tailscale.
 
 The page has been tried with made-up devices on a PC, not yet with real devices, on the Pi or on a phone.
+
+## Wi-Fi
+
+A second service, enabled separately, joins saved networks, makes the Pi's own network (a hotspot) when none is in range, and returns by itself. Networks and the hotspot are set up on the web page. **The hotspot is open until you set a password: anyone within Wi-Fi range can then join it and, without a token, do everything the page does. A token does not replace the password, because it can be read on an open network.** Not yet tried on the Pi. See [docs/wifi.md](docs/wifi.md).
 
 ## Control through an LLM (MCP)
 

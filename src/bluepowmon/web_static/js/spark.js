@@ -1,10 +1,13 @@
 // Small lines of history points, as inline SVG.
 import { html, useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
 import { moment, since } from "./api.js";
-import { parts, show } from "./format.js";
+import { fieldParts } from "./format.js";
 
 const EVERY_MS = 300000;
 const RETRY_MS = 30000;
+// what a line covers at least, by unit, so that what hardly changes looks flat
+const COVER = { V: 0.1, A: 1, W: 10, C: 2, "%": 5, Ah: 1, Wh: 10 };
+const FINE_COVER = { ...COVER, V: 0.02 };
 
 /** What `load` gives, asked for again every few minutes: {found, failed}, with the last
  *  answer, or null, and whether there was none this time. `time` is that of the status. */
@@ -42,15 +45,18 @@ export function paths(found, points, y) {
   return runs.map((run) => ({ d: `M${run.map((p) => p.join(" ")).join("L")}h.01`, from: run[0][0] }));
 }
 
-/** The line of one field on a scale of its own; nothing if there are no points. */
+/** The line of one field on a scale of its own; nothing if there are no points,
+ *  or for a count that stays the same. */
 export function Spark({ found, field, hours, fine }) {
   const points = pointsOf(found, field.key);
   if (!points.length) return null;
   const averages = points.map((p) => p.avg);
-  const low = Math.min(...averages), range = Math.max(...averages) - low;
-  const y = (v) => (range ? 22 - 20 * (v - low) / range : 12); // of 24, clear of the edges
-  const lowest = parts(Math.min(...points.map((p) => p.min)), field.unit, fine)[0];
-  const highest = show(Math.max(...points.map((p) => p.max)), field.unit, fine);
+  const low = Math.min(...averages), high = Math.max(...averages);
+  if (!field.unit && low === high) return null;
+  const range = Math.max(high - low, (fine ? FINE_COVER : COVER)[field.unit] ?? 1);
+  const y = (v) => 12 - 20 * (v - (low + high) / 2) / range; // of 24, clear of the edges
+  const lowest = fieldParts(field, Math.min(...points.map((p) => p.min)), fine)[0];
+  const highest = fieldParts(field, Math.max(...points.map((p) => p.max)), fine).join(" ");
   return html`
     <svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" role="img"
       aria-label=${`Last ${hours} h: ${lowest} to ${highest}`}>

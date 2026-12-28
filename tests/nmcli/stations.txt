@@ -1,0 +1,32 @@
+Station AA:BB:CC:00:00:01 (on wlan0)
+	inactive time:	20 ms
+	rx bytes:	136615590
+	rx packets:	775978
+	tx bytes:	29234924
+	tx packets:	17223
+	tx retries:	0
+	tx failed:	0
+	beacon loss:	4835
+	beacon rx:	309416
+	rx drop misc:	1
+	signal:  	-29 [-29] dBm
+	signal avg:	-30 [-30] dBm
+	beacon signal avg:	-31 dBm
+	tx bitrate:	433.3 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 1
+	tx duration:	0 us
+	rx bitrate:	390.0 MBit/s VHT-MCS 9 80MHz VHT-NSS 1
+	rx duration:	0 us
+	authorized:	yes
+	authenticated:	yes
+	associated:	yes
+	preamble:	long
+	WMM/WME:	yes
+	MFP:		no
+	TDLS peer:	no
+	DTIM period:	2
+	beacon interval:100
+	short slot time:yes
+	connected time:	31725 seconds
+	associated at [boottime]:	402449.284s
+	associated at:	1798365604764 ms
+	current time:	1798397328547 ms

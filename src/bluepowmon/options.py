@@ -12,11 +12,12 @@ the driver's, which apply where the config file sets nothing.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from types import MappingProxyType
 
-from bluepowmon.alerts import DEFAULT_THRESHOLDS, is_charger_threshold
+from bluepowmon.alerts import DEFAULT_THRESHOLDS, RULES, is_charger_threshold
 from bluepowmon.config import (
     KINDS,
     POLL_INTERVAL_MAX_S,
@@ -34,45 +35,73 @@ ALERT_PREFIX = "alert."
 _NO_DEFAULTS: Mapping[str, float] = MappingProxyType({})
 
 _CONTROL_SETTINGS = (
-    Setting(key="mode", title="Mode", kind="choice", choices=("storage", "travel")),
+    Setting(key="mode", title="Mode", kind="choice", choices=("storage", "travel"),
+            help="Travel leaves charging on, so the battery fills up. Storage switches it on and "
+                 "off at the two storage mode limits, so the battery is not kept full."),
     Setting(
         key=CHARGING, title="Charging", kind="choice", choices=("auto", "on", "off"),
+        help="Auto follows the mode, on charges in storage mode too, and off stops charging "
+             "until the state of charge gets low or a cell is low.",
         warning="Off stops charging in either mode until it is changed, or until the state of "
                 "charge falls to low_soc or 20%, whichever is higher, or a cell is low; it "
                 "then returns to auto. "
                 "Stopping the service switches charging back on if the battery is warm enough. "
                 "On charges in storage mode as in travel mode"),
     Setting(key="low_soc", title="Storage mode: charge at or below", kind="number", unit="%",
-            lo=0, hi=100, step=1),
+            lo=0, hi=100, step=1,
+            help="Charging then stays on until the upper limit is reached."),
     Setting(key="high_soc", title="Storage mode: stop charging at or above", kind="number",
-            unit="%", lo=0, hi=100, step=1),
+            unit="%", lo=0, hi=100, step=1,
+            help="Charging then stays off until the lower limit is reached, except for a "
+                 "calibration charge, for a low cell, or because of a large load, also for some "
+                 "hours after it."),
     Setting(key="calibration_days", title="Days between calibration charges (0 = never)",
-            kind="number", unit="days", lo=0, step=1),
+            kind="number", unit="days", lo=0, step=1,
+            help="In storage mode the battery is charged to 100% this often, so that its state "
+                 "of charge reading does not drift."),
     Setting(key="calibration_max_hours",
             title="Longest time for a calibration charge (0 = no limit)",
-            kind="number", unit="h", lo=0, step=1),
+            kind="number", unit="h", lo=0, step=1,
+            help="If the battery is not full by then, the charge is given up and tried again in "
+                 "3 days, or in the days between calibration charges if that is less."),
     Setting(key="shore_power_in_storage", title="Shore power expected in storage mode",
-            kind="switch"),
+            kind="switch",
+            help="Off skips calibration charges, and makes the alert about missing charge "
+                 "current an info instead of a warning."),
 )
 _SERVICE_SETTINGS = (
     Setting(key="poll_interval_s", title="Time between polls", kind="number", unit="s",
-            lo=5, hi=POLL_INTERVAL_MAX_S, step=1),
+            lo=5, hi=POLL_INTERVAL_MAX_S, step=1,
+            help="How often each battery and charger is read over Bluetooth."),
     Setting(key="urgent_repeat_s", title="Time between repeats of an urgent alert",
-            kind="number", unit="s", lo=60, hi=86400, step=1),  # longer: in effect off
+            kind="number", unit="s", lo=60, hi=86400, step=1,  # longer: in effect off
+            help="An urgent alert is sent again after this time, for as long as it is active."),
 )
-# For alert thresholds as overrides. Beyond these an alert would in effect be off.
+
+
+def _with_clear(*names: str) -> tuple[str, ...]:
+    return tuple(n for name in names for n in (name, f"{name}_clear"))
+
+
+# The alert thresholds that are no times: (unit, lowest, highest, names). For overrides
+# only: beyond these an alert would in effect be off, or always on. A client may show
+# 45 C as 113 F, but a difference of 4 C is not 39 F, so it has a unit of its own.
 _ALERT_TIME_MAX_S = 7 * 86400
-_ALERT_LIMIT = 1000
-# The temperatures among them, and what is in degrees but no temperature: a client may
-# show 45 C as 113 F, but a difference of 4 C is not 39 F.
-_CLEARED_TEMPS = ("cell_temp_high", "mos_temp_high", "cell_temp_low", "temp_high",
-                  "mos_warm_charge_off", "charger_hot")
-_ALERT_UNITS = {
-    "protection_cold_warm_c": "C",
-    **dict.fromkeys((*_CLEARED_TEMPS, *(f"{name}_clear" for name in _CLEARED_TEMPS)), "C"),
-    **dict.fromkeys(("temp_rising", "temp_rising_clear"), "C/min"),
-    **dict.fromkeys(("balancing_temp_gap", "balancing_temp_gap_clear"), "C difference"),
-}
+_ALERT_KINDS = (
+    ("%", 0, 100, ("protection_full_soc", "cold_blocked_long_soc",
+                   *_with_clear("soc_urgent", "soc_low", "soc_falling", "above_band"))),
+    ("V", 2, 4.5, ("cell_high_sustained", "balancing_cell",
+                   *_with_clear("cell_low", "cell_high"))),
+    ("V", 0, 2, ("balancing_spread", *_with_clear("cell_spread", "voltage_mismatch"))),
+    ("A", 0, 100, ("cell_spread_rest_a", *_with_clear("no_charge_current"))),
+    ("C", -40, 120, ("protection_cold_warm_c", *_with_clear(
+        "cell_temp_high", "mos_temp_high", "cell_temp_low", "temp_high",
+        "mos_warm_charge_off", "charger_hot"))),
+    ("C/min", 0, 20, _with_clear("temp_rising")),
+    ("C difference", 0, 50, _with_clear("balancing_temp_gap")),
+    ("", 0, 1, _with_clear("capacity_drop")),  # a ratio
+)
+_ALERT_LIMITS = {name: (unit, lo, hi) for unit, lo, hi, names in _ALERT_KINDS for name in names}
 _CONTROL = tuple(s.key for s in _CONTROL_SETTINGS if s.key != CHARGING)
 # Times without a name in _s. At 0 the alert would always be on.
 _SILENCE = frozenset({"battery_silent", "battery_silent_urgent", "charger_silent",
@@ -93,15 +122,70 @@ ALERT_PAIRS = {
 
 # Still accepted in the config file and among the saved options, but no longer used.
 _UNUSED = frozenset({"cold_blocked_long_hold_s"})
+# Has the name of another alert than the one it belongs to, for old config files.
+_ALERT_OF = {"cold_blocked_long_soc": "cold_blocked_low"}
+
+
+# What a threshold does within its alert, where its place in ALERT_PAIRS or its ending
+# does not say it. Each has to stand alone after the name of the alert.
+_ALERT_LABELS = {
+    "protection_full_soc": "Over-voltage flag is expected at or above",
+    "protection_cold_warm_c": "Cold-charge flag counts as a fault when cells are warmer than",
+    "protection_cold_warm_hold_s": "Cold-charge flag with warm cells must last",
+    "cell_high_sustained": "Also raise above, if sustained",
+    "cell_high_sustained_hold_s": "Sustained value must last",
+    **dict.fromkeys(_SILENCE, "Raise after no data for"),
+    **dict.fromkeys(("limits_unread", "limits_unread_urgent"), "Raise after not readable for"),
+    "cell_spread_rest_a": "Only at rest: current below",
+    "no_charge_current": "Raise when charge current is below",
+    "soc_falling": "Raise when it fell in 24 h by more than",
+    "capacity_drop": "Raise below this share of the best full capacity seen (1 = the best seen)",
+    "cold_blocked_long_s": "Raise after blocked for",
+    "cold_blocked_long_soc": "Raise when state of charge is below",
+    "balancing_cell": "Highest cell at or above",
+    "balancing_spread": "Cells apart by at least",
+    "balancing_temp_gap": "Circuit board warmer than MOS by at least",
+    "voltage_mismatch": "Raise when battery and charger differ by more than",
+}
+# These alerts clear only below the clear value, the others also at it (alerts.RULES).
+_CLEAR_BELOW = frozenset({"cell_spread_clear", "balancing_temp_gap_clear"})
+
+
+def _alert_group(name: str) -> str:
+    """The alert that a threshold belongs to, in words: the rule with the longest key
+    that the name begins with."""
+    name = _ALERT_OF.get(name, name)
+    rule = max((r for r in RULES if f"{name}_".startswith(f"{r.key}_")),
+               key=lambda r: len(r.key))
+    # the only tier that depends on something is that of no_charge_current
+    tier = "warning with shore power, else info" if callable(rule.tier) else rule.tier.value
+    title = re.sub(r" \((.+)\)$", r", \1", rule.title)  # no brackets twice
+    return f"{title} ({tier})"
+
+
+def _alert_label(name: str) -> str:
+    if name in _ALERT_LABELS:
+        return _ALERT_LABELS[name]
+    if name.endswith("_hold_s"):
+        return "Must last"
+    if name in _CLEAR_BELOW:
+        return "Clear below"
+    if name.endswith("_clear"):
+        above = ALERT_PAIRS[name.removesuffix("_clear"), name]
+        return "Clear at or below" if above else "Clear at or above"
+    return "Raise above" if ALERT_PAIRS[name, f"{name}_clear"] else "Raise below"
 
 
 def _alert_setting(name: str) -> Setting:
     # Limits for overrides only: a config file with other values still loads.
-    is_time = name in _SILENCE or name.endswith("_s")
-    return Setting(key=ALERT_PREFIX + name, title=f"Alert threshold: {name.replace('_', ' ')}",
-                   kind="number", unit="s" if is_time else _ALERT_UNITS.get(name, ""),
-                   lo=(1 if name in _SILENCE else 0) if is_time else -_ALERT_LIMIT,
-                   hi=_ALERT_TIME_MAX_S if is_time else _ALERT_LIMIT)
+    if name in _SILENCE or name.endswith("_s"):
+        unit, lo, hi = "s", 1 if name in _SILENCE else 0, _ALERT_TIME_MAX_S
+    else:
+        unit, lo, hi = _ALERT_LIMITS[name]
+    group, label = _alert_group(name), _alert_label(name)
+    return Setting(key=ALERT_PREFIX + name, group=group, label=label,
+                   title=f"{group}: {label[0].lower()}{label[1:]}",
+                   kind="number", unit=unit, lo=lo, hi=hi)
 
 
 _ALERT_SETTINGS = {

@@ -14,6 +14,9 @@ const RELOAD_MS = 60000; // or a bucket, if that is longer: sooner there is noth
 const RETRY_MS = 900000; // at most; each failure in a row doubles the wait
 const HOUR_S = 3600;
 const MIN_BUCKET_S = 5; // the times of the answer are whole seconds
+// what a scale covers at least, by the unit shown, so that noise does not fill the chart
+const LANE = 0.05, LANES = 6; // of the height, and how many before they share
+const SPANS = { V: 0.05, A: 1, W: 10, "°C": 2, "°F": 4, Ah: 1, Wh: 10 };
 
 /** The chosen time as it can be asked for: not too short, and nothing after now. */
 export function zoomWindow(from, to, now) {
@@ -126,8 +129,7 @@ async function load({ series, range, zoom, firsts, failing, points }, signal) {
     }
   }
   return {
-    // all time begins where the data does
-    from: !zoom && range.id === "all" ? merged.times[0] ?? from : from,
+    from: zoom ? from : firstShown(range, from, to, merged.times),
     to, zoomed: zoom !== null, bucket: (to - from) / count, ...merged, ...past,
     begins: answers.filter((a) => a.truncated_before).map((a) => {
       const time = seconds(a.truncated_before);
@@ -135,6 +137,13 @@ async function load({ series, range, zoom, firsts, failing, points }, signal) {
         some: a.points.some((p) => seconds(p.time) < time - a.bucket_s) };
     }),
   };
+}
+
+/** Where the chart of a range begins: not long before there are readings. */
+function firstShown(range, from, to, times) {
+  if (range.id === "all") return times[0] ?? from;
+  // from the first reading found; half an hour at least, as for all time
+  return Math.max(from, Math.min(times[0] ?? from, to - HOUR_S / 2));
 }
 
 function grouped(series) {
@@ -220,12 +229,14 @@ async function alerts(devices, from, to, now, signal) {
 /**
  * What the chart needs of `series` that were found, in the units shown. Each gets a
  * `scale`; at most two scales have an axis:
- *   {series: [{...series, scale, shared, unscaled, line, low, high}],
- *    axes: [{scale, unit, names}], ranges: {scale: [lowest, highest]}}
- * A unit without an axis is drawn on the one of the nearest values (`shared`: its unit).
+ *   {series: [{...series, scale, unaxed, unscaled, line, low, high}],
+ *    axes: [{scale, unit, names}], ranges: {scale: [lowest, highest]},
+ *    spans: {scale: what it covers at least}}
+ * A unit without an axis keeps its own scale (`unaxed`): on the axis of another unit it
+ * would be misread, and would flatten the lines there.
  * States without an axis are drawn on a scale of their own each: they are names, not
  * quantities, and beside voltages, percents or larger codes their steps could not be
- * seen. That scale keeps them at the bottom, below most of the lines.
+ * seen. Those scales put them in lanes at the bottom, one above the other.
  */
 export function plotted(series, entries) {
   const drawn = series.filter((s) => entries[s.id]).map((s) => {
@@ -233,6 +244,8 @@ export function plotted(series, entries) {
       (e) => e && (inShownUnit(pick(e), s.field.unit) ?? null));
     return {
       ...s, stepped: s.field.stepped, unit: shownUnit(s.field.unit),
+      // on or off needs no axis: it has a lane at the bottom, where it is not taken for a quantity
+      lane: s.field.stepped && s.field.states.length === 2,
       scale: s.field.stepped ? `state ${s.field.unit}` : `unit ${s.field.unit}`,
       line: each(middle), low: each((e) => e.min ?? e.avg), high: each((e) => e.max ?? e.avg),
     };
@@ -240,31 +253,45 @@ export function plotted(series, entries) {
   const scaleOf = (scale, own) => {
     const values = own.flatMap((s) => [...s.low, ...s.high]).filter((v) => typeof v === "number");
     return {
-      scale, unit: own[0].unit, state: own[0].stepped, names: namesOf(own),
+      scale, unit: own[0].unit, state: own[0].stepped, lane: own[0].lane, names: namesOf(own),
       low: Math.min(...values), high: Math.max(...values), known: values.length > 0,
     };
   };
+  for (const s of drawn) if (s.lane) s.scale = s.id;
   const scales = [...new Set(drawn.map((s) => s.scale))].map(
     (scale) => scaleOf(scale, drawn.filter((s) => s.scale === scale)));
   const known = scales.filter((s) => s.known);
-  const axes = [...known.filter((s) => !s.state), ...known.filter((s) => s.state)].slice(0, 2);
-  const chosen = new Map(scales.map((s) => [s.scale, s]));
-  for (const s of known) if (!axes.includes(s) && !s.state) chosen.set(s.scale, nearest(s, axes));
+  const axes = [...known.filter((s) => !s.state), ...known.filter((s) => s.state && !s.lane)].slice(0, 2);
   const placed = drawn.map((s) => {
-    const on = chosen.get(s.scale), unscaled = s.stepped && !axes.includes(on);
-    return { ...s, scale: unscaled ? s.id : on.scale,
-      shared: on.scale === s.scale ? null : on.unit, unscaled };
+    const bare = !axes.some((a) => a.scale === s.scale), unscaled = s.stepped && bare;
+    return { ...s, scale: unscaled ? s.id : s.scale, unaxed: !s.stepped && bare, unscaled };
   });
-  const states = [...axes.filter((s) => s.state),
-    ...placed.filter((s) => s.unscaled).map((s) => scaleOf(s.id, [s])).filter((s) => s.known)];
+  const lanes = placed.filter((s) => s.unscaled).map((s) => scaleOf(s.id, [s]))
+    .filter((s) => s.known);
+  const extent = (s) => {
+    const values = [s.low, s.high, ...Object.keys(s.names ?? {}).map(Number)];
+    const low = Math.min(...values), high = Math.max(...values);
+    return [low, high, high - low || 1];
+  };
+  const quantities = scales.filter((s) => !s.state);
+  const percents = known.filter((s) => !s.state && s.unit === "%");
   return {
     series: placed,
     axes: axes.map(({ scale, unit, names }) => ({ scale, unit, names })),
-    ranges: Object.fromEntries(states.map((s) => {
-      const values = [s.low, s.high, ...Object.keys(s.names ?? {}).map(Number)];
-      const low = Math.min(...values), high = Math.max(...values), room = (high - low || 1) / 5;
-      return [s.scale, [low - room, high + (axes.includes(s) ? room : 20 * room)]];
-    })),
+    spans: Object.fromEntries(quantities.filter((s) => SPANS[s.unit])
+      .map((s) => [s.scale, SPANS[s.unit]])),
+    ranges: Object.fromEntries([
+      // a little more than 0 to 100, or a line there would be on the edge
+      ...percents.map((s) => [s.scale, [Math.min(-2, s.low), Math.max(102, s.high)]]),
+      ...axes.filter((s) => s.state).map((s) => {
+        const [low, high, apart] = extent(s);
+        return [s.scale, [low - apart / 5, high + apart / 5]];
+      }),
+      ...lanes.map((s, i) => {
+        const [low, , apart] = extent(s), height = apart / LANE; // of the whole plot
+        const bottom = low - (0.02 + 1.4 * LANE * (i % LANES)) * height;
+        return [s.scale, [bottom, bottom + height]];
+      })]),
   };
 }
 
@@ -274,15 +301,11 @@ export function middle({ avg, min, max }) {
   return (min ?? null) === null || (max ?? null) === null ? min ?? max : null;
 }
 
-/** The names of the states if they mean the same for all of these series. */
+/** The names of the states if they mean the same for all of these series. Flags have none:
+ *  there are too many sets of them for an axis, but their numbers are whole. */
 function namesOf(series) {
+  if (series.every((s) => s.field.bits.length)) return {};
   const [first, ...rest] = series.map((s) => JSON.stringify(s.field.states));
   if (!series[0].field.states.length || rest.some((r) => r !== first)) return null;
   return Object.fromEntries(series[0].field.states.map((s) => [Number(s.value), s.name]));
-}
-
-/** The scale that has to grow least to hold these values too. */
-function nearest({ low, high }, axes) {
-  const growth = (a) => (Math.max(a.high, high) - Math.min(a.low, low)) / (a.high - a.low || 0.01);
-  return axes.reduce((best, a) => (growth(a) < growth(best) ? a : best));
 }

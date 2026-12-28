@@ -186,7 +186,21 @@ Options belong to bluepowmon, not to a device. They do not need `allow_writes`, 
 
 The battery options other than alert limits exist only if its driver can switch charging. The WattCycle driver can. [config.example.toml](../config.example.toml) explains those that are also in the config file.
 
-An alert limit can be from -1000 to 1000. A time, such as `alert.battery_silent` or a name that ends in `_s`, can be at most 604800 s (7 days), so that an alert cannot be switched off this way. The config file accepts other values.
+Each alert limit has a title that begins with the name of its alert, such as "Low state of charge (warning): raise below", and a range that fits what it is about, so that an alert cannot be switched off this way:
+
+| Alert limit | Range |
+|---|---|
+| state of charge | 0 to 100 % |
+| cell voltage | 2 to 4.5 V |
+| difference between voltages | 0 to 2 V |
+| current | 0 to 100 A |
+| temperature | -40 to 120 C |
+| rise in temperature | 0 to 20 C/min |
+| difference between temperatures | 0 to 50 C |
+| `alert.capacity_drop` and its clear value | 0 to 1, a share of the best capacity seen |
+| time: `alert.battery_silent` and the like, and names that end in `_s` | at most 604800 s (7 days) |
+
+The config file accepts other values.
 
 An alert limit that would cross its own clear value is refused, because the alert would come and go all the time. The message says which of the two to change first.
 

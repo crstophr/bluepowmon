@@ -1,0 +1,25 @@
+ ::100:WPA1 WPA2
+ :Neighbour-1:100:WPA3
+ ::100:
+ :HomeNet:100:WPA2
+ ::100:
+*:HomeNet:100:WPA2
+ :Neighbour-1:100:WPA3
+ ::70:WPA2
+ :HomeNet:60:WPA2
+ ::60:
+ :Neighbour-2:54:WPA2
+ :Neighbour-3:52:WPA2
+ :Neighbour-1:27:WPA3
+ ::27:
+ :HomeNet:25:WPA2
+ :a\:b:66:WPA2
+ :back\\slash:65:WPA2
+ : lead space:64:WPA2
+ :quote"s:63:WPA2
+ :café 🏕:62:WPA3
+ :xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:61:WPA2
+ ::60:WPA2
+ :Twice:40:WPA2
+ :Twice:58:WPA2
+ :Open-Cafe:55:

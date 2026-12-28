@@ -8,7 +8,7 @@ It is on by default, on port 8765, without a password. Read [Who can use it](#wh
 
 ## Opening it
 
-The address is `http://<pi>:8765/`, where `<pi>` is the Pi's IP address or its name in your network, such as `raspberrypi.local`. Your phone or laptop must be on the same network as the Pi, or connected to it by a VPN.
+The address is `http://<pi>:8765/`, where `<pi>` is the Pi's IP address or its name in your network, such as `raspberrypi.local`. Your phone or laptop must be on the same network as the Pi, or connected to it by a VPN. With the [Wi-Fi service](wifi.md), the Pi makes its own network when it knows none in range, and the page is then at `http://10.42.0.1:8765/`.
 
 If a token is set, the page asks for it: it is the `token` under `[server]` in the config file.
 
@@ -19,14 +19,14 @@ If a token is set, the page asks for it: it is the `token` under `[server]` in t
 | Overview | What is wrong with the service itself ("Service:") and the active alerts of the devices in one list, the most urgent first, and a card for each battery with its chargers (a charger linked to no battery has its own): charge, voltage, current, power, temperature, a line of the last 24 hours, roughly how long until full or empty, and the storage or travel switch |
 | Devices | For each device: **Live** (every value it captures), **Charts**, **Settings** and **Events** |
 | History | Up to 8 values of any devices on one chart, over 1 h to all of it. Drag or pinch to zoom |
-| Events | Alerts, notes and changes, newest first. On a narrow screen it is not in the menu: tap an alert, or open a device's Events and follow "Events of everything" |
-| Settings | Options of the service, a link to the settings of each device, the unit for temperatures and the remembered token |
+| Events | Alerts, notes and changes, newest first. On a narrow screen it is not in the menu: tap an alert, or open a device's Events and follow "All events" |
+| Settings | Options of the service, [Wi-Fi](wifi.md), a link to the settings of each device, the unit for temperatures and the remembered token |
 
 An alert that [keeps coming back](../README.md#configuration) stays among the active alerts until it has been away for 6 hours. Its text says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Its later returns are not in Events, except those of an urgent one that were sent.
 
 The [faults of the service](mcp.md#faults-of-the-service), such as a failed backup or alerts that cannot be sent, are on the Overview, not on the screen of a device. While there is no connection, the list stays as it was last received.
 
-The page asks for the latest state every 15 seconds while it is visible, and every 2 seconds for half a minute after a change or "Read now". If two requests in a row fail, it says that there is no connection, or that the Pi answers with an error, so that can take about half a minute. If a device gives no reading twice in a row, its heading says why. Under the mode, the Overview says why it is not carried out at present, for example because the cells are too cold or `allow_writes` is false. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
+The page asks for the latest state every 15 seconds while it is visible, and every 2 seconds for half a minute after a change or "Read now". If two requests in a row fail, it says that there is no connection, or that the Pi answers with an error, so that can take about half a minute. If a device gives no reading twice in a row, its heading says why. Under the mode, the Overview says why it is not carried out at present, for example because the cells are too cold or `allow_writes` is false. "Read now", at the top of a device, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
 A chart of about three weeks or more (on a phone: about two) is drawn from the [hourly summaries](../README.md#what-is-recorded), apart from the newest hours; a shorter one from the readings. Up to the time at which readings were last removed (`keep_days`) it is drawn from the summaries only, so a short range there has one point an hour, and a reading that a wrong clock has dated before that is not a point of its own. Summaries from before the version that keeps them of every value lack most values, so some lines begin later than others.
 
@@ -38,7 +38,7 @@ If a chart cannot be loaded, the page tries again after 1, 2, 4, 8 and then ever
 
 ## Changing something
 
-Every change takes two steps.
+Every change to a device or an option of the service takes two steps. Wi-Fi changes work differently: see [wifi.md](wifi.md#on-the-page).
 
 1. Choose the new value. The service checks it and shows the old value, the new one and any warnings. Nothing has changed yet.
 2. Press **Write to** *device* (for a setting of the device) or **Save option**. The button works only after the proposal has been on screen for 0.8 seconds, so that a double tap does not apply what you have not read.
@@ -57,12 +57,14 @@ The page cannot:
 
 - add, remove or rename devices, or change their addresses
 - change `allow_writes`
-- change where alerts are sent, or the network settings and token
+- change where alerts are sent, or the settings under `[server]`, such as the port and token
 - switch itself or MCP on or off
 
 ## Who can use it
 
 **Without a token, everyone who can reach the port can do everything the page does.** That includes any device on the same Wi-Fi: they can read your data and change options, and with `allow_writes = true` change battery and charger settings and cut the battery's output. The confirmation on the page does not protect against this, because another program can leave it out. They can also lock you out of changes by using up the 10 that are allowed in 10 minutes, flood your phone with the messages about them, wear out the card and keep the processor busy.
+
+The [Wi-Fi service](wifi.md#who-can-use-it) adds to this: its hotspot is open by default, and whoever can use the page can also change Wi-Fi. On an open hotspot others nearby can read the token as your browser sends it, so set a hotspot password too.
 
 To set a token, make one with `openssl rand -hex 32`, add it to the config and restart the service:
 
@@ -119,6 +121,6 @@ So far the page has been tried only against made-up devices on a PC. Still to be
 - stopping the service by signal on Linux
 - the `not_changed` and `unverified` results on the confirm sheet, and a write that takes tens of seconds
 
-## Later
+## Wi-Fi
 
-Having the Pi make its own Wi-Fi network when no known one is in range is a separate, later piece of work. The page does not set up any networking.
+A second service joins saved networks, makes the Pi's own network when none is in range, and adds a Wi-Fi part under Settings: see [wifi.md](wifi.md). Without it, that part only says how to start it.

@@ -17,6 +17,7 @@ from bluepowmon.store import Store
 _DAY_S = 86400
 _CAPACITY_AH = 300.0
 _LIVE_REGISTERS = 37
+_TOTAL_WH = 84_200  # what a charger has delivered so far; needs both of its registers
 # A real battery row also holds the replies as received and more numbers that
 # only repeat its columns. This brings the details to the size of a real row
 # (about 1100 bytes), which is what a query for a value in them has to parse.
@@ -31,6 +32,11 @@ def _sun(ts: float) -> float:
 def _swing(ts: float) -> float:
     """Between -1 and 1, over about two minutes: clouds, and loads that come and go."""
     return 0.7 * math.sin(ts / 19) + 0.3 * math.sin(ts / 7)
+
+
+def switches(charge: bool, discharge: bool) -> int:
+    """Status register 3, which says which switches are on."""
+    return 2 * charge + 4 * discharge
 
 
 def battery(ts: float, index: int = 0, shift_s: float = 0.0) -> BatteryReading:
@@ -50,8 +56,9 @@ def battery(ts: float, index: int = 0, shift_s: float = 0.0) -> BatteryReading:
         },
         "warning": {
             "balance_states": [0, int(soc > 85), 0, 0], "cell_states": [0, 0, 0, 0],
-            "cell_temperature_states": [0, 0], "battery_mode": 1 if current >= 0 else 2,
-            **{f"status_register_{n}": 0 for n in (1, 2, 3, 5)},
+            "cell_temperature_states": [0, 0], "battery_mode": int(current > 0),
+            **{f"status_register_{n}": 0 for n in (1, 2, 5)},
+            "status_register_3": switches(soc < 90, True),
             **{f"warning_register_{n}": 0 for n in (1, 2)},
             "voltage_state": 0, "charge_current_state": 0, "discharge_current_state": 0,
             "mos_temperature_state": 0, "pcb_temperature_state": 0,
@@ -78,6 +85,9 @@ def charger(ts: float, shift_s: float = 0.0) -> ChargerReading:
     temp = round(15 + 15 * sun)
     registers = [0] * _LIVE_REGISTERS
     registers[10], registers[11], registers[12] = 128, round(voltage * 10), round(current * 100)
+    registers[8], registers[35] = round(pv_voltage * pv_current), round(voltage * current)
+    registers[27], registers[28] = divmod(_TOTAL_WH, 65536)
+    registers[36] = 3 if sun else 0
     registers[31] = state
     return ChargerReading(
         ts=ts, battery_voltage=voltage, charge_current=current, controller_temp_c=temp,

@@ -34,10 +34,13 @@ class Setting:
     title: str
     kind: str  # "number" | "choice" | "switch"
     unit: str = ""
+    group: str = ""  # what it belongs with; ``title`` is complete without it...
+    label: str = ""  # ...and this is its name within the group
     lo: float | None = None  # number only, inclusive
     hi: float | None = None
     step: float | None = None  # None = any value in the range
     choices: tuple[str, ...] = ()
+    help: str = ""  # what it does, in a sentence, for whoever has to choose
     warning: str = ""  # shown with every proposal...
     warning_value: Value | None = None  # ...or only with those of this value
     dangerous: bool = False  # the warning is about serious harm; a client asks twice
@@ -142,9 +145,10 @@ class Setting:
     def describe(self) -> dict[str, object]:
         """For a client that has to choose a value; empty fields are left out."""
         fields = {
-            "key": self.key, "title": self.title, "kind": self.kind, "unit": self.unit,
+            "key": self.key, "title": self.title, "group": self.group, "label": self.label,
+            "kind": self.kind, "unit": self.unit,
             "min": self.lo, "max": self.hi, "step": self.step,
-            "choices": list(self.choices), "warning": self.warning,
+            "choices": list(self.choices), "help": self.help, "warning": self.warning,
             "dangerous": self.dangerous or None,
         }
         return {name: value for name, value in fields.items() if value not in (None, "", [])}

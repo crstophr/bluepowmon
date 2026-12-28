@@ -25,7 +25,7 @@ def name(path):
 
 
 def test_the_whole_page_is_small():
-    assert sum(p.stat().st_size for p in FILES) < 200_000
+    assert sum(p.stat().st_size for p in FILES) < 240_000
 
 
 @pytest.mark.parametrize("path", [

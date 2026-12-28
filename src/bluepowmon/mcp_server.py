@@ -46,6 +46,8 @@ def _described(fields: Sequence[Field]) -> str:
     def note(f: Field) -> str:
         if f.states and f.states != _ON_OFF:
             return ", ".join(f"{value} = {name}" for value, name in f.states)
+        if f.bits:
+            return "sum of " + ", ".join(f"{mask} = {name}" for mask, name in f.bits)
         return f.unit
 
     return ", ".join(f"{f.key} ({note(f)})" if note(f) else f.key for f in fields) or "none"

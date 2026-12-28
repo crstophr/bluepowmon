@@ -667,15 +667,15 @@ async def test_a_device_write_without_the_database_warns_about_its_record(rig):
 async def test_an_option_is_set_and_removed(rig):
     result = await rig.change("house", "alert.soc_low", 22)
     assert result["result"] == "applied"
-    assert (result["old"], result["new"], result["actual"]) == ("25", "22", "22")
+    assert (result["old"], result["new"], result["actual"]) == ("25 %", "22 %", "22 %")
     assert rig.svc.option_overrides() == {"house": {"alert.soc_low": 22}}
     p = await rig.api.propose("house", "alert.soc_low", None)
-    assert (p["old"], p["new"]) == ("22", "25")
+    assert (p["old"], p["new"]) == ("22 %", "25 %")
     result = await rig.api.apply(p["change_id"])
     assert result["result"] == "applied" and "removed" in result["detail"]
     assert rig.svc.option_overrides() == {}
-    assert rig.log() == [("house", "alert.soc_low", "22", "25", "applied"),
-                         ("house", "alert.soc_low", "25", "22", "applied")]
+    assert rig.log() == [("house", "alert.soc_low", "22 %", "25 %", "applied"),
+                         ("house", "alert.soc_low", "25 %", "22 %", "applied")]
     assert [e["device"] for e in rig.announced()] == ["house", "house"]
     assert rig.house.setting_writes == []
 
@@ -816,6 +816,33 @@ async def test_the_reason_for_charging_a_low_cell(rig):
     assert "a cell was low" in reason and "60%" not in reason
 
 
+@pytest.mark.parametrize("wanted,soc,mos_on,text", [
+    (False, 77, True, "77% is above the band (charge at 50%, stop at 60%), "
+                      "so charging should be off"),
+    (False, 60, False, "60% is at the top of the band (charge at 50%, stop at 60%), "
+                       "so charging is off"),
+    (False, 55, False, "55% is within the band (charge at 50%, stop at 60%); "
+                       "charging is off until 50%"),
+    (True, 55, True, "55% is within the band (charge at 50%, stop at 60%); "
+                     "charging is allowed until 60%"),
+    (True, 45, False, "45% is below the band (charge at 50%, stop at 60%), "
+                      "so charging should be allowed"),
+    # the band has changed since the decision
+    (True, 77, True, "charging is allowed up to 60%"),
+    (False, 45, True, "charging stops at 60% and starts again at 50%"),
+    (False, None, None, "charging stops at 60% and starts again at 50%"),
+])
+async def test_the_reason_in_storage_mode_goes_by_the_present_charge(
+        rig, wanted, soc, mos_on, text):
+    m = rig.svc.devices["house"]
+    m.decision = replace(m.decision, wanted_on=wanted)
+    m.reading = None if soc is None else replace(m.reading, soc=soc, charge_mos_on=mos_on)
+    assert control_api._reason(m.decision, m) == f"storage mode: {text}"
+    m.control = replace(m.control, allow_writes=False)
+    assert control_api._reason(m.decision, m) == (
+        f"storage mode: {text}; nothing is sent, because allow_writes is false")
+
+
 async def test_status_before_the_first_poll(tmp_path):
     rig = Rig(tmp_path)
     house = rig.api.status()["devices"]["house"]
@@ -865,7 +892,9 @@ async def test_device_settings(rig):
     values = {s["key"]: s for s in copy["writable"]}
     assert values["charge_voltage_limit"] == {
         "key": "charge_voltage_limit", "title": "Charge voltage limit", "kind": "number",
-        "unit": "V", "min": 13.8, "max": 14.6, "step": 0.1, "value": 14.6}
+        "unit": "V", "min": 13.8, "max": 14.6, "step": 0.1, "value": 14.6,
+        "help": "The battery stops charging above this voltage, until it has fallen to the "
+                "recover value."}
     assert values["discharge"]["value"] is True and values["parallel_mode"]["value"] is False
     assert values["discharge_low_temp"]["value"] == -20
     rig.clock.advance(300)
@@ -1396,6 +1425,8 @@ async def test_every_text_argument_is_in_the_test_above():
     found = {(name, p.name) for name, f in inspect.getmembers(ControlApi, inspect.isfunction)
              if not name.startswith("_") for p in inspect.signature(f).parameters.values()
              if "str" in str(p.annotation) or "Value" in str(p.annotation)}
+    # note is no request of a client: the Wi-Fi routes give it what the Wi-Fi service accepted
+    found -= {("note", "key"), ("note", "text")}
     assert found == {("refresh", "device"), ("history", "device"), ("history", "fields"),
                      ("device_settings", "device"), ("propose", "target"), ("propose", "key"),
                      ("propose", "value"), ("apply", "change_id"), ("events", "device")}
@@ -1772,15 +1803,21 @@ async def test_catalogue(rig):
     assert (dcdc["kind"], dcdc["battery"], dcdc["controllable"]) == ("charger", "house", False)
     assert house["fields"][0] == {"key": "soc", "title": "State of charge", "unit": "%",
                                   "group": "Charge", "stepped": False, "overview": True,
-                                  "states": []}
+                                  "states": [], "bits": [], "signed": False, "raw": False}
     state = next(f for f in dcdc["fields"] if f["key"] == "charging_state")
     assert {"value": 4, "name": "Boost"} in state["states"]
+    fields = {f["key"]: f for f in (*house["fields"], *dcdc["fields"])}
+    assert fields["warning_status_register_3"]["bits"] == [
+        {"mask": 2, "name": "charging switch on"}, {"mask": 4, "name": "discharging switch on"}]
+    assert {f["key"] for f in house["fields"] if f["signed"]} == {"current", "power"}
+    assert fields["register_36"]["raw"] and not fields["total_energy"]["raw"]
     assert [f["key"] for f in dcdc["fields"]] == [f.key for f in rig.dcdc.fields]
     live = await rig.api.device_settings("house", False)
     assert house["settings"] == [{k: v for k, v in s.items() if k != "value"}
                                  for s in live["writable"]]
     present = rig.api.options()
-    declared = ("key", "title", "kind", "unit", "min", "max", "step", "choices", "warning")
+    declared = ("key", "title", "group", "label", "kind", "unit", "min", "max",
+                "step", "choices", "help", "warning")
     for target, options in (("house", house["options"]), ("dcdc", dcdc["options"]),
                             ("service", found["service_options"])):
         assert options == [{k: v for k, v in o.items() if k in declared}
@@ -2637,3 +2674,11 @@ async def test_limits_that_could_not_be_read_for_a_day_are_not_fresh(rig):
     assert m.limits_fresh
     rig.clock.advance(1)
     assert not m.limits_fresh
+
+
+async def test_a_note_of_the_service(rig):
+    rig.api.note("wifi_changed", f"Wi-Fi: network {SERVER_TOKEN} removed")
+    [event] = rig.api.events(1, 10, "")
+    assert (event["key"], event["tier"], event["kind"], event["device"]) == (
+        "wifi_changed", "info", "note", "")
+    assert event["message"].startswith("Wi-Fi: network ") and SERVER_TOKEN not in event["message"]

@@ -433,9 +433,15 @@ def test_huge_integer_is_a_config_error(tmp_path, extra, key):
 def test_top_level_keys_are_the_config_fields(tmp_path):
     assert config_module._TOP_LEVEL == (
         {f.name for f in fields(Config)} - {"devices"}
-        | {"battery", "batteries", "charger", "chargers"})
+        | {"battery", "batteries", "charger", "chargers", "wifi"})
     with pytest.raises(ConfigError, match="unknown key bogus"):
         load_config(write(tmp_path, "bogus = 1\n" + BASE))
+
+
+@pytest.mark.parametrize("section", ["[wifi]\nnope = 1\n", "[wifi]\nmode = 5\n", "wifi = 3\n"])
+def test_main_service_accepts_a_wifi_section_unchecked(tmp_path, section):
+    text = section + BASE if section.startswith("wifi") else BASE + "\n" + section
+    load_config(write(tmp_path, text))  # no ConfigError
 
 
 def test_charger_hold_open_default_and_override(tmp_path):

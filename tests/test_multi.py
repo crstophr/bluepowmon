@@ -313,6 +313,9 @@ async def test_alerts_name_the_device_only_when_there_are_several(store):
     await several.run(300)
     [event] = several.raised("soc_urgent")
     assert event.device == "house" and event.message.startswith("house: State of charge 10%")
+    [row] = [e for e in store.events(0, 1000) if e["key"] == "soc_urgent"]
+    assert row["device"] == "house"  # and not a second time in the message
+    assert row["message"].startswith("State of charge 10%")
     [event] = several.raised("charger_fault")  # the only charger
     assert event.device == "solar" and event.message.startswith("Charger fault")
 

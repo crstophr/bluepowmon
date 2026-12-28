@@ -3,9 +3,10 @@ import math
 from dataclasses import replace
 
 import pytest
+from example_drivers import ExampleBattery
 from test_alerts import S, bat, engine, kinds, run
 
-from bluepowmon.alerts import DEFAULT_THRESHOLDS
+from bluepowmon.alerts import DEFAULT_THRESHOLDS, RULES
 from bluepowmon.config import (
     Config,
     ConfigError,
@@ -15,7 +16,7 @@ from bluepowmon.config import (
     ServerConfig,
     load_config,
 )
-from bluepowmon.drivers import DeviceConfig
+from bluepowmon.drivers import DeviceConfig, registry
 from bluepowmon.options import (
     ALERT_PAIRS,
     CHARGING,
@@ -240,20 +241,20 @@ def test_verify_interval_never_exceeds_the_poll_interval(interval, verify):
 
 @pytest.mark.parametrize("device, overrides, message", [
     (BATTERY, {"alert.soc_low": 35},
-     "alert.soc_low 35 must not be above alert.soc_low_clear 28; "
+     "alert.soc_low 35 % must not be above alert.soc_low_clear 28 %; "
      "change alert.soc_low_clear first"),
     (BATTERY, {"alert.soc_low_clear": 20},
-     "alert.soc_low 25 must not be above alert.soc_low_clear 20; change alert.soc_low first"),
+     "alert.soc_low 25 % must not be above alert.soc_low_clear 20 %; change alert.soc_low first"),
     (BATTERY, {"alert.temp_high": 40},
      "alert.temp_high 40 C must not be below alert.temp_high_clear 43 C; "
      "change alert.temp_high_clear first"),
     (BATTERY, {"alert.soc_low": 35, "alert.soc_low_clear": 30},
-     "alert.soc_low 35 must not be above alert.soc_low_clear 30; change the other one first"),
+     "alert.soc_low 35 % must not be above alert.soc_low_clear 30 %; change the other one first"),
     (BATTERY, {"alert.cell_high_sustained": 3.55},
-     "alert.cell_high_sustained 3.55 must not be below alert.cell_high_clear 3.6; "
+     "alert.cell_high_sustained 3.55 V must not be below alert.cell_high_clear 3.6 V; "
      "change alert.cell_high_clear first"),
     (BATTERY, {"alert.cell_high_clear": 3.68},  # still below cell_high
-     "alert.cell_high_sustained 3.65 must not be below alert.cell_high_clear 3.68; "
+     "alert.cell_high_sustained 3.65 V must not be below alert.cell_high_clear 3.68 V; "
      "change alert.cell_high_sustained first"),
     (CHARGER, {"alert.charger_hot": 50},
      "alert.charger_hot 50 C must not be below alert.charger_hot_clear 55 C; "
@@ -379,8 +380,8 @@ def test_pair_crossed_in_the_config_file_is_kept_beside_a_bad_override(caplog):
     pair = {"alert.temp_high": 42, "alert.temp_high_clear": 41}
     assert valid_overrides(base, {**pair, "alert.soc_low": 35}, True) == pair
     assert [r.getMessage() for r in caplog.records] == [
-        "house: saved option alert.soc_low ignored: alert.soc_low 35 must not be above "
-        "alert.soc_low_clear 28; change alert.soc_low_clear first"]
+        "house: saved option alert.soc_low ignored: alert.soc_low 35 % must not be above "
+        "alert.soc_low_clear 28 %; change alert.soc_low_clear first"]
 
 
 def test_saved_value_that_no_longer_fits_the_config_file_is_dropped(caplog):
@@ -436,6 +437,13 @@ def test_thresholds_in_degrees_say_so():
     assert all(units[name].startswith("C") for name in in_degrees)
 
 
+# by unit, and whether the highest is below 3: V is for cells and for differences
+LIMITS = {
+    ("%", False): (0, 100), ("V", False): (2, 4.5), ("V", True): (0, 2), ("A", False): (0, 100),
+    ("C", False): (-40, 120), ("C/min", False): (0, 20), ("C difference", False): (0, 50),
+    ("", True): (0, 1)}
+
+
 @pytest.mark.parametrize("setting", [
     s for device in (BATTERY, CHARGER) for s in device_settings(device, False)],
     ids=lambda s: s.key)
@@ -444,14 +452,74 @@ def test_alert_thresholds_are_bounded(setting):
     is_time = name.endswith("_s") or name in (
         "battery_silent", "battery_silent_urgent", "charger_silent",
         "limits_unread", "limits_unread_urgent")
-    assert setting.hi == (7 * 86400 if is_time else 1000)
     assert (setting.unit == "s") == is_time
-    if not is_time:
-        assert setting.lo == -1000
+    if is_time:
+        assert setting.hi == 7 * 86400
+    else:
+        assert (setting.lo, setting.hi) == LIMITS[setting.unit, setting.hi < 3]
+    assert setting.unit or name.startswith("capacity_drop")
     for value in (1e300, -1e300, setting.hi + 1, setting.lo - 1):
         with pytest.raises(ValueError):
             setting.parse(value)
     assert setting.parse(DEFAULT_THRESHOLDS[name]) == DEFAULT_THRESHOLDS[name]
+
+
+def test_the_defaults_of_the_drivers_are_within_the_bounds():
+    settings = {s.key.removeprefix("alert."): s
+                for device in (BATTERY, CHARGER) for s in device_settings(device, False)}
+    drivers = [registry.load_driver(kind, name)
+               for kind, names in registry.BUILT_IN.items() for name in names]
+    for driver in (*drivers, ExampleBattery):
+        for name, value in driver.alert_defaults.items():
+            assert settings[name].parse(value) == value, (driver, name)
+
+
+def test_every_threshold_belongs_to_the_alert_that_uses_it():
+    settings = {s.key.removeprefix("alert."): s
+                for device in (BATTERY, CHARGER) for s in device_settings(device, False)}
+    # the one that is accepted but no longer used is not offered
+    assert settings.keys() == DEFAULT_THRESHOLDS.keys() - {"cold_blocked_long_hold_s"}
+    for s in settings.values():
+        assert s.label and s.group
+        assert s.title.lower() == f"{s.group}: {s.label}".lower()
+    # nothing missing: a hold time is in the group of the rule that has it as a trigger
+    for rule in RULES:
+        title = rule.title.partition(" (")[0]
+        for trigger in rule.triggers:
+            assert settings[trigger.hold].group.startswith(title)
+    assert {name: settings[name].group for name in (
+        "protection_full_soc", "cell_high_sustained_hold_s", "battery_silent_urgent",
+        "battery_silent_hold_s", "balancing_spread", "cold_blocked_long_soc",
+        "no_charge_current")} == {
+        "protection_full_soc": "Battery protection (urgent)",
+        "cell_high_sustained_hold_s": "High cell voltage (urgent)",
+        "battery_silent_urgent": "Battery silent (urgent)",
+        "battery_silent_hold_s": "Battery silent (warning)",
+        "balancing_spread": "Cell balancing, likely (info)",
+        "cold_blocked_long_soc": "Charging blocked by cold and the charge is low (warning)",
+        "no_charge_current": "No charge current (warning with shore power, else info)"}
+
+
+@pytest.mark.parametrize("device", [BATTERY, CHARGER], ids=lambda d: d.kind)
+def test_titles_and_labels_tell_the_options_apart(device):
+    settings = device_settings(device, True)
+    assert len({s.title for s in settings}) == len(settings)
+    alerts = [(s.group, s.label) for s in settings if s.group]
+    assert len(set(alerts)) == len(alerts)
+
+
+@pytest.mark.parametrize("name,title", [
+    ("soc_urgent", "Very low state of charge (urgent): raise below"),
+    ("soc_urgent_clear", "Very low state of charge (urgent): clear at or above"),
+    ("soc_urgent_hold_s", "Very low state of charge (urgent): must last"),
+    ("temp_high", "High temperature (warning): raise above"),
+    ("temp_high_clear", "High temperature (warning): clear at or below"),
+    ("cell_spread_clear", "Cell imbalance (warning): clear below"),
+    ("battery_silent", "Battery silent (warning): raise after no data for"),
+])
+def test_title_of_an_alert_threshold(name, title):
+    settings = {s.key: s for s in device_settings(BATTERY, False)}
+    assert settings[f"alert.{name}"].title == title
 
 
 def test_the_config_file_may_go_beyond_the_bounds_of_an_override():

@@ -28,9 +28,10 @@ export function devicesNow(state) {
 
 export function Overview(state) {
   const { devices, batteries, others } = devicesNow(state);
+  const one = batteries.length + others.length === 1;
   return html`
-    <${Alerts} devices=${devices} faults=${state.status.service?.faults ?? []} />
-    <div class="cards">
+    <${Alerts} devices=${devices} faults=${state.status.service?.faults} />
+    <div class=${one ? "cards one" : "cards"}>
       ${batteries.map((b) => html`
         <${Battery} key=${b.name} device=${b} chargers=${b.chargers} time=${state.askedAt}
           change=${state.change} />`)}
@@ -42,7 +43,8 @@ export function Overview(state) {
     </div>`;
 }
 
-/** Those of the devices, and the `faults` of the service. */
+/** Those of the devices, and the `faults` of the service. With one device only, its name
+ *  is left out. */
 export function Alerts({ devices, faults = [] }) {
   const rank = (alert) => (TIERS.indexOf(alert.tier) + TIERS.length) % TIERS.length;
   const alerts = [...faults,
@@ -53,7 +55,8 @@ export function Alerts({ devices, faults = [] }) {
       ${alerts.map((a) => html`
         <li key=${`${a.device} ${a.key}`}>
           <a class=${`alert ${TIERS[rank(a)]}`} href=${`#/events/${encodeURIComponent(a.device ?? "")}`}>
-            <strong>${a.tier}</strong><span><b>${a.device ?? "Service"}:</b> ${a.message}${
+            <strong>${a.tier}</strong><span>${(devices.length > 1 || !a.device)
+              && html`<b>${a.device ?? "Service"}:</b> `}${a.message}${
               !a.device && a.since && ` · since ${fullTime(Date.parse(a.since) / 1000)}`}</span></a>
         </li>`)}
     </ul>`;
@@ -69,22 +72,25 @@ function Battery({ device, chargers, time, change }) {
   const state = direction === null ? null : ["Discharging", "Resting", "Charging"][direction + 1];
   const line = [state, !device.old && estimate(device.now.estimate)].filter(Boolean).join(" · ");
   return html`
-    <article class=${`card${device.old ? " old" : ""}${direction < 0 ? " out" : ""}`}>
-      <${Heading} device=${device} link />
-      ${main && html`
-        <p class="level" aria-label=${`${main.title}: ${show(level, main.unit)}`}>
-          ${parts(level, main.unit)[0]}<small>${parts(level, main.unit)[1]}</small>
-        </p>
-        <div class="bar"><i style=${{ width: `${Math.min(100, Math.max(0, level ?? 0))}%` }} /></div>`}
-      ${line && html`<p class="state">${line}</p>`}
-      <${Facts} device=${device} fields=${shown.filter((f) => f !== main)} />
-      ${main && html`<${DayLine} device=${device.name} field=${main} time=${time} />`}
-      <${Mode} device=${device} change=${change} />
-      ${chargers.map((c) => html`
+    <article class=${`card${device.old ? " old" : ""}${direction < 0 ? " out" : ""}${
+      chargers.length ? " pair" : ""}`}>
+      <div class="part">
+        <${Heading} device=${device} link />
+        ${main && html`
+          <p class="level" aria-label=${`${main.title}: ${show(level, main.unit)}`}>
+            ${parts(level, main.unit)[0]}<small>${parts(level, main.unit)[1]}</small>
+          </p>
+          <div class="bar"><i style=${{ width: `${Math.min(100, Math.max(0, level ?? 0))}%` }} /></div>`}
+        ${line && html`<p class="state">${line}</p>`}
+        <${Facts} device=${device} fields=${shown.filter((f) => f !== main)} />
+        ${main && html`<${DayLine} device=${device.name} field=${main} time=${time} />`}
+        <${Mode} device=${device} change=${change} />
+      </div>
+      ${chargers.length > 0 && html`<div>${chargers.map((c) => html`
         <section key=${c.name} class=${c.old ? "linked old" : "linked"}>
           <${Heading} device=${c} level="h3" link />
           <${Facts} device=${c} fields=${c.fields.filter((f) => f.overview)} />
-        </section>`)}
+        </section>`)}</div>`}
     </article>`;
 }
 

@@ -2,24 +2,31 @@
 import { recall } from "./storage.js";
 
 const DECIMALS = { "%": 0, W: 0, Wh: 0, A: 1, Ah: 1, C: 1, V: 2 };
-const SIGNED = new Set(["A", "W"]); // positive is into the battery
 
-/** A value of a field as [text, unit]. A state without a name is shown as it is.
+/** A value of a field as [text, unit]: a state by its name, or as a code without one, and
+ *  flags by the names of those that are set.
  *  `fine` here and below: with the decimals that values to be compared need. */
 export function fieldParts(field, value, fine) {
-  const state = field.states.find((s) => s.value === value);
-  return state ? [state.name, ""] : parts(value, field.unit, fine);
+  const { states, bits, unit, signed } = field;
+  const state = states.find((s) => s.value === value);
+  if (state) return [state.name, ""];
+  if (typeof value !== "number" || !(states.length || bits.length)) return parts(value, unit, fine, signed);
+  if (states.length) return [`code ${value}`, ""];
+  const rest = bits.reduce((left, b) => left & ~b.mask, value);
+  const names = bits.filter((b) => value & b.mask).map((b) => b.name);
+  if (rest) names.push(`unknown 0x${rest.toString(16)}`);
+  return [names.join(", ") || "none", ""];
 }
 
-/** A value in a unit as [text, unit]. */
-export function parts(value, unit = "", fine = false) {
+/** A value in a unit as [text, unit]. `signed`: with "+" above zero. */
+export function parts(value, unit = "", fine = false, signed = false) {
   if (value === null || value === undefined) return ["–", ""];
   if (typeof value === "boolean") return [value ? "on" : "off", ""];
   if (typeof value !== "number") return [String(value), unit];
-  if (unit === "C") return [number(inShownUnit(value, unit), 1), shownUnit(unit)];
+  if (unit === "C") return [number(inShownUnit(value, unit), 1, true), shownUnit(unit)];
   const decimals = fine && unit === "V" ? 3 : DECIMALS[unit] ?? 3;
-  const text = number(value, decimals, unit in DECIMALS && unit !== "Ah");
-  return [SIGNED.has(unit) && sign(value, unit) > 0 ? `+${text}` : text, unit];
+  const text = number(value, decimals, unit in DECIMALS);
+  return [signed && sign(value, unit) > 0 ? `+${text}` : text, unit];
 }
 
 export function show(value, unit, fine) {
@@ -52,11 +59,20 @@ export function settingNumber(value, unit) {
   return Number(inShownUnit(value, unit).toFixed(inFahrenheit(unit) ? 2 : 3));
 }
 
-/** A value of a setting: as it is, without a sign for its direction. */
-export function settingText({ unit = "" }, value) {
+/** A value of a setting: as it is, with the decimals of its step at least, and without a
+ *  sign for its direction. */
+export function settingText({ unit = "", step = 1 }, value) {
   if (value === null || value === undefined) return "not known";
   if (typeof value !== "number") return parts(value)[0];
-  return `${number(settingNumber(value, unit), 3)} ${shownUnit(unit)}`.trim();
+  const shown = settingNumber(value, unit);
+  const text = `${number(shown, Math.max(places(shown), places(step)), true)} ${shownUnit(unit)}`.trim();
+  return unit === "s" && value >= 120 ? `${text} (${longTime(value)})` : text;
+}
+
+/** Many seconds in a larger unit: "30 min", "2 h", "7 days". */
+function longTime(seconds) {
+  const [size, name] = seconds < 3600 ? [60, "min"] : seconds < 172800 ? [3600, "h"] : [86400, "days"];
+  return `${number(seconds / size, 1)} ${name}`;
 }
 
 /** A value that the service has put into words, such as "14.0 V". Only a temperature is
@@ -68,8 +84,11 @@ export function said(text) {
 
 /** A number at an axis whose numbers are `step` apart. */
 export function tick(value, step) {
-  return number(value, String(Number(step.toPrecision(6))).split(".")[1]?.length ?? 0, true);
+  return number(value, places(Number(step.toPrecision(6))), true);
 }
+
+/** How many decimals a number has. */
+const places = (value) => String(value).split(".")[1]?.length ?? 0;
 
 /** How far apart two values are. Not the same as showing a value: 1 °C more is 1.8 °F
  *  more, and there is no direction. */

@@ -11,6 +11,7 @@ import { History } from "./history.js";
 import { Alerts, Overview } from "./overview.js";
 import { Settings } from "./settings.js";
 import { remember } from "./storage.js";
+import { KeepBanner, useWifi } from "./wifi.js";
 
 // Every screen registers here: its hash is #/<id>, and what follows the id in the hash
 // is its `path`. A screen gets that and the state of connect() in api.js, in which
@@ -60,6 +61,8 @@ function App() {
     });
     addEventListener("hashreplaced", () => setRoute(route())); // replaceHash in hash.js
   }, []);
+  // not while a token is missing: its refusals would say the wrong thing about it
+  const wifi = useWifi(Boolean(state?.status) && !state.token, screen.id === "settings");
   useEffect(() => { document.title = `${screen.title} · bluepowmon`; }, [screen]);
   if (state?.token) {
     return html`<${Token} refused=${state.token === "refused"}
@@ -69,6 +72,7 @@ function App() {
     <${Menu} current=${screen} version=${state?.catalogue?.version} />
     <main>
       <div role="status">${state?.lost && html`<${Lost} state=${state} />`}</div>
+      <${KeepBanner} wifi=${wifi} settings=${screen.id === "settings"} />
       <h1>${screen.title}</h1>
       ${state?.missing && html`
         <${Alerts} faults=${state.status.service?.faults}
@@ -76,7 +80,7 @@ function App() {
         <p class="notice">The list of the devices could not be loaded: ${state.missing}</p>`}
       ${state?.status && state.catalogue
         ? html`<${Screen} key=${screen.id + state.catalogue.run_id} view=${screen.view} path=${path} ...${state}
-            change=${{ ...change, version }} forget=${forget}
+            change=${{ ...change, version }} forget=${forget} wifi=${wifi}
             refresh=${(name) => connection.current.refresh(name)} />`
         : !state?.missing && html`<p class="notice">Loading…</p>`}
     </main>

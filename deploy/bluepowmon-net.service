@@ -1,0 +1,30 @@
+[Unit]
+Description=bluepowmon Wi-Fi fallback
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=notify
+ExecStart=/opt/bluepowmon/.venv/bin/bluepowmon net run --config /etc/bluepowmon/config.toml
+ExecStopPost=-/usr/bin/nmcli device set wlan0 autoconnect yes
+# The watchdog is pinged between steps, and one step can take over 90 s
+# while it joins a network, so this must be well above that.
+WatchdogSec=300
+# A join in progress may finish before the service stops: only the service gets
+# the first signal, so its nmcli goes on. A join that fails is followed by going
+# back, which makes two of up to 90 s.
+KillMode=mixed
+TimeoutStopSec=240
+Restart=always
+RestartPreventExitStatus=78
+RestartSec=10
+RuntimeDirectory=bluepowmon-net
+RuntimeDirectoryMode=0750
+StateDirectory=bluepowmon-net
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

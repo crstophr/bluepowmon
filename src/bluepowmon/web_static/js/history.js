@@ -159,11 +159,11 @@ function Plot({ series, found, zoom, zoomed, failed, remove }) {
       ${found && !empty && drawn.series.length > 0 && html`
         <div>
           <${Chart} times=${found.times} series=${drawn.series} axes=${drawn.axes}
-            ranges=${drawn.ranges} from=${from} to=${to} marks=${found.marks} label=${label}
+            ranges=${drawn.ranges} spans=${drawn.spans} from=${from} to=${to} marks=${found.marks} label=${label}
             zoomed=${zoomed}
             pointed=${(where, marks) => setCursor(where && { ...where, marks })} />
           <${Marked} marks=${at?.marks ?? []} />
-          <p class="at">${at ? fullTime(at.time) : "The newest values shown:"}</p>
+          <p class="at">${at ? fullTime(at.time) : "Latest values:"}</p>
         </div>`}
     </div>
     <ul class="legend">
@@ -193,15 +193,16 @@ function Entry({ series, entries, drawn, index, pointing, loaded, remove }) {
   const { field, device, slot } = series;
   const last = entries?.findLastIndex?.((e) => e) ?? -1;
   const entry = entries?.[pointing ? index : last];
-  const unit = drawn?.shared ? ` · on the ${drawn.shared || "unitless"} axis` : "";
   const none = loaded && entries && last < 0;
+  const bare = (drawn?.unaxed && " · own scale, no axis")
+    || (drawn?.unscaled && " · steps without an axis");
   const fine = useMemo(() => drawn && spanOf(drawn) < FINE_SPAN, [drawn]);
   return html`
     <li>
       <i class=${field.stepped ? "swatch step" : "swatch"}
         style=${{ background: `var(--series-${slot + 1})` }} />
       <span>${device} · ${field.title}<small>
-        ${none && " · no data in this range"}${unit}${drawn?.unscaled && !none && " · steps without an axis"}
+        ${none && " · no data in this range"}${!none && bare}
       </small></span>
       <b>${entry ? value(field, entry, fine) : "–"}</b>
       <button type="button" aria-label=${`Remove ${device} ${field.title}`} onClick=${remove}>×</button>
@@ -220,7 +221,7 @@ function value(field, entry, fine) {
   // an average of whole numbers has decimals that say nothing
   const whole = Number.isInteger(min) && Number.isInteger(max);
   const text = (v) => fieldParts(field, whole && v !== null ? Number(v.toFixed(1)) : v, fine);
-  const [low, high] = [min, max].map((v) => parts(v, field.unit, fine)[0]);
+  const [low, high] = [min, max].map((v) => fieldParts(field, v, fine)[0]);
   if (average === null) return `${low} to ${text(max).join(" ")}`.trim();
   if (typeof entry.avg !== "number") {
     return `${(max ?? null) === null ? "from" : "up to"} ${text(average).join(" ")}`.trim();

@@ -246,28 +246,47 @@ def _find(settings: Iterable[Setting], key: str) -> Setting | None:
     return next((s for s in settings if s.key == key), None)
 
 
+def _storage_reason(on: bool, state: str, soc: int | None, low: int, high: int) -> str:
+    """Why the storage band wants charging on or off; ``state`` is "is" or "should be"."""
+    band = f"(charge at {low}%, stop at {high}%)"
+    wanted = f"charging {state} {'allowed' if on else 'off'}"
+    if soc is not None and low < soc < high:
+        return (f"storage mode: {soc}% is within the band {band}; "
+                f"{wanted} until {high if on else low}%")
+    if soc is not None and on and soc <= low:
+        where = "below" if soc < low else "at the bottom of"
+    elif soc is not None and not on and soc >= high:
+        where = "above" if soc > high else "at the top of"
+    else:  # no reading, or the band has changed since the decision
+        return (f"storage mode: charging is allowed up to {high}%" if on else
+                f"storage mode: charging stops at {high}% and starts again at {low}%")
+    return f"storage mode: {soc}% is {where} the band {band}, so {wanted}"
+
+
 def _reason(d: Decision, m: BatteryMonitor) -> str:
-    """The controller's decision in words."""
+    """What the controller wants now, and why, in words."""
     if d.wanted_on is None:
         return "no recent reading, so nothing is decided"
+    r = m.reading
+    state = "is" if r is not None and r.charge_mos_on == d.wanted_on else "should be"
+    band = (state, None if r is None else r.soc, m.control.low_soc, m.control.high_soc)
     if not d.wanted_on:
-        why = (f"storage mode: charging stops at {m.control.high_soc}% and starts again at "
-               f"{m.control.low_soc}%")
+        why = _storage_reason(False, *band)
         if m.charging == "off":
-            why = "charging is switched off by the option charging"
+            why = f"the option charging is set to off, so charging {state} off"
     elif d.guard_active:
         why = ("a load is discharging the battery or did so in the last hours, so charging "
-               "is allowed")
+               f"{state} allowed")
     elif m.charging == "on":
-        why = "charging is switched on by the option charging"
+        why = f"the option charging is set to on, so charging {state} allowed"
     elif d.calibrating:
-        why = "a calibration charge to 100% is running"
+        why = f"a calibration charge is due, so charging {state} allowed up to 100%"
     elif m.mode.value == "travel":
-        why = "travel mode: charging is always allowed"
+        why = f"travel mode: charging {state} allowed at any state of charge"
     elif m.controller is not None and m.controller.low_cell:
-        why = "a cell was low, so charging is allowed until the battery is full"
+        why = f"a cell was low, so charging {state} allowed until the battery is full"
     else:
-        why = f"storage mode: charging is allowed up to {m.control.high_soc}%"
+        why = _storage_reason(True, *band)
     if m.limits_refused is not None:
         why += ("; charging is switched neither on nor off at the moment, because the battery "
                 "reports cold limits that are not accepted")
@@ -510,7 +529,9 @@ class ControlApi:
             "controllable": controllable, "allow_writes": m.allow_writes,
             "fields": [{"key": f.key, "title": f.title, "unit": f.unit, "group": f.group,
                         "stepped": f.stepped, "overview": f.overview,
-                        "states": [{"value": v, "name": name} for v, name in f.states]}
+                        "states": [{"value": v, "name": name} for v, name in f.states],
+                        "bits": [{"mask": mask, "name": name} for mask, name in f.bits],
+                        "signed": f.signed, "raw": f.raw}
                        for f in m.driver.fields],
             "settings": [s.describe() for s in m.driver.settings],
             "options": [s.describe() for s in device_settings(m.device, controllable)]}
@@ -749,6 +770,16 @@ class ControlApi:
                 rows = [{**row, "message": _INTERNAL_ERROR}
                         if row["key"] == INTERNAL_ERROR_KEY else row for row in rows]
             return self._clean([_with_time(row) for row in rows])
+
+    def note(self, key: str, text: str) -> None:
+        """A note of the service itself in the events, for what was done on request
+        beside the devices. Never raises: what it tells of has been done."""
+        try:
+            self._service.post(AlertEvent(
+                wall=self._wall(), key=key, tier=Tier.INFO, kind="note",
+                message=self._clean(text)))
+        except Exception:
+            log.warning("control API: %s was not noted", key, exc_info=True)
 
     def changes(self, limit: int) -> list[dict]:
         """The log of changes, newest first."""

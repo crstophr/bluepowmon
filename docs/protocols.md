@@ -92,6 +92,8 @@ The third status register in DP 141 carries the MOS state:
 
 Both on reads `0x06`. Turning Charge MOS off in the phone app changed it to `0x04`; turning it back on restored `0x06`. This confirms the charge bit. The discharge bit was confirmed on 2026-12-26: turning Discharge MOS off in the app changed the register to `0x02`, and back on restored `0x06`. Turning Charge MOS off set no protection or warning flag, left the battery mode unchanged, and Bluetooth kept working. The byte after this register (reserved in the library) read `0x29` in both states.
 
+The bits of the other status and warning registers have their names from the `wattcycle_ble` library. Besides those, 0 is the normal value of the state of each cell, sensor, current and voltage; a cell's state read 2 once, while that cell had the over-voltage warning. The battery mode read 1 while charging and 0 at rest. Other values are not known.
+
 The two frames the service writes on its own, both with function `0x06`, DP 130 (`0x82`), payload length 1, payload `0x00` (off) or `0x01` (on):
 
 ```
@@ -176,11 +178,11 @@ The live block, by index within the 37 registers (registers 34 to 36 answer with
 | 8 | Solar power, W | Matches index 6 x index 7 (2026-12-26). Not in the driver. |
 | 12, 14 | Highest charge current today (x0.01 A), highest power today (W) | Matched by value only (2026-12-26). Not in the driver. |
 | 18 | Energy today, Wh | From the app's code; read 29 after about ten minutes of charging. |
-| 27, 28 | Total energy, 32-bit, Wh | From the app's code; the low word read 29 at the same time. |
+| 27, 28 | Total energy, 32-bit, Wh | From the app's code; the low word read 29 at the same time. The driver has them as one value, high word x 65536 + low word. |
 | 10, 11 | Minimum and maximum battery voltage today, x0.1 V | Confirmed on the bench (12.6 V and 13.2 V). Stored and printed by `snapshot --full`; not used for control. |
 | 20 | Working days | Confirmed on the bench (2). Stored and printed; not used. |
 | 31 (low byte) | Charging state | Seen 2026-12-26: 0 not charging, 2 MPPT, 4 boost. Other values from the app's code are in [app-commands.md](app-commands.md). |
-| 32, 33 | Fault bits | From the app's code. Never seen set. |
+| 32, 33 | Fault bits | From the app's code, which also names them ([app-commands.md](app-commands.md)). Never seen set. |
 | 35 | Charge power, W | Matches index 0 x index 1 (2026-12-26). Not in the driver. |
 | 36 | 3 while charging, 0 otherwise | Meaning not known. |
 

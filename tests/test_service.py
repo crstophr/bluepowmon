@@ -198,6 +198,28 @@ async def test_allow_writes_false_sends_nothing(clock, store, caplog):
     assert rig.raised("write_failed") == []  # ruling 2: dry run never raises write_failed
 
 
+async def test_dry_run_notes_once_what_it_would_send(clock, store):
+    # off wanted, retried and given up; on; off again
+    b = FakeBattery([bat(61)] * 20 + [bat(50, on=False)] * 20 + [bat(61)] * 20)
+    rig = Rig(clock, store, config(allow_writes=False), b)
+    await rig.polls(60, every=15)
+    assert b.writes == []
+    notes = [(e.key, e.message) for e in rig.rec.events if e.kind == "note"]
+    off = ("would_charge_off",
+           "Would switch charging off; nothing was sent because allow_writes is false")
+    on = ("would_charge_on",
+          "Would switch charging on; nothing was sent because allow_writes is false")
+    assert notes == [off, on, off]
+
+
+async def test_real_writes_note_every_send_and_the_failure(clock, store):
+    b = FakeBattery([bat(61)], ignore_writes=True)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(20, every=15)
+    notes = [e.key for e in rig.rec.events if e.kind == "note"]
+    assert notes == ["charge_off_sent"] * 3 + ["write_failed"]
+
+
 async def test_dry_run_shutdown_sends_nothing(clock, store):
     b = FakeBattery([bat(55, on=False)])
     rig = Rig(clock, store, config(allow_writes=False), b)

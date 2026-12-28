@@ -1,8 +1,12 @@
-"""The devices of `bluepowmon demo`: made up, so that the page can be seen and tried
-without any hardware. Nothing here can reach Bluetooth.
+"""The devices and the Wi-Fi of `bluepowmon demo`: made up, so that the page can be seen
+and tried without any hardware. Nothing here can reach Bluetooth or the network.
+
+The service imports this module too, so what is only for the made-up Wi-Fi is
+imported where it is used.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import re
@@ -36,8 +40,10 @@ FOLDER_PREFIX = "bluepowmon-demo-"  # of the temporary folder that it is in
 _FOLDER = re.compile(re.escape(FOLDER_PREFIX) + "[a-z0-9_]{8}")  # as tempfile completes it
 MARKER = "made-by-bluepowmon-demo.txt"  # tells that such a folder is ours
 MARKER_TEXT = "Made by bluepowmon demo, which removes this folder.\n"
+WIFI_OPTIONS, WIFI_STATE = "wifi-options.json", "wifi-state.json"
 # all that a demonstration writes there
-_FILES = frozenset({DB_NAME, *(DB_NAME + end for end in ("-wal", "-shm", "-journal")), MARKER})
+_FILES = frozenset({DB_NAME, *(DB_NAME + end for end in ("-wal", "-shm", "-journal")), MARKER,
+                    WIFI_OPTIONS, WIFI_STATE})
 LEFTOVER_S = 86400
 OFFLINE_AFTER_S = 30  # when the device named with --offline stops answering
 POLL_S = 5
@@ -134,7 +140,9 @@ class _Battery(FakeBattery):
         r = demo_data.battery(self._wall(), self._index, self._shift_s)
         charge, discharge = self._charge_on is not False, self.discharge_on is not False
         blocked = not (charge if r.current > 0 else discharge)
-        return replace(r, charge_mos_on=charge, discharge_mos_on=discharge,
+        details = {**r.details, "warning": {
+            **r.details["warning"], "status_register_3": demo_data.switches(charge, discharge)}}
+        return replace(r, charge_mos_on=charge, discharge_mos_on=discharge, details=details,
                        current=0.0 if blocked else r.current)
 
     async def read_settings(self) -> dict[int, bytes]:
@@ -191,3 +199,48 @@ def prepare(db_path: str, offline: str | None = None, wall: Clock = time.time,
         **{name: _Battery(index, shifts[name], answers(name), wall)
            for index, name in enumerate(BATTERIES)},
         **{name: _Charger(shifts[name], answers(name), wall) for name in _CHARGERS}}
+
+
+class DemoWifi:
+    """The Wi-Fi service in this process, over a made-up NetworkManager: what the page
+    changes is kept in ``folder``. The Pi is on one saved network, another is out of
+    range. The password of the neighbour "Camp Office" is "campfire123"."""
+
+    def __init__(self, folder: Path, clock: Clock = time.monotonic) -> None:
+        from bluepowmon.net.config import Overrides, WifiConfig
+        from bluepowmon.net.fake import FakeNm
+        from bluepowmon.net.fallback import Fallback
+        from bluepowmon.net.handler import Handler
+
+        nm = FakeNm()
+        nm.passwords = {"Home": "made-up-home", "Camp Office": "campfire123",
+                        "Trailhead Cafe": "espresso-42"}
+        nm.visible = {"Home": 72, "Camp Office": 55, "RV Park Guest": 41, "Trailhead Cafe": 23}
+        nm.active = nm.save("Home", nm.passwords["Home"])
+        nm.save("Lakeside Campground", "made-up-lakeside")
+        overrides = Overrides(folder / WIFI_OPTIONS)
+
+        def cfg() -> WifiConfig:
+            return overrides.apply(WifiConfig())
+
+        fallback = Fallback(nm, cfg, clock, folder / WIFI_STATE)
+        self._handler = Handler(nm, fallback, cfg, overrides, "", clock)
+
+    async def request(self, op: str, **fields: object) -> dict:
+        if op == "keep":  # there is no Wi-Fi to open the page over
+            fields["via_wifi"] = True
+        return await self._handler.handle({"op": op, **fields}, local_root=False)
+
+    async def tick(self) -> None:
+        await self._handler.tick()
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Tick until ``stop`` is set."""
+        from bluepowmon.net.fallback import TICK_S
+
+        await self._handler.start()
+        while not stop.is_set():
+            await self.tick()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(TICK_S):
+                    await stop.wait()

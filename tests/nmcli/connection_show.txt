@@ -1,0 +1,6 @@
+connection.id:HomeNet
+connection.uuid:00000000-0000-4000-8000-000000000001
+connection.autoconnect:yes
+802-11-wireless.ssid:HomeNet
+802-11-wireless.mode:infrastructure
+802-11-wireless-security.key-mgmt:wpa-psk

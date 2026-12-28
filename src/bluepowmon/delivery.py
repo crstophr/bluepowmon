@@ -10,6 +10,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.notify import Dispatcher
@@ -37,13 +38,15 @@ class Delivery:
         self._backlog_since: float | None = None  # monotonic; outbox first left non-empty
         self._direct_sends_left = DIRECT_SENDS_PER_ROUND
 
-    def post(self, events: list[AlertEvent]) -> None:
+    def post(self, events: list[AlertEvent], label: str = "") -> None:
         """Queue events for delivery. Never raises: what the outbox does not take
-        is kept in memory, and the next round tries again and reports it."""
+        is kept in memory, and the next round tries again and reports it. ``label``
+        goes in front of the messages that are sent; the history has the device."""
         if not events:
             return
-        self._unqueued += events
-        self._posted.update((id(e), self._mono()) for e in events)
+        held = [replace(e, message=label + e.message) for e in events]
+        self._unqueued += held
+        self._posted.update((id(e), self._mono()) for e in held)
         try:
             self._queue_held()
         except Exception:

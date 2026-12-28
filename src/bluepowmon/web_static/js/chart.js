@@ -18,6 +18,7 @@ const colour = (slot, alpha = "") => css(`--series-${slot + 1}`) + alpha;
  *            `times`; null is a gap, undefined no data of this series at that time
  *   axes     [{scale, unit, names}], at most two; names: {value: text} for states, or null
  *   ranges   {scale: [lowest, highest]} of the scales that do not follow their values
+ *   spans    {scale: what it covers at least} of those that do, where there is such a limit
  *   from, to the time shown, in seconds
  *   marks    [{time}] in seconds
  *   zoomed(from, to)         the user chose this time
@@ -25,13 +26,13 @@ const colour = (slot, alpha = "") => css(`--series-${slot + 1}`) + alpha;
  *                            cursor; or null, when there is none
  */
 export function Chart(props) {
-  const { times, series, axes, ranges, from, to, marks, label } = props;
+  const { times, series, axes, ranges, spans, from, to, marks, label } = props;
   const box = useRef(null);
   const plot = useRef(null);
   const latest = useRef(props); // for what uPlot calls later
   latest.current = props;
   const structure = JSON.stringify([
-    series.map((s) => [s.id, s.slot, s.scale, s.stepped]), axes, ranges]);
+    series.map((s) => [s.id, s.slot, s.scale, s.stepped]), axes, ranges, spans]);
 
   useEffect(() => {
     const u = new uPlot(options(latest, box.current), [[], ...series.flatMap(() => [[], [], []])],
@@ -73,17 +74,23 @@ export function Chart(props) {
     </div>`;
 }
 
+/** Whether an axis shows names of states: it is wider, and has no numbers between them. */
+const named = (names) => Boolean(names) && Object.keys(names).length > 0;
+
 const sizeOf = (box) => ({
   width: box.clientWidth, height: box.clientWidth < 500 ? 260 : 340 });
 
 function options(latest, box) {
-  const { series, axes, ranges } = latest.current;
+  const { series, axes, ranges, spans } = latest.current;
   const dim = () => css("--dim");
   const grid = { stroke: () => css("--edge"), width: 1 };
   const ticks = { ...grid, size: 5 };
   const font = "12px system-ui, sans-serif";
   const scales = { x: { time: true } };
-  for (const { scale } of series) scales[scale] = { range: ranges[scale] ?? around };
+  for (const { scale } of series) {
+    scales[scale] = {
+      range: ranges[scale] ?? ((u, low, high) => around(low, high, spans[scale] ?? 0)) };
+  }
   return {
     ...sizeOf(box),
     legend: { show: false },
@@ -92,10 +99,10 @@ function options(latest, box) {
     axes: [
       { stroke: dim, grid, ticks, font, space: 64, size: 44, values: timeTexts },
       ...axes.map(({ scale, names }, i) => ({
-        scale, stroke: dim, font, ticks, size: 50, side: i ? 1 : 3, space: 34,
+        scale, stroke: dim, font, ticks, size: named(names) ? 116 : 50, side: i ? 1 : 3, space: 34,
         grid: i ? { show: false } : grid,
         ...(names && { incrs: [1, 2, 5, 10, 20, 50, 100, 1000, 10000, 100000] }),
-        values: (u, splits, axis, space, step) => splits.map((v) => names?.[v] ?? tick(v, step)),
+        values: (u, splits, axis, space, step) => splits.map((v) => (named(names) ? names[v] ?? "" : tick(v, step))),
       })),
     ],
     series: [{}, ...series.flatMap(({ scale, slot, stepped }) => {
@@ -135,14 +142,16 @@ function options(latest, box) {
   };
 }
 
-/** The range of a scale: some room around the values, also when all are the same. */
-function around(u, low, high) {
+/** The range of a scale: some room around the values, also when all are the same,
+ *  and `span` at least, so that small changes look small. */
+function around(low, high, span) {
   if (low === null || low === undefined) return [null, null];
   if (low === high) {
-    const room = Math.max(Math.abs(low) * 0.01, 0.1);
+    const room = Math.max(Math.abs(low) * 0.01, 0.1, span / 2);
     return [low - room, high + room];
   }
-  return uPlot.rangeNum(low, high, 0.1, true);
+  const more = Math.max(0, span - (high - low)) / 2;
+  return uPlot.rangeNum(low - more, high + more, 0.1, true);
 }
 
 /** Times under the axis; the day also under the first one and where it changes. */

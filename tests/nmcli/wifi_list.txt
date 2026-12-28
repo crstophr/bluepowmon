@@ -1,0 +1,15 @@
+ ::100:WPA1 WPA2
+ :Neighbour-1:100:WPA3
+ ::100:
+ :HomeNet:100:WPA2
+ ::100:
+*:HomeNet:100:WPA2
+ :Neighbour-1:100:WPA3
+ ::70:WPA2
+ :HomeNet:60:WPA2
+ ::60:
+ :Neighbour-2:54:WPA2
+ :Neighbour-3:52:WPA2
+ :Neighbour-1:27:WPA3
+ ::27:
+ :HomeNet:25:WPA2

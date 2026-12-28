@@ -11,7 +11,8 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "bleak",
-    # adapter.py imports it directly; bleak uses it on Linux too
+    # imported directly by adapter.py and, for what carries a Wi-Fi password, net/nm.py;
+    # bleak uses it on Linux too
     "dbus-fast>=4; sys_platform == 'linux'",
     "httpx",
     "mcp>=2.4,<3",
@@ -24,7 +25,7 @@ dependencies = [
 ]
 
 [project.scripts]
-bluepowmon = "bluepowmon.cli:main"
+bluepowmon = "bluepowmon.entry:main"
 
 [dependency-groups]
 dev = ["pytest", "pytest-asyncio", "ruff"]

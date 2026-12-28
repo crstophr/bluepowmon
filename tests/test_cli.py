@@ -1,6 +1,8 @@
+import ast
 import asyncio
 import contextlib
 import dataclasses
+import getpass
 import json
 import logging
 import os
@@ -8,20 +10,24 @@ import shutil
 import signal
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import types
 from pathlib import Path
 
 import httpx
 import pytest
 
-from bluepowmon import backup, cli, demo, demo_data, lockfile
+from bluepowmon import backup, cli, demo, demo_data, entry, lockfile
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, NotifyConfig, validate_config
 from bluepowmon.drivers import DriverError
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
+from bluepowmon.net import cli as net_cli
+from bluepowmon.net.client import WifiClient, WifiTimeout, WifiUnavailable
 from bluepowmon.notify import NtfyNotifier, deadman_ping
 from bluepowmon.readings import BatteryReading, ChargerReading
 from bluepowmon.service import Service
@@ -172,6 +178,15 @@ def test_check_accepts_a_good_config_and_touches_nothing(tmp_path, only_reads, c
     assert cli.main(["check", "--config", path]) == 0
     assert "good" in capsys.readouterr().out
     assert [p.name for p in tmp_path.iterdir()] == ["config.toml"]
+
+
+@pytest.mark.parametrize("wifi", ['mode = "off"', 'mode = "nonsense"', "no_such = 1"])
+def test_check_does_not_judge_the_wifi_section(tmp_path, only_reads, wifi):
+    """It is the Wi-Fi service's: a mistake there must not stop the monitoring."""
+    path = write_config(tmp_path)
+    with open(path, "a", encoding="utf-8") as config:
+        config.write(f"\n[wifi]\n{wifi}\n")
+    assert cli.main(["check", "--config", path]) == 0
 
 
 @pytest.mark.parametrize(("old", "new"), [
@@ -748,7 +763,7 @@ def test_demo_can_show_faults_of_the_service(args, tiers, tmp_path, monkeypatch)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(demo, "HISTORY_DAYS", 1)
     monkeypatch.setattr(cli, "_load_mcp", lambda: lambda _api: "mcp app")
-    monkeypatch.setattr(cli, "_load_web", lambda: lambda api: api)
+    monkeypatch.setattr(cli, "_load_web", lambda: lambda api, wifi=None: api)
     seen = []
 
     async def serve(server, apps, stop):
@@ -770,12 +785,14 @@ def test_demo_runs_on_made_up_devices_and_leaves_nothing(tmp_path, monkeypatch, 
     monkeypatch.setattr("bleak.BleakClient.__init__", no_bluetooth)
     monkeypatch.setattr(cli, "build_drivers", no_bluetooth)
     monkeypatch.setattr(cli, "_load_mcp", lambda: lambda _api: "mcp app")
-    monkeypatch.setattr(cli, "_load_web", lambda: lambda api: api)
+    monkeypatch.setattr(cli, "_load_web", lambda: lambda api, wifi=None: (api, wifi))
     seen = []
 
     async def serve(server, apps, stop):
-        api = apps["/"]
+        api, wifi = apps["/"]
         async with asyncio.timeout(20):
+            while (await wifi.request("state"))["state"]["phase"] != "joined":  # it ticks
+                await asyncio.sleep(0.01)
             while any(d["reading"] is None for d in api.status()["devices"].values()):
                 await asyncio.sleep(0.01)
         seen.append((server, api.status()["devices"], api.catalogue()["devices"],
@@ -862,7 +879,8 @@ def leftover(tmp_path, name="bluepowmon-demo-ab12_xyz", files=("demo.db",), mark
 
 
 @pytest.mark.parametrize("files", [
-    (), ("demo.db",), ("demo.db", "demo.db-wal", "demo.db-shm", "demo.db-journal")])
+    (), ("demo.db",), ("demo.db", "demo.db-wal", "demo.db-shm", "demo.db-journal"),
+    ("demo.db", "wifi-options.json", "wifi-state.json")])
 def test_demo_removes_what_an_earlier_one_left(tmp_path, files):
     leftover(tmp_path, files=files)
     demo.remove_leftovers(tmp_path, NOW)
@@ -1061,3 +1079,247 @@ def test_run_passes_the_adapter_on_and_what_the_scan_hears(tmp_path, monkeypatch
         f.write("[mcp]\nenabled = false\n[web]\nenabled = false\n")
     assert cli.main(["run", "--config", path]) == 0
     assert heard == checked == [1] and released == [["x"]]
+
+
+# --- the Wi-Fi service and its commands ------------------------------------------------
+
+_SOURCE = Path(cli.__file__).parent
+
+
+def imports(path):
+    """Every module the file imports anywhere, with relative imports resolved."""
+    package = ["bluepowmon", *path.relative_to(_SOURCE).parts[:-1]]
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = package[:len(package) - node.level + 1] if node.level else []
+            module = ".".join(base + ([node.module] if node.module else []))
+            # a name after "from package" can be a module of its own
+            yield from (f"{module}.{alias.name}" if module in ("bluepowmon", "bluepowmon.net")
+                        else module for alias in node.names)
+
+
+def test_net_run_without_nmcli_exits_78(monkeypatch, caplog):
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert cli.main(["net", "run", "--config", "does-not-exist.toml"]) == 78
+    assert "NetworkManager is needed" in caplog.text
+
+
+def test_main_service_modules_do_not_import_net():
+    for path in _SOURCE.rglob("*.py"):
+        if path.relative_to(_SOURCE).parts[0] == "net" or path.name in ("demo.py", "entry.py"):
+            continue
+        used = {m for m in imports(path) if m.startswith("bluepowmon.net")}
+        if path == _SOURCE / "cli.py":  # the net command, imported when it is asked for
+            used -= {"bluepowmon.net.cli"}
+            top = ast.parse(path.read_text(encoding="utf-8")).body
+            assert not [n for n in top if "bluepowmon.net" in ast.dump(n)
+                        and isinstance(n, ast.Import | ast.ImportFrom)]
+        assert used <= {"bluepowmon.net.client"}, path
+
+
+def test_run_does_not_load_the_net_command():
+    code = ("import sys; from bluepowmon import cli; "
+            "cli._arguments(['run', '--config', 'x']); "
+            "print([m for m in sys.modules if m.startswith('bluepowmon.net')])")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         check=True).stdout
+    assert out.strip() == "[]"
+
+
+def test_net_client_imports_only_the_standard_library():
+    used = set(imports(_SOURCE / "net" / "client.py")) - {"__future__.annotations"}
+    assert used and all(m.split(".")[0] in sys.stdlib_module_names | {"__future__"}
+                        for m in used), used
+
+
+def test_net_imports_no_bluetooth_database_or_web():
+    banned = ("bleak", "uvicorn", "bluepowmon.store", "bluepowmon.service", "bluepowmon.web",
+              "bluepowmon.mcp_server", "mcp")
+    for path in (_SOURCE / "net").rglob("*.py"):
+        for module in imports(path):
+            assert not any(module == b or module.startswith(f"{b}.") for b in banned), (
+                path, module)
+
+
+@pytest.mark.parametrize("args", [
+    ["net", "run", "--config", "x"], ["net", "--config", "x", "run"],
+    ["--config", "x", "net", "run"]])
+def test_net_takes_config_like_run(args):
+    parsed = cli._arguments(args)
+    assert (parsed.config, parsed.net_command) == ("x", "run")
+
+
+def net(*args):
+    return entry.main(["net", *args])
+
+
+class Answers:
+    """In place of the client of the Wi-Fi service."""
+
+    def __init__(self, monkeypatch, answer=None, error=None):
+        self.asked = []
+
+        async def request(_client, op, **fields):
+            self.asked.append((op, fields))
+            if error is not None:
+                raise error
+            return answer or {"ok": True}
+
+        monkeypatch.setattr(WifiClient, "request", request)
+
+
+def test_net_status_prints_the_state(monkeypatch, capsys):
+    state = {"phase": "trial", "ssid": "Camp", "uuid": "u", "addresses": ["10.0.0.2/24"],
+             "signal": 61, "hotspot_clients": None, "in_range": ["Camp"], "trial_left_s": 90,
+             "last_join": {"ssid": "", "ok": False, "reason": "could not join: no"},
+             "problem": "nmcli did not answer in time"}
+    Answers(monkeypatch, {
+        "ok": True, "state": state, "problem": "wifi.mode: bad", "allow_changes": False,
+        "hotspot": {"name": "camper", "secured": False}, "country": "",
+        "hostname": "camper", "networks": [
+            {"ssid": "Camp", "in_range": True, "autoconnect": False, "current": True}]})
+    assert net("status") == 0
+    out = capsys.readouterr().out
+    for line in ("state: trial", "network: Camp", "address: 10.0.0.2", "signal: 61%",
+                 "confirm within: 90 s", "last join: could not join: no", "hotspot: camper (open)",
+                 "changes from the page: off", "Wi-Fi country: not set",
+                 "saved: Camp (in range, connected)", "problem: nmcli did not answer in time",
+                 "config: wifi.mode: bad"):
+        assert line in out.splitlines()
+
+
+@pytest.mark.parametrize("args", [["status"], ["hotspot-password", "--remove"]])
+def test_net_commands_without_the_service(args, monkeypatch, capsys):
+    Answers(monkeypatch, error=WifiUnavailable("nothing"))
+    assert net(*args) == 1
+    assert capsys.readouterr().err == "the Wi-Fi service is not running\n"
+
+
+def test_net_commands_say_when_sudo_is_needed(monkeypatch, capsys):
+    error = WifiUnavailable("denied")
+    error.__cause__ = PermissionError()
+    Answers(monkeypatch, error=error)
+    assert net("status") == 1
+    assert "sudo" in capsys.readouterr().err
+
+
+def typed(monkeypatch, *answers):
+    said = iter(answers)
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt: next(said))
+
+
+@pytest.mark.parametrize("password", ["hunter2secret", ""])
+def test_net_hotspot_password_is_asked_twice_and_sent(password, monkeypatch, capsys):
+    service = Answers(monkeypatch)
+    typed(monkeypatch, password, password)
+    assert net("hotspot-password") == 0
+    assert service.asked == [("hotspot", {"password": password})]
+    out = capsys.readouterr()
+    assert "hunter2secret" not in out.out + out.err
+    assert ("open" in out.out) == (password == "")
+
+
+def test_net_hotspot_password_remove(monkeypatch):
+    service = Answers(monkeypatch)
+    typed(monkeypatch)
+    assert net("hotspot-password", "--remove") == 0
+    assert service.asked == [("hotspot", {"password": ""})]
+
+
+@pytest.mark.parametrize("first, second", [
+    ("hunter2secret", "hunter2secreT"), ("short77", "short77"), ("x" * 64, "x" * 64)])
+def test_net_hotspot_password_sends_nothing_wrong(first, second, monkeypatch, capsys):
+    service = Answers(monkeypatch)
+    typed(monkeypatch, first, second)
+    assert net("hotspot-password") == 1
+    assert service.asked == []
+    err = capsys.readouterr().err
+    assert err and first not in err
+
+
+def test_net_hotspot_password_refused(monkeypatch, capsys):
+    Answers(monkeypatch, {"ok": False, "code": "busy", "error": "another join is under way"})
+    assert net("hotspot-password", "--remove") == 1
+    assert "another join is under way" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args, message", [
+    (["status"], "the Wi-Fi service did not answer in time"),
+    (["hotspot-password", "--remove"], "the Wi-Fi service did not answer in time; "
+                                       "the change may still have been made")])
+def test_net_commands_say_when_the_answer_is_late(args, message, monkeypatch, capsys):
+    Answers(monkeypatch, error=WifiTimeout("late"))
+    assert net(*args) == 1
+    assert capsys.readouterr().err == message + "\n"
+
+
+@pytest.mark.parametrize("main", [cli.main, entry.main])
+def test_net_run_needs_config_and_the_others_do_not(main, monkeypatch, capsys):
+    Answers(monkeypatch, error=WifiUnavailable("nothing"))
+    assert main(["net", "status"]) == 1
+    assert main(["net", "hotspot-password", "--remove"]) == 1
+    with pytest.raises(SystemExit) as refused:
+        main(["net", "run"])
+    assert refused.value.code == 2 and "--config" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", [
+    ["net", "run", "--config", "x"], ["net", "--config", "x", "run"],
+    ["--config", "x", "net", "run"], ["--config=x", "net", "run"],
+    ["--config", "net", "net", "run"]])
+def test_the_entry_runs_the_wifi_service(args, monkeypatch):
+    got = []
+    monkeypatch.setattr(net_cli, "main", lambda parsed: got.append(parsed.config) or 0)
+    monkeypatch.setattr(cli, "main", None)
+    assert entry.main(args) == 0
+    assert got == ["net" if args[:2] == ["--config", "net"] else "x"]
+
+
+def test_the_entry_passes_the_other_commands_on(monkeypatch, capsys, tmp_path):
+    got = []
+    cfg = types.SimpleNamespace(db_path=str(tmp_path / "db.sqlite"))
+
+    async def ran(*_args):
+        got.append("ran")
+        return 0
+
+    monkeypatch.setattr(cli, "load_config", lambda path: got.append(path) or cfg)
+    monkeypatch.setattr(cli, "_run", ran)
+    monkeypatch.setattr(cli, "_snapshot", ran)
+    monkeypatch.setattr(cli, "_run_demo", lambda *_args: got.append("demo") or 0)
+    for args in (["run", "--config", "net"], ["--config", "x", "snapshot"], ["demo"]):
+        assert entry.main(args) == 0
+    assert got == ["net", "ran", "x", "ran", "demo"]
+    with pytest.raises(SystemExit) as helped:
+        entry.main(["--help"])
+    assert helped.value.code == 0
+    out = capsys.readouterr().out
+    assert all(command in out for command in ("run", "snapshot", "demo", "net"))
+
+
+@pytest.mark.parametrize("args", [["net", "status"], ["net", "run", "--config", "x"]])
+def test_the_wifi_commands_do_not_load_the_main_service(args):
+    # a broken or half upgraded library of the main service must not stop the fallback
+    code = ("import shutil, sys; shutil.which = lambda name: None; "
+            "from bluepowmon.entry import main; "
+            f"main({args!r}); "
+            "print([m for m in ('bleak', 'sqlite3', 'httpx', 'uvicorn', 'bluepowmon.cli', "
+            "'bluepowmon.service', 'bluepowmon.store') if m in sys.modules])")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         check=True).stdout
+    assert out.strip().splitlines()[-1] == "[]"
+
+
+def test_the_installed_command_is_the_entry():
+    project = tomllib.loads((_SOURCE.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["project"]["scripts"]["bluepowmon"] == "bluepowmon.entry:main"
+
+
+def test_the_service_does_not_load_the_demonstration_wifi():
+    code = ("import sys; from bluepowmon import cli; cli._load_web(); "
+            "print([m for m in sys.modules if m.startswith('bluepowmon.net')])")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         check=True).stdout
+    assert out.strip() == "['bluepowmon.net', 'bluepowmon.net.client']"

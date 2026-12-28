@@ -5,12 +5,13 @@ from bluepowmon.service import EXTEND_S, HEARTBEAT_S
 
 ROOT = Path(__file__).resolve().parent.parent
 UNIT = ROOT / "deploy" / "bluepowmon.service"
+NET_UNIT = ROOT / "deploy" / "bluepowmon-net.service"
 
 
-def service_section():
+def service_section(path=UNIT):
     p = configparser.ConfigParser(strict=False, interpolation=None)
     p.optionxform = str  # keep systemd's key case
-    p.read(UNIT, encoding="utf-8")
+    p.read(path, encoding="utf-8")
     return p["Service"]
 
 
@@ -75,3 +76,42 @@ def test_unit_limits_memory():
     assert sec["MemoryMax"] == "250M"
     assert sec["MemorySwapMax"] == "0"  # MemoryMax does not count swap
     assert sec["OOMScoreAdjust"] == "-500"
+
+
+def test_net_unit_is_sandboxed():
+    sec = service_section(NET_UNIT)
+    assert sec["NoNewPrivileges"] == "yes"
+    assert sec["ProtectSystem"] == "strict"
+    assert sec["ProtectHome"] == "yes"
+    assert sec["PrivateTmp"] == "yes"
+
+
+def test_net_unit_does_not_restart_on_exit_78():
+    assert service_section(NET_UNIT)["RestartPreventExitStatus"] == "78"
+
+
+def test_net_unit_releases_autoconnect_when_stopped():
+    assert "nmcli device set wlan0 autoconnect yes" in service_section(NET_UNIT)["ExecStopPost"]
+
+
+def test_net_unit_runs_as_root_and_main_unit_does_not():
+    assert "User" not in service_section(NET_UNIT)
+    assert service_section()["User"] == "bluepowmon"
+
+
+def test_main_unit_is_unchanged_by_wifi():
+    assert "bluepowmon-net" not in UNIT.read_text(encoding="utf-8")
+
+
+def test_net_unit_watchdog_outlasts_a_join():
+    # the watchdog is pinged between steps, and one step can take over 90 s
+    assert int(service_section(NET_UNIT)["WatchdogSec"]) >= 180
+
+
+def test_net_unit_stop_waits_for_a_join_to_end():
+    assert int(service_section(NET_UNIT)["TimeoutStopSec"]) >= 200
+
+
+def test_net_unit_stop_does_not_kill_a_join_under_way():
+    # the service gets the signal alone, so its nmcli goes on to the end
+    assert service_section(NET_UNIT)["KillMode"] == "mixed"

@@ -19,7 +19,7 @@ export function Events({ catalogue, path: [name], askedAt }) {
     <label class="top filter">Show
       <select value=${target ?? ""} onChange=${(event) => replaceHash(
         `#/events/${encodeURIComponent(event.target.value)}`)}>
-        <option value="">everything</option>
+        <option value="">all devices</option>
         ${names.map((n) => html`<option key=${n} value=${n}>${n}</option>`)}
       </select></label>
     <${List} key=${target} target=${target} catalogue=${catalogue} time=${askedAt} />`;
@@ -29,7 +29,7 @@ export function Events({ catalogue, path: [name], askedAt }) {
 export function DeviceEvents({ device, catalogue, askedAt }) {
   return html`
     <${List} target=${device.name} catalogue=${catalogue} time=${askedAt} />
-    <a class="back" href="#/events">Events of everything ›</a>`;
+    <a class="back" href="#/events">All events ›</a>`;
 }
 
 /** Both logs as far back as both of them go: {rows, more}. */
@@ -64,7 +64,7 @@ function List({ target, catalogue, time }) {
     <section class="card">
       <div role="alert">${error && html`<p class="error">Could not be loaded: ${error}</p>`}</div>
       ${!found && !error && html`<p class="hint">Loading…</p>`}
-      ${found && !found.rows.length && html`<p class="hint">Nothing yet.</p>`}
+      ${found && !found.rows.length && html`<p class="hint">No events yet.</p>`}
       <ul class="log">${found?.rows.map((row) => html`<${Row} row=${row} catalogue=${catalogue} />`)}</ul>
       ${found?.more && (last ? found.size === size && html`<p class="hint">Older ones are not shown.</p>`
         : html`<button type="button" onClick=${() => setSize(size + 1)}>Show more</button>`)}

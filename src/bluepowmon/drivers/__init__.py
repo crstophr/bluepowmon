@@ -120,9 +120,10 @@ class Field:
     ("json_max", column)        the highest item
     ("json_spread", column)     highest minus lowest
     ("product", key_a, key_b)   two other fields of the driver multiplied
+    ("words", key_high, key_low)  two other fields that are the 16-bit words of one number
 
     The value shown is the stored one times ``scale``. Whoever queries a source
-    applies it, to the factors of a product too.
+    applies it, to the fields a product or words are made of too.
     """
 
     key: str  # unique per driver; [a-z0-9_]+
@@ -132,10 +133,15 @@ class Field:
     source: tuple[str, ...]
     stepped: bool = False  # on/off and state values: never averaged across a change
     overview: bool = False  # belongs on the Overview card
-    scale: float = 1.0  # not for a product or a stepped field
+    scale: float = 1.0  # not for a product, words or a stepped field
     # a stepped field's (value, name) pairs, as far as the meanings are known; an on/off
     # field has ((0, "off"), (1, "on")), as history and status give 0 and 1 for a boolean
     states: tuple[tuple[int | str, str], ...] = ()
+    # instead of states, for a stepped field whose value is a set of flags: (mask, name)
+    # of each bit whose meaning is known
+    bits: tuple[tuple[int, str], ...] = ()
+    signed: bool = False  # can go both ways: the page shows "+" above zero (into the battery)
+    raw: bool = False  # kept for diagnosis: its meaning is not known, or it is a duplicate
 
 
 # keys, column names and paths are put into SQL
@@ -146,7 +152,9 @@ _JSON_PATH = re.compile(r"""\$(\.[A-Za-z0-9_]+|\."[^"']+"|\[\d+\])+""", re.ASCII
 _PATH_STEP = re.compile(r"""\.([A-Za-z0-9_]+)|\."([^"']+)"|\[(\d+)\]""", re.ASCII)
 # source form -> number of arguments
 _SOURCE_FORMS = {"column": 1, "json": 2, "json_min": 1, "json_max": 1, "json_spread": 1,
-                 "product": 2}
+                 "product": 2, "words": 2}
+# those made of two other fields
+DERIVED = frozenset({"product", "words"})
 
 
 def _finite_nonzero(value: object) -> bool:
@@ -175,12 +183,30 @@ def _check_states(f: Field) -> None:
             raise ValueError(f"field {f.key}: state {value!r} has no name")
 
 
+def _check_bits(f: Field) -> None:
+    if not (isinstance(f.bits, tuple)
+            and all(isinstance(bit, tuple) and len(bit) == 2 for bit in f.bits)):
+        raise ValueError(f"field {f.key}: bits must be (mask, name) pairs in a tuple")
+    if f.bits and (f.states or not f.stepped):
+        raise ValueError(f"field {f.key}: only a stepped field without states has bits")
+    seen = set()
+    for mask, name in f.bits:
+        # below 2**31: the web page has no larger ones
+        if type(mask) is not int or not 0 < mask < 2**31 or mask & (mask - 1):
+            raise ValueError(f"field {f.key}: mask {mask!r} is not a single bit")
+        if mask in seen:
+            raise ValueError(f"field {f.key}: mask {mask:#x} is declared twice")
+        seen.add(mask)
+        if not (isinstance(name, str) and name.strip()):
+            raise ValueError(f"field {f.key}: mask {mask:#x} has no name")
+
+
 def check_fields(fields: Sequence[Field]) -> None:
     """Raise ValueError unless every field is safe to build a query from: unique
     well-formed keys, known source forms, well-formed column names and JSON
-    paths, products of two fields that are not products themselves, and finite
-    non-zero scales, only 1 on a product or a stepped field. States only on a
-    stepped field, each value once and with a name."""
+    paths, products and words of two fields that are neither themselves, and finite
+    non-zero scales, only 1 on a product, words or a stepped field. States or bits
+    only on a stepped field, each value once and with a name."""
     forms: dict[str, str] = {}
     for f in fields:
         if not isinstance(f, Field):
@@ -195,22 +221,23 @@ def check_fields(fields: Sequence[Field]) -> None:
                 and _SOURCE_FORMS.get(source[0]) == len(source) - 1):
             raise ValueError(f"field {f.key}: unknown source {source!r}")
         forms[f.key] = source[0]
-        if source[0] != "product" and not _NAME.fullmatch(source[1]):
+        if source[0] not in DERIVED and not _NAME.fullmatch(source[1]):
             raise ValueError(f"field {f.key}: bad column name {source[1]!r}")
         if source[0] == "json" and not _JSON_PATH.fullmatch(source[2]):
             raise ValueError(f"field {f.key}: bad JSON path {source[2]!r}")
         if not _finite_nonzero(f.scale):
             raise ValueError(f"field {f.key}: scale {f.scale!r} is not a finite non-zero number")
-        if f.scale != 1 and (f.stepped or source[0] == "product"):
-            raise ValueError(f"field {f.key}: a product or stepped field cannot be scaled")
+        if f.scale != 1 and (f.stepped or source[0] in DERIVED):
+            raise ValueError(f"field {f.key}: a {source[0]} or stepped field cannot be scaled")
         _check_states(f)
+        _check_bits(f)
     for f in fields:
-        if f.source[0] != "product":
+        if f.source[0] not in DERIVED:
             continue
         for key in f.source[1:]:
-            if forms.get(key, "product") == "product":
+            if forms.get(key, "product") in DERIVED:
                 raise ValueError(
-                    f"field {f.key}: factor {key!r} is missing or is itself a product")
+                    f"field {f.key}: {key!r} is missing or is itself made of other fields")
 
 
 def field_values(fields: Sequence[Field], reading: Any) -> dict[str, int | float | str]:
@@ -235,9 +262,11 @@ def field_values(fields: Sequence[Field], reading: Any) -> dict[str, int | float
 
     def value_of(f: Field) -> Any:
         form, *args = f.source
-        if form == "product":
-            factors = [value_of(declared[key]) for key in args]
-            return math.prod(factors) if all(map(number, factors)) else None
+        if form in DERIVED:
+            a, b = (value_of(declared[key]) for key in args)
+            if not (number(a) and number(b)):
+                return None
+            return a * b if form == "product" else a * 65536 + b
         value = column(args[0])
         if form == "json":
             value = _at(value, args[1])

@@ -88,6 +88,16 @@ def test_scaled_factors_of_a_product(db):
     assert len(compare(db.path, "charger", fields)) == 6
 
 
+def test_two_words_make_one_number(db):
+    fields = (field("high", "json", "registers", "$[0]"), field("low", "json", "registers", "$[1]"),
+              field("both", "words", "high", "low"))
+    for ts in irregular():
+        db.add_charger("charger", dataclasses.replace(
+            chg(ts), registers=(1, 18_000 + int(ts) % 90)))
+    rows = compare(db.path, "charger", fields)
+    assert rows["both", T0][2] >= 65536 + 18_000
+
+
 def test_the_number_of_values_and_the_last_one_of_a_stepped_field(db):
     fields = DECLARED["battery"]
     for minute, temp, on in ((0, 10.0, True), (20, None, True), (59, 20.0, False), (60, 1.0, True)):

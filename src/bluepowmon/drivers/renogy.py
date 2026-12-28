@@ -92,29 +92,39 @@ _SOLAR_CURRENT = Limit(lambda r: r.pv_current if r.pv_current > 0 else math.inf,
                        above=False, stops="charging")
 
 
+# shared by the voltages that have to stay in order (_ORDER)
+_CHARGE_HELP = ("With battery type user, keep these in order, highest first: over voltage "
+                "protection, equalization, boost, float.")
+_LOW_HELP = "Keep these in order, highest first: recover, warning, disconnect."
+
+
 def _volts(
     key: str, title: str, register: int, lo: float, hi: float,
     types: tuple[str, ...] = ("user",), limit: Limit | None = None, warning: str = "",
+    help: str = _CHARGE_HELP,
 ) -> _Writable:
     setting = Setting(key=key, title=title, kind="number", unit="V", lo=lo, hi=hi, step=0.1,
-                      limit=limit, warning=warning)
+                      limit=limit, warning=warning, help=help)
     return _Writable(setting, register, 10, types)
 
 
 def _number(
     key: str, title: str, register: int, unit: str, lo: int, hi: int, step: int,
-    scale: int = 1, types: tuple[str, ...] = (), limit: Limit | None = None,
+    scale: int = 1, types: tuple[str, ...] = (), limit: Limit | None = None, help: str = "",
 ) -> _Writable:
     setting = Setting(key=key, title=title, kind="number", unit=unit, lo=lo, hi=hi, step=step,
-                      limit=limit)
+                      limit=limit, help=help)
     return _Writable(setting, register, scale, types)
 
 
 # in register order; every write here was captured from the phone app
 _WRITABLE = {item.setting.key: item for item in (
-    _number("max_charging_current", "Max charging current", 0xE001, "A", 10, 30, 10, scale=100),
+    _number("max_charging_current", "Max charging current", 0xE001, "A", 10, 30, 10, scale=100,
+            help="The most current the charger puts into the battery."),
     _Writable(Setting(
         key="battery_type", title="Battery type", kind="choice", choices=("lithium", "user"),
+        help="Loads the charger's preset voltages and times for that type. With user you can "
+             "then change them, with lithium only the boost voltage.",
         warning="Choosing user loads the charger's presets, including 14.8 V equalization, "
                 "which is above this battery's 14.6 V limit.",
         warning_value="user", dangerous=True,
@@ -128,9 +138,10 @@ _WRITABLE = {item.setting.key: item for item in (
            warning="With battery type lithium the charger moves other voltages along with "
                    "this one: over voltage protection, equalization, float and boost return."),
     _volts("float_voltage", "Float voltage", 0xE009, 12.0, 14.6, limit=_CHARGE_VOLTAGE),
-    _volts("low_voltage_recover", "Low voltage recover", 0xE00B, 10.0, 13.5),
-    _volts("low_voltage_warning", "Low voltage warning", 0xE00C, 10.0, 13.5),
-    _volts("low_voltage_disconnect", "Low voltage disconnect", 0xE00D, 10.0, 13.5),
+    _volts("low_voltage_recover", "Low voltage recover", 0xE00B, 10.0, 13.5, help=_LOW_HELP),
+    _volts("low_voltage_warning", "Low voltage warning", 0xE00C, 10.0, 13.5, help=_LOW_HELP),
+    _volts("low_voltage_disconnect", "Low voltage disconnect", 0xE00D, 10.0, 13.5,
+           help=_LOW_HELP),
     _number("equalization_duration", "Equalization duration", 0xE011, "min", 10, 180, 10,
             types=("user",)),
     _number("boost_duration", "Boost duration", 0xE012, "min", 10, 180, 10, types=("user",)),
@@ -152,6 +163,19 @@ _ORDER = (
 )
 
 
+# The names are from the app's code (docs/app-commands.md); no bit has been seen set.
+_FAULTS = tuple((1 << bit, name) for bit, name in (
+    (1, "starter battery low voltage"), (2, "starter battery over-current"),
+    (5, "over-current"), (8, "over-voltage"), (9, "starter battery reversed"),
+    (10, "BMS over-voltage"), (11, "low temperature")))
+_FAULTS_2 = tuple((1 << bit, name) for bit, name in (
+    (0, "battery over-discharge"), (1, "battery over-voltage"),
+    (2, "battery under-voltage warning"), (3, "battery reversed"),
+    (6, "battery over-temperature"), (7, "solar overload"), (8, "fan alarm"),
+    (9, "solar over-voltage"), (10, "load over-current"), (11, "load short circuit"),
+    (12, "solar reversed")))
+
+
 def _column(key: str, title: str, unit: str, group: str, **kw: Any) -> Field:
     return Field(key, title, unit, group, ("column", key), **kw)
 
@@ -161,34 +185,35 @@ def _product(key: str, title: str, group: str, a: str, b: str, **kw: bool) -> Fi
 
 
 # Live registers without a column of their own, as docs/protocols.md names them:
-# index -> (key, title, unit, group, is a state). _REGISTER_SCALES has those whose
-# stored number is not in the unit.
-_REGISTERS: dict[int, tuple[str, str, str, str, bool]] = {
-    8: ("solar_power_reported", "Solar power as reported", "W", "Solar", False),
-    10: ("min_battery_voltage_today", "Minimum battery voltage today", "V", "Today",
-         False),
-    11: ("max_battery_voltage_today", "Maximum battery voltage today", "V", "Today",
-         False),
-    12: ("max_charge_current_today", "Highest charge current today", "A", "Today",
-         False),
-    14: ("max_power_today", "Highest power today", "W", "Today", False),
-    18: ("energy_today", "Energy today", "Wh", "Today", False),
-    20: ("working_days", "Working days", "days", "Totals", False),
-    27: ("total_energy_high", "Total energy, high word", "", "Totals", False),
-    28: ("total_energy_low", "Total energy, low word", "Wh", "Totals", False),
-    33: ("fault_bits_2", "Fault bits, second word", "", "Status", True),
-    35: ("charge_power_reported", "Charge power as reported", "W", "Charge", False),
-    36: ("register_36", "Live register 36 (meaning not known)", "", "Registers", True),
+# index -> (key, title, unit, group). _REGISTER_SCALES has those whose stored number is
+# not in the unit; _RAW_REGISTERS those that only repeat or make up another field. The
+# registers in neither are not explained, and raw too.
+_REGISTERS: dict[int, tuple[str, str, str, str]] = {
+    8: ("solar_power_reported", "Solar power as reported", "W", "Solar"),
+    10: ("min_battery_voltage_today", "Minimum battery voltage today", "V", "Today"),
+    11: ("max_battery_voltage_today", "Maximum battery voltage today", "V", "Today"),
+    12: ("max_charge_current_today", "Highest charge current today", "A", "Today"),
+    14: ("max_power_today", "Highest power today", "W", "Today"),
+    18: ("energy_today", "Energy today", "Wh", "Today"),
+    20: ("working_days", "Working days", "days", "Totals"),
+    27: ("total_energy_high", "Total energy, high word", "", "Totals"),
+    28: ("total_energy_low", "Total energy, low word", "Wh", "Totals"),
+    33: ("fault_bits_2", "Faults, second word", "", "Status"),
+    35: ("charge_power_reported", "Charge power as reported", "W", "Charge"),
 }
+_RAW_REGISTERS = frozenset({8, 27, 28, 35})
 _REGISTER_SCALES = {10: 0.1, 11: 0.1, 12: 0.01}
 # decoded into columns (32 is fault_bits)
 _COLUMN_REGISTERS = frozenset({0, 1, 2, 3, 4, 6, 7, 31, 32})
 
 
 def _register(index: int) -> Field:
-    key, title, unit, group, state = _REGISTERS.get(
-        index, (f"register_{index}", f"Live register {index}", "", "Registers", False))
-    return Field(key, title, unit, group, ("json", "registers", f"$[{index}]"), stepped=state,
+    key, title, unit, group = _REGISTERS.get(
+        index, (f"register_{index}", f"Live register {index}", "", "Registers"))
+    return Field(key, title, unit, group, ("json", "registers", f"$[{index}]"),
+                 # 33 has flags; 36 reads 3 while charging and 0 otherwise
+                 stepped=index in (33, 36), bits=_FAULTS_2 if index == 33 else (),
+                 raw=index not in _REGISTERS or index in _RAW_REGISTERS,
                  scale=_REGISTER_SCALES.get(index, 1.0))
 
 
@@ -212,7 +237,9 @@ _FIELDS = (
              "alternator_current", overview=True),
     _column("controller_temp_c", "Controller temperature", "C", "Temperatures"),
     _column("battery_temp_c", "Battery temperature", "C", "Temperatures"),
-    _column("fault_bits", "Fault bits", "", "Status", stepped=True),
+    _column("fault_bits", "Faults", "", "Status", stepped=True, bits=_FAULTS),
+    Field("total_energy", "Total energy", "Wh", "Totals",
+          ("words", "total_energy_high", "total_energy_low")),
     *(_register(i) for i in range(_LIVE_COUNT) if i not in _COLUMN_REGISTERS),
 )
 

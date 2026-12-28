@@ -20,7 +20,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from bluepowmon.drivers import Field, check_fields
+from bluepowmon.drivers import DERIVED, Field, check_fields
 from bluepowmon.store import HOUR_S, hour_of
 
 SETTLE_S = 300  # after its end an hour is complete
@@ -70,11 +70,16 @@ def read_only(db_path: str, stop: Callable[[], bool]) -> Iterator[sqlite3.Connec
         yield db
 
 
+def _derived(form: str, a: str, b: str) -> str:
+    """SQL for a field that is made of two others, whose SQL is ``a`` and ``b``."""
+    return f"({a}) * ({b})" if form == "product" else f"({a}) * 65536 + ({b})"
+
+
 def value_sql(field: Field, declared: Mapping[str, Field]) -> str:
     """SQL for the shown value of ``field`` in one reading row."""
     form, *args = field.source
-    if form == "product":
-        return " * ".join(f"({value_sql(declared[key], declared)})" for key in args)
+    if form in DERIVED:
+        return _derived(form, *(value_sql(declared[key], declared) for key in args))
     column = args[0]
     if form == "column":
         sql = column
@@ -104,14 +109,14 @@ def _values(kind: str, fields: Sequence[Field], times: str) -> str:
 
     def number(i: int) -> str:
         field = fields[i]
-        if field.source[0] == "product":
-            return " * ".join(f"({number(index[key])})" for key in field.source[1:])
+        if field.source[0] in DERIVED:
+            return _derived(field.source[0], *(number(index[key]) for key in field.source[1:]))
         scale = "" if field.scale == 1 else f" * {float(field.scale)!r}"
         return f"CASE WHEN typeof(r{i}) IN ('integer', 'real') THEN r{i}{scale} END"
 
     # unscaled: a text times a number would be a number
     raw = "".join(f", {value_sql(replace(f, scale=1.0), {})} AS r{i}"
-                  for i, f in enumerate(fields) if f.source[0] != "product")
+                  for i, f in enumerate(fields) if f.source[0] not in DERIVED)
     shown = "".join(f", {number(i)} AS v{i}" for i in range(len(fields)))
     # LIMIT -1 stops SQLite flattening these, which would look every value up several times
     return (f"(SELECT ts{shown} FROM (SELECT ts{raw} FROM {kind} "

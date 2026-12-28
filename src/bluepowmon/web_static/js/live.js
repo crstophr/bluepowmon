@@ -1,7 +1,7 @@
 // The Live part of a device: every value of its last reading, by group.
-import { html, useState } from "../vendor/htm-preact.module.js";
+import { html } from "../vendor/htm-preact.module.js";
 import { history } from "./api.js";
-import { difference, fieldParts, parts, show } from "./format.js";
+import { difference, fieldParts } from "./format.js";
 import { deviceLink } from "./hash.js";
 import { Alerts } from "./overview.js";
 import { Spark, useLines } from "./spark.js";
@@ -9,64 +9,52 @@ import { Spark, useLines } from "./spark.js";
 const LINE_HOURS = 6;
 const LINE_POINTS = 48;
 const MAX_FIELDS = 50; // in one history request; the limit of the service
+// differences between values side by side that are small are drawn small: what the bars
+// cover at least, by unit
+const BARS_COVER = { V: 0.05, C: 5, A: 1, W: 10, "%": 5 };
+const MARKED_PART = 5; // less apart than a fifth of that, and none is called the highest
 
-export function Live({ device, refresh, askedAt }) {
-  const { fields, now } = device;
+export function Live({ device, askedAt }) {
+  const { fields, now } = device, { mode, decision } = now;
   const lines = useLines(() => linesOf(device), askedAt);
   const valued = fields.filter((f) => (now.values[f.key] ?? null) !== null);
-  const groups = [...grouped(valued, (f) => f.group)];
+  const groups = [...grouped(valued.filter((f) => !f.raw), (f) => f.group)];
+  const raw = valued.filter((f) => f.raw);
   return html`
     <${Alerts} devices=${[device]} />
     <div class=${device.old ? "live old" : "live"}>
-      <${Now} device=${device} refresh=${refresh} />
+      ${device.controllable && html`
+        <dl class="card now">
+          <div><dt>Mode</dt><dd>${mode}</dd></div>
+          ${decision && html`<div><dt>Controller</dt><dd>${decision.reason}</dd></div>`}
+        </dl>`}
       ${!fields.length && html`<p class="notice">This driver declares no values.</p>`}
-      ${fields.length > 0 && !groups.length && html`<p class="notice">No values yet.</p>`}
+      ${fields.length > 0 && !valued.length && html`<p class="notice">No values yet.</p>`}
       ${groups.length > 0 && html`
         <p class="hint">${lines.failed
           ? `The small charts of the last ${LINE_HOURS} h could not be ${lines.found ? "updated" : "loaded"}.`
-          : `Small charts: the last ${LINE_HOURS} h, each on its own scale.`}</p>
-        <div class="cards">
+          : `Small charts: the last ${LINE_HOURS} h. Each has its own scale, so compare shapes, not heights.`}</p>
+        <div class="groups">
           ${groups.map(([title, shown]) => html`
             <${Group} key=${title} title=${title} fields=${shown} device=${device}
               lines=${lines.found ?? []} />`)}
         </div>`}
-    </div>`;
-}
-
-/** What the controller does, and the button for a new reading. */
-function Now({ device, refresh }) {
-  const [reading, setReading] = useState(false);
-  const [error, setError] = useState(null);
-  const read = async () => {
-    setReading(true);
-    try {
-      await refresh(device.name);
-      setError(null);
-    } catch (e) {
-      setError(e.message);
-    }
-    setReading(false);
-  };
-  const { mode, decision } = device.now;
-  return html`
-    <div class="card now">
-      ${device.controllable && html`
-        <dl>
-          <div><dt>Mode</dt><dd>${mode}</dd></div>
-          ${decision && html`<div><dt>Controller</dt><dd>${decision.reason}</dd></div>`}
-        </dl>`}
-      <div class="read">
-        <button type="button" disabled=${reading} onClick=${read}>
-          ${reading ? "Reading…" : "Read now"}</button>
-        <span class="error" role="alert">${error}</span>
-      </div>
+      ${raw.length > 0 && html`
+        <details class="card raw">
+          <summary>Raw data: ${raw.length} ${raw.length === 1 ? "value" : "values"} kept for diagnosis</summary>
+          <dl class="states">
+            ${raw.map((f) => html`
+              <div key=${f.key}><dt><a href=${deviceLink(device.name, "charts", f.key)}>${f.title}</a></dt>
+                <dd>${fieldParts(f, now.values[f.key]).join(" ").trim()}</dd></div>`)}
+          </dl>
+        </details>`}
     </div>`;
 }
 
 /** The history behind the small charts, as a list of answers. */
 function linesOf({ name, fields }) {
   const barred = new Set(series(fields).flat());
-  const keys = fields.filter((f) => !f.stepped && !barred.has(f)).map((f) => f.key);
+  const keys = fields.filter((f) => !f.stepped && !f.raw && !barred.has(f)).map((f) => f.key);
   const sets = [];
   for (let i = 0; i < keys.length; i += MAX_FIELDS) sets.push(keys.slice(i, i + MAX_FIELDS));
   return Promise.all(sets.map((set) => history(name, set, LINE_HOURS, LINE_POINTS)));
@@ -94,14 +82,15 @@ function Group({ title, fields, device, lines }) {
   const { values } = device.now;
   const isNumber = (f) => !f.stepped && typeof values[f.key] === "number";
   // the declared sets, as in linesOf, so that a field without a value now changes nothing
-  const bars = series(device.fields)
+  const sets = series(device.fields)
     .map((set) => set.filter((f) => fields.includes(f) && isNumber(f)))
     .filter((set) => set.length);
+  const bars = sets.filter((set) => set.length > 1); // one alone has nothing beside it
   const barred = new Set(bars.flat());
   const tiles = fields.filter((f) => isNumber(f) && !barred.has(f));
   const states = fields.filter((f) => !isNumber(f));
   // what is compared needs its small differences, also beside the bars
-  const fine = (f) => bars.some(([first]) => first.unit === f.unit);
+  const fine = (f) => sets.some(([first]) => first.unit === f.unit);
   return html`
     <section class="card group">
       <h3>${title}</h3>
@@ -128,35 +117,45 @@ function Group({ title, fields, device, lines }) {
     </section>`;
 }
 
+/** How far apart the values are; volts that are close in mV. */
+function apart(low, high, unit) {
+  const spread = high - low;
+  return unit === "V" && spread < 1 ? `${Math.round(1000 * spread)} mV` : difference(low, high, unit);
+}
+
+/** At least two values side by side. */
 function Bars({ fields, device }) {
   const { unit, title } = fields[0];
   const value = (f) => device.now.values[f.key];
+  const said = (v) => fieldParts(fields[0], v, true);
   const lowest = Math.min(...fields.map(value)), highest = Math.max(...fields.map(value));
-  const margin = (highest - lowest) / 5;
-  const height = (v) => (margin ? 100 * (v - lowest + margin) / (7 * margin) : 50);
+  const spread = Number((highest - lowest).toFixed(6)); // 3.34 - 3.33 is a little less than 0.01
+  const least = BARS_COVER[unit] ?? 0;
+  const covered = Math.max(1.4 * spread, least), bottom = (lowest + highest - covered) / 2;
+  const height = (v) => (covered ? 100 * (v - bottom) / covered : 50);
+  const even = !spread || spread < least / MARKED_PART;
   const mark = (v) => {
-    if (!margin) return null;
+    if (even || fields.filter((f) => value(f) === v).length > 1) return null;
     if (v === highest) return "highest";
     return v === lowest ? "lowest" : null;
   };
+  const [from, to] = [bottom, bottom + covered].map((v) => said(v)[0]);
   const number = numbered(fields[0])[2];
   const name = title.replace(new RegExp(`\\s*\\b${number}\\b`), "").trim();
   return html`
     <div class="set">
-      <h4>${name}${fields.length > 1
-        && html`<span>spread ${difference(lowest, highest, unit)}</span>`}</h4>
+      <h4>${name}<span>spread ${apart(lowest, highest, unit)}${even && " · even"}</span></h4>
       <div class="bars">
         ${fields.map((f) => html`
           <a key=${f.key} class=${mark(value(f))} href=${deviceLink(device.name, "charts", f.key)}
-            aria-label=${[f.title, show(value(f), unit, true), mark(value(f))].filter(Boolean).join(", ")}>
+            aria-label=${[f.title, said(value(f)).join(" "), mark(value(f))].filter(Boolean).join(", ")}>
             <span class="column"><i style=${{ height: `${height(value(f))}%` }} /></span>
-            <b>${parts(value(f), unit, true)[0]}</b>
+            <b>${said(value(f))[0]}</b>
             <span>${numbered(f)[2]}</span>
             <span class="mark">${{ highest: "▲ highest", lowest: "▼ lowest" }[mark(value(f))]}</span>
           </a>`)}
       </div>
-      <p class="hint">${margin
-        ? `In ${parts(lowest, unit)[1]}. The bars start just below the lowest value, not at 0.`
-        : `In ${parts(lowest, unit)[1]}.${fields.length > 1 ? " All the same." : ""}`}</p>
+      <p class="hint">In ${said(lowest)[1]}. ${covered
+        ? `The bars cover ${from} to ${to}.` : "All the same."}</p>
     </div>`;
 }

@@ -1,11 +1,15 @@
 """Command line: `bluepowmon run --config PATH`, `bluepowmon check --config PATH`,
-`bluepowmon snapshot --config PATH`, `bluepowmon restore --config PATH`, `bluepowmon demo`."""
+`bluepowmon snapshot --config PATH`, `bluepowmon restore --config PATH`, `bluepowmon demo`,
+`bluepowmon net ...`.
+
+The installed command starts in ``bluepowmon.entry``, which keeps ``net`` away from here."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+import functools
 import logging
 import signal
 import sqlite3
@@ -154,18 +158,23 @@ async def _build_app(name: str, load: Callable[[], Callable[[ControlApi], Any]],
 
 
 def _start_network(cfg: Config, service: Service, store: Store,
-                   stop: asyncio.Event,
-                   proposal_s: float = PROPOSAL_S) -> asyncio.Task[None] | None:
+                   stop: asyncio.Event, proposal_s: float = PROPOSAL_S,
+                   wifi: Any = None) -> asyncio.Task[None] | None:
     """MCP and the web page beside the service until ``stop`` is set.
 
     Never raises: a fault in one costs only that one, a fault in what they share
-    only the two of them.
+    only the two of them. ``wifi`` is what the page asks about Wi-Fi, instead of
+    the Wi-Fi service.
     """
     faces = []
     if cfg.mcp.enabled:
         faces.append(("/mcp", "MCP", _load_mcp))
     if cfg.web.enabled:
-        faces.append(("/", "The web page", _load_web))
+        def load_web() -> Callable[[ControlApi], Any]:
+            build = _load_web()
+            return build if wifi is None else functools.partial(build, wifi=wifi)
+
+        faces.append(("/", "The web page", load_web))
     if not faces:
         return None
     try:
@@ -204,7 +213,8 @@ async def _end_network(task: asyncio.Task[None] | None) -> None:
 
 
 async def _run_service(cfg: Config, service: Service, store: Store,
-                       proposal_s: float = PROPOSAL_S, keeper: Keeper | None = None) -> None:
+                       proposal_s: float = PROPOSAL_S, keeper: Keeper | None = None,
+                       wifi: Any = None) -> None:
     """The service with its network interface and keeper, until a signal ends it."""
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -214,7 +224,7 @@ async def _run_service(cfg: Config, service: Service, store: Store,
         except (NotImplementedError, RuntimeError):
             pass  # not supported on this platform
     # no await between this and the try, so that shutdown() follows in any case
-    network = _start_network(cfg, service, store, stop, proposal_s)
+    network = _start_network(cfg, service, store, stop, proposal_s, wifi)
     keeping = None if keeper is None else asyncio.create_task(keeper.run(stop), name="keeper")
     try:
         await service.run(stop)
@@ -466,7 +476,13 @@ async def _demo(cfg: Config, offline: str | None, proposal_s: float, fault: bool
             if fault:
                 demo.show_faults(service.alerts)
             log.info("the page is at http://%s:%d/", cfg.server.host, cfg.server.port)
-            await _run_service(cfg, service, store, proposal_s)
+            wifi = demo.DemoWifi(Path(cfg.db_path).parent)
+            ticking = asyncio.create_task(wifi.run(asyncio.Event()), name="made-up Wi-Fi")
+            try:
+                await _run_service(cfg, service, store, proposal_s, wifi=wifi)
+            finally:
+                ticking.cancel()
+                await asyncio.wait({ticking})
     finally:
         store.close()
 
@@ -515,7 +531,8 @@ def _whole(lo: int, hi: int) -> Callable[[str], int]:
 
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="bluepowmon")
-    parser.add_argument("--config", help="path of config.toml; not for demo")
+    parser.add_argument("--config", help="path of config.toml; not for demo, and of the net "
+                                         "commands only for net run")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="the service")
     check = commands.add_parser(
@@ -541,10 +558,17 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
                        help="changes to this battery's own settings are not allowed")
     shown.add_argument("--fault", action="store_true",
                        help="show two made-up faults of the service itself")
+    if "net" in (sys.argv[1:] if argv is None else argv):
+        from bluepowmon.net import cli as net_cli  # only when asked for
+
+        net_cli.add_parser(commands)
+    else:
+        commands.add_parser("net", help="the Wi-Fi service")  # for the help text
     args = parser.parse_args(argv)
     if args.command == "demo" and args.config is not None:
         parser.error("demo has no --config")
-    if args.command != "demo" and args.config is None:
+    socket_only = args.command == "net" and args.net_command != "run"
+    if args.command != "demo" and not socket_only and args.config is None:
         parser.error("the following arguments are required: --config")
     return args
 
@@ -564,6 +588,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "demo":
         return _run_demo(args.port, args.offline, args.proposal_ttl, args.read_only,
                          args.fault)
+    if args.command == "net":  # reads only [wifi]: a fault elsewhere must not stop it
+        from bluepowmon.net import cli as net_cli
+
+        return net_cli.main(args)
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:

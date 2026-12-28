@@ -9,13 +9,14 @@ import {
 } from "./format.js";
 import { deviceLink } from "./hash.js";
 import { recall, remember } from "./storage.js";
+import { Wifi } from "./wifi.js";
 
 const NO_WRITES = "Writes are switched off in the config file";
 const SERVICE = "service";
 const ALERTS = "alert."; // what the keys of the many options for alerts begin with
 
 /** The Settings tab. */
-export function Settings({ catalogue, change, forget }) {
+export function Settings({ catalogue, change, forget, wifi }) {
   const [unit, setUnit] = useState(recall("temperature") ?? "C");
   const choose = (chosen) => {
     remember("temperature", chosen);
@@ -23,7 +24,8 @@ export function Settings({ catalogue, change, forget }) {
   };
   return html`
     <div class="forms">
-      <${Options} target=${SERVICE} title="The service" change=${change} />
+      <${Options} target=${SERVICE} title="bluepowmon service" change=${change} />
+      <${Wifi} wifi=${wifi} />
       <section class="card">
         <h2>Devices</h2>
         <ul class="settings">${catalogue.devices.map((d) => html`
@@ -49,7 +51,7 @@ export function DeviceSettings({ device, change }) {
   return html`
     <div class="forms">
       ${device.settings.length > 0 && html`<${Own} device=${device} change=${change} />`}
-      <${Options} target=${device.name} title=${`What the service does with ${device.name}`}
+      <${Options} target=${device.name} title=${`How bluepowmon manages ${device.name}`}
         change=${change} />
     </div>`;
 }
@@ -84,20 +86,26 @@ function Failed({ error, found }) {
 function Own({ device, change }) {
   const path = `/api/devices/${encodeURIComponent(device.name)}/settings?live=`;
   const { found, error, loading, load } = useAnswer(`${path}0`, change.version.own);
+  const settings = found?.writable ?? [];
+  const sharing = (reason) => settings.filter((s) => s.not_applicable === reason).length;
+  const shared = [...new Set(settings.map((s) => s.not_applicable))]
+    .filter((reason) => reason && sharing(reason) > 1); // said once, above the list
   return html`
     <section class="card">
-      <h2>In ${device.name} itself</h2>
+      <h2>Settings stored in ${device.name}</h2>
       <p class="hint">${!device.allow_writes && html`<strong>${NO_WRITES}</strong>. `}
         ${found && (found.as_of
           ? `As read from the device ${fullTime(Date.parse(found.as_of) / 1000)}.`
           : "Not read from the device yet.")}</p>
       <div class="read"><button type="button" onClick=${() => loading
-        || load(`${path}1`, { timeout: DEVICE_TIMEOUT_MS })}>${loading ? "Reading…" : "Read now"}</button>
+        || load(`${path}1`, { timeout: DEVICE_TIMEOUT_MS })}>${loading ? "Reading…" : "Read settings"}</button>
       </div>
       <${Failed} error=${error} found=${found} />
-      <ul class="settings">${found?.writable.map((s) => html`
-        <${Row} key=${s.key} setting=${s} target=${device.name} change=${change}
-          reason=${s.not_applicable} fixed=${!device.allow_writes || s.not_applicable} />`)}</ul>
+      ${shared.map((reason) => html`
+        <p key=${reason} class="hint">${sharing(reason)} settings below are fixed: ${reason}.</p>`)}
+      <ul class="settings">${settings.map((s) => html`
+        <${Row} key=${s.key} setting=${s} target=${device.name} change=${change} off=${s.not_applicable}
+          reason=${!shared.includes(s.not_applicable) && s.not_applicable} fixed=${!device.allow_writes || s.not_applicable} />`)}</ul>
     </section>`;
 }
 
@@ -106,6 +114,8 @@ function Options({ target, title, change }) {
   const { found, error } = useAnswer("/api/options", change.version.option);
   const [alerts, others] = [true, false].map((wanted) => (found?.[target] ?? [])
     .filter((o) => o.key.startsWith(ALERTS) === wanted));
+  const groups = new Map(); // alerts by the alert they belong to, in the order of the service
+  for (const o of alerts) groups.set(o.group, [...groups.get(o.group) ?? [], o]);
   const rows = (options) => html`
     <ul class="settings">${options.map((o) => html`
       <${Row} key=${o.key} setting=${o} target=${target} change=${change}>
@@ -118,30 +128,35 @@ function Options({ target, title, change }) {
       ${!found && !error && html`<p class="hint">Loading…</p>`}
       ${rows(others)}
       ${alerts.length > 0 && html`
-        <details><summary>${alerts.length} alert thresholds</summary>${rows(alerts)}</details>`}
+        <details>
+          <summary>Alerts: ${groups.size}, with ${alerts.length} thresholds</summary>
+          ${[...groups].map(([group, options]) => html`
+            <section key=${group} class="thresholds">
+              ${group && html`<h3>${group}</h3>`}${rows(options)}</section>`)}
+        </details>`}
     </section>`;
 }
 
-/** Where the value of an option comes from. */
+/** Where the value of an option comes from, unless it is the default. */
 function Source({ option, back }) {
   if (option.source !== "override") {
-    return html`<p class="hint">${option.source === "default" ? "The default" : "From the config file"}</p>`;
+    return html`<div class="hint">${option.source !== "default" && "From the config file"}</div>`;
   }
   return html`
     <div class="top"><span class="hint">Changed while running</span>
-      <button type="button" onClick=${back}>Back to the config file value
-        (${settingText(option, option.without_override)})</button></div>`;
+      <button type="button" onClick=${back}>Back to the config file value:
+        ${" "}${settingText(option, option.without_override)}</button></div>`;
 }
 
-/** One setting or option. `fixed`: it cannot be changed, for this `reason` if it is one of
- *  this setting alone. */
-function Row({ setting, target, change, fixed, reason, children }) {
-  const { key, title, kind, value, choices } = setting;
+/** One setting or option. `fixed`: it cannot be changed; `off`: because of other settings,
+ *  for this `reason` if it is not said elsewhere. */
+function Row({ setting, target, change, fixed, off, reason, children }) {
+  const { key, title, label, kind, value, choices, help } = setting;
   const ask = (next) => change.ask(target, key, next);
   const choose = (next) => next !== value && ask(next);
   return html`
-    <li class=${reason ? "off" : ""}>
-      <div class="top"><span>${title}</span>
+    <li class=${off ? "off" : ""}>
+      <div class="top"><span>${label ?? title}</span>
         ${(fixed || kind === "number") && html`<b>${settingText(setting, value)}</b>`}
         ${!fixed && kind === "switch" && html`
           <${Buttons} label=${title} choices=${[[false, "off"], [true, "on"]]} value=${value}
@@ -153,6 +168,7 @@ function Row({ setting, target, change, fixed, reason, children }) {
               <option value=${value ?? ""} disabled>${settingText(setting, value)}</option>`}
             ${choices.map((c) => html`<option key=${c} value=${c}>${c}</option>`)}
           </select>`}</div>
+      ${help && !off && html`<p class="hint">${help}</p>`}
       ${reason && html`<p class="hint">${reason}</p>`}
       ${!fixed && kind === "number" && html`<${NumberForm} setting=${setting} ask=${ask} />`}
       <div role="status">${change.waiting(target, key) && html`<p class="hint">Checking…</p>`}</div>
@@ -160,7 +176,8 @@ function Row({ setting, target, change, fixed, reason, children }) {
     </li>`;
 }
 
-function NumberForm({ setting, ask }) {
+/** A number to type, with its bounds; `ask(next)` gets it in the unit of the service. */
+export function NumberForm({ setting, ask }) {
   const { title, unit = "", value, min, max, step } = setting;
   const converted = inShownUnit(1, unit) !== 1;
   const [draft, setDraft] = useState(null);

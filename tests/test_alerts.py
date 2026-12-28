@@ -1,9 +1,12 @@
+import inspect
 import json
 import math
+import re
 from dataclasses import replace
 
 import pytest
 
+from bluepowmon import controller
 from bluepowmon.alerts import DEFAULT_THRESHOLDS, RULES, AlertEngine, Context, Tier
 from bluepowmon.controller import Command, Decision, Mode
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
@@ -684,6 +687,18 @@ def test_decision_events_become_info_notes():
     # every evaluate in which they appear
     events = eng.evaluate(ctx(mono=1, decision=dec(events=("charge_off_sent",))))
     assert [e.key for e in events] == ["charge_off_sent"]
+
+
+def test_every_controller_event_has_a_sentence():
+    source = inspect.getsource(controller)
+    names = {name for call in re.findall(r"events\.append\((.+)\)", source)
+             for name in re.findall(r'"(\w+)"', call)}
+    assert {"charge_on_sent", "charge_off_sent", "write_failed", "guard_on"} <= names
+    for name in names | {"would_charge_on", "would_charge_off"}:
+        [event] = engine().evaluate(ctx(decision=dec(events=(name,))))
+        assert event.kind == "note" and event.message != name.replace("_", " ")
+    [event] = engine().evaluate(ctx(decision=dec(events=("some_new_one",))))
+    assert event.message == "some new one"
 
 
 def test_calibration_timeout_event_is_a_warning_note():

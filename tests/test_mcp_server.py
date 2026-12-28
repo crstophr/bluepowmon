@@ -291,7 +291,8 @@ async def test_results_never_hold_nan():
 async def test_history_text_says_what_the_numbers_mean():
     text = (await descriptions())["get_history"]
     for phrase in ("positive = charging, negative = discharging", "avg is the last value",
-                   "charging_state (0 = Not charging, 2 = MPPT", "0 = off and 1 = on"):
+                   "charging_state (0 = Not charging, 2 = MPPT", "0 = off and 1 = on",
+                   "fault_bits (sum of 2 = starter battery low voltage, 4 = "):
         assert phrase in text, phrase
     assert "0 = off, 1 = on" not in text  # once for all of them
 

@@ -68,6 +68,12 @@ a.alert:hover { text-decoration: underline; }
 .info { color: var(--info); background: var(--info-back); }
 
 .cards { display: grid; gap: 14px; align-items: start; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); }
+/* a card alone may be wider, with its chargers beside the battery */
+.one { grid-template-columns: minmax(0, 900px); }
+@media (min-width: 1000px) {
+  .one .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+  .one .linked:first-child { margin: 0; padding: 0; border: 0; }
+}
 .card { position: relative; background: var(--card); border: 1px solid var(--edge); border-radius: 14px; padding: 14px 16px; --flow: var(--in); }
 .card.out { --flow: var(--out); }
 .card header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
@@ -90,6 +96,7 @@ h3 { font-size: .95rem; }
 .mode > span { margin-right: auto; font-size: .9rem; color: var(--dim); }
 button { min-height: 44px; padding: 0 16px; font: inherit; border-radius: 8px; border: 1px solid var(--edge); background: none; color: var(--dim); }
 .mode button { text-transform: capitalize; }
+.about::first-letter, .now dd::first-letter { text-transform: uppercase; }
 .choice { display: flex; gap: 4px; }
 .choice button, .forms button, .log + button { cursor: pointer; }
 button[aria-pressed="true"] { background: var(--track); color: var(--text); font-weight: 650; border-color: var(--dim); }
@@ -106,15 +113,18 @@ button[aria-pressed="true"] { background: var(--track); color: var(--text); font
 .parts { display: flex; gap: 4px; margin: 12px 0; border-bottom: 1px solid var(--edge); }
 .parts a { flex: 1; max-width: 130px; min-height: 44px; display: grid; place-items: center; color: var(--dim); text-decoration: none; }
 .parts a[aria-current] { color: var(--accent); font-weight: 650; box-shadow: inset 0 -3px var(--accent); }
-.now { display: grid; gap: 10px; }
-.now dl { display: grid; gap: 6px; }
+.now { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.now div + div { flex: 1 1 260px; }
 .now dt { font-size: .8rem; color: var(--dim); }
 .read { display: flex; align-items: center; gap: 12px; }
 .read button { flex: none; }
-.read .error { min-height: 0; overflow-wrap: anywhere; }
+.read .about { flex: 1; }
 .read button:enabled { color: var(--text); border-color: var(--dim); cursor: pointer; }
 .hint { font-size: .8rem; color: var(--dim); }
 .live > .hint { margin: 14px 0 8px; }
+/* columns, so that a short card leaves no hole beside a tall one */
+.groups { columns: 330px; column-gap: 14px; }
+.group { break-inside: avoid; margin-bottom: 14px; }
 .group h3 { margin-bottom: 8px; }
 .set { margin-bottom: 14px; }
 h4 { margin: 0; font-size: .9rem; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
@@ -139,10 +149,13 @@ h4 span { font-weight: 400; color: var(--dim); }
 .tiles + .states, .set + .states { margin-top: 10px; }
 .states dt { color: var(--dim); }
 .states dd { font-weight: 600; text-align: right; }
+.raw .states div { position: relative; }
+.raw a { color: inherit; }
+.raw a::after { content: ""; position: absolute; inset: 0; }
 
 /* grey, but still readable */
 .card.old { --flow: var(--dim); }
-.old > .facts dd, .old > .level, .old > header { color: var(--dim); }
+:is(.old, .old > .part) > :is(.facts, .level, header) { color: var(--dim); }
 .live.old .now dd, .live.old b, .live.old .states dd, .live.old .mark { color: var(--dim); }
 .live.old .column i { background: var(--dim); }
 .live.old .spark path { stroke: var(--dim); }
@@ -151,7 +164,7 @@ h4 span { font-weight: 400; color: var(--dim); }
 input:not([type="checkbox"]), select { font: inherit; min-height: 44px; min-width: 0; padding: 0 12px; border: 1px solid var(--dim); border-radius: 8px; background: var(--page); color: var(--text); }
 .token input { width: 100%; }
 .token button, .go:enabled { background: var(--accent); color: var(--on-accent); border: 0; font-weight: 650; }
-.error { color: var(--urgent); min-height: 1.4em; }
+.error { color: var(--urgent); min-height: 1.4em; overflow-wrap: anywhere; }
 
 /* charts. The eight colours were checked for colour blindness, each next to the one
    before and after it, and for 3:1 against the card, in both themes */
@@ -214,6 +227,7 @@ legend { padding: 4px 0; font-size: .82rem; color: var(--dim); }
 .number input { flex: 0 1 130px; }
 .number button { margin-left: auto; }
 .forms button, .actions button:enabled { color: var(--text); }
+.thresholds h3 { margin: 14px 0 6px; }
 .filter { justify-content: start; margin-bottom: 12px; }
 .log small { display: block; }
 .forms .read { margin: 8px 0 10px; }
@@ -229,3 +243,20 @@ dialog p { margin: 8px 0; }
 .actions button:disabled { opacity: .55; }
 .actions .go:enabled { color: var(--on-accent); }
 .actions button:enabled { cursor: pointer; }
+
+/* Wi-Fi */
+.wifi { overflow-wrap: anywhere; }
+.wifi > .alert { margin-bottom: 10px; }
+.wifi h3 { margin: 16px 0 6px; }
+.wifi .now { display: grid; }
+.wifi .alert strong, .keep strong { text-transform: none; }
+.keep { flex-wrap: wrap; align-items: center; row-gap: 0; max-width: 640px; margin-bottom: 12px; }
+.keep [role="alert"] { flex-basis: 100%; }
+.keep button { margin-left: auto; }
+.forms fieldset { display: block; min-width: 0; margin: 0; }
+.forms :is(button, input, select):disabled { opacity: .55; cursor: default; }
+.buttons, .entry { display: flex; flex-wrap: wrap; gap: 8px; }
+.entry { margin: 6px 0; }
+.entry input { flex: 1 1 200px; }
+.seen { list-style: none; display: grid; gap: 4px; margin: 8px 0; }
+.seen button { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; text-align: left; }

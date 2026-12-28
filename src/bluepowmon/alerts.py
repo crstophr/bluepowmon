@@ -627,7 +627,20 @@ _EVENT_TIERS: dict[str, Tier] = {
     "low_cell_on": Tier.WARNING,
     "low_cell_stays": Tier.WARNING,
 }
+# Every event of the controller; would_charge_* are what the monitor makes of the sent
+# ones in a dry run.
 _EVENT_MESSAGES: dict[str, str] = {
+    "charge_on_sent": "Switching charging on: command sent to the battery",
+    "charge_off_sent": "Switching charging off: command sent to the battery",
+    "would_charge_on": "Would switch charging on; nothing was sent because allow_writes is false",
+    "would_charge_off":
+        "Would switch charging off; nothing was sent because allow_writes is false",
+    "write_failed": "The battery did not confirm the charging command after all attempts",
+    "mode_changed": "Mode changed between storage and travel",
+    "guard_on": "Discharge guard on: a load draws from the battery, so charging is wanted",
+    "guard_off": "Discharge guard off: a charger is there, or the loads have stopped",
+    "calibration_start": "Calibration charge due: the battery is to be charged to 100%",
+    "calibration_done": "Calibration charge finished: the battery is full",
     "calibration_timeout": (
         "Calibration charge stopped: battery did not reach full in the time allowed. It is "
         "tried again in 3 days, or in calibration_days if that is less"

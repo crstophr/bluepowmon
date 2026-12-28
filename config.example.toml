@@ -245,6 +245,39 @@ every_days = 7
 # good one; copies of another database in the directory stay.
 keep = 2
 
+[wifi]
+# The Wi-Fi service (a second service, enabled separately) joins saved networks and
+# makes the Pi's own hotspot when none is in range.
+# true = networks, the hotspot and these options can be changed from the page.
+# WARNING: with this true and no token (see [server]), anyone on the same network can
+# move the Pi to another network or change the hotspot password. Set it to false once
+# Wi-Fi is set up if you do not want that. This key and interface are set only here; the
+# others can also be changed from the page, and such a change wins over this file.
+allow_changes = true
+# Wi-Fi device to use; "" = the first one.
+interface = ""
+# "auto" = saved networks, else the hotspot; "hotspot" = always the hotspot;
+# "off" = leave Wi-Fi alone.
+mode = "auto"
+# Name of the hotspot, at most 32 bytes; "" = the hostname.
+hotspot_name = ""
+# WARNING: the hotspot is open (no password) until you set one. Then anyone within range
+# can join it and, without a token, do all that [server] lists, and change Wi-Fi. A token
+# is not enough: the page is not encrypted, so on an open hotspot others nearby can read
+# the token, and any Wi-Fi password typed on the page. With a network cable in, they can
+# also use its internet connection and reach the devices on that network.
+# Set a password over SSH, before you use the page on the hotspot:
+#   sudo /opt/bluepowmon/.venv/bin/bluepowmon net hotspot-password
+# Seconds without Wi-Fi before the hotspot starts, 30 to 3600.
+hotspot_after_s = 90
+# Seconds between looks for saved networks, 30 to 3600.
+check_every_s = 120
+# With devices on the hotspot, leave it once a saved network has been in range for this
+# many minutes, 0 to 1440; 0 = never.
+switch_with_clients_min = 30
+# Seconds to confirm a newly joined network before the Pi goes back, 60 to 3600.
+keep_within_s = 300
+
 # --- More devices ---------------------------------------------------------------
 # Any number of batteries and chargers, each in a section with a name of your own
 # (letters, digits, - and _). The name appears in alerts and in the database, so a

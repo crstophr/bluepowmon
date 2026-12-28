@@ -316,6 +316,21 @@ def test_json_path_and_product_fields_are_averaged(db):
     assert second["power"] == {"avg": -60.0, "min": -60.0, "max": -60.0}
 
 
+def test_words_are_put_together_before_averaging(db):
+    path, s = db
+    # the low word starts again at 0 when the high one goes up
+    for ts, high, low in ((T0, 0, 65535), (T0 + 1, 1, 1)):
+        s.add_charger("charger", dataclasses.replace(chg(ts), registers=(high, low)))
+    s.add_charger("charger", dataclasses.replace(chg(T0 + 2), registers=(1,)))  # half of it
+    declared = (field("all", "words", "high", "low"), field("high", "json", "registers", "$[0]"),
+                field("low", "json", "registers", "$[1]"))
+    [p] = query_history(path, "charger", "charger", declared[:1], declared, T0, T0 + 10, 1)[
+        "points"]
+    assert p["all"] == {"avg": 65536.0, "min": 65535, "max": 65537}
+    assert field_values(declared, dataclasses.replace(chg(T0), registers=(1, 1)))["all"] == 65537
+    assert "all" not in field_values(declared, dataclasses.replace(chg(T0), registers=(1,)))
+
+
 def test_field_never_stored_is_null(db):
     path, s = db
     s.add_battery("battery", dataclasses.replace(
@@ -439,6 +454,14 @@ def test_demo_data_fills_every_declared_field(tmp_path):
         [p] = got["points"]
         assert p["n"] == 48
         assert {f.key for f in declared} <= set(p)
+
+
+def test_demo_data_shows_flags_states_and_raw_values():
+    battery = field_values(DECLARED["battery"], demo_data.battery(T0 + 40_000))
+    assert battery["warning_status_register_3"] == 2 * battery["charge_mos_on"] + 4
+    assert battery["warning_battery_mode"] in (0, 1)
+    charger = field_values(DECLARED["charger"], demo_data.charger(T0 + 40_000))
+    assert charger["register_36"] == 3 and charger["total_energy"] > 65536
 
 
 def test_demo_data_leaves_an_existing_database_alone(tmp_path):

@@ -147,7 +147,11 @@ SERVER_TOKEN_MIN = 16
 _LOW_SOC_WARN = 10  # a storage band that starts below this leaves little if a charge fails
 
 _MODES = {"storage", "travel"}
-_TOP_LEVEL = frozenset(f.name for f in fields(Config)) - {"devices"} | {*KINDS, *KINDS.values()}
+# What is in [wifi] belongs to the Wi-Fi service (net/config.py) and is not checked here: a
+# wrong key or value there must not stop monitoring. The file as a whole must still be valid
+# TOML: a syntax error anywhere, [wifi] included, stops this service too.
+_TOP_LEVEL = (frozenset(f.name for f in fields(Config)) - {"devices"}
+              | {*KINDS, *KINDS.values(), "wifi"})
 
 
 def _check_type(key: str, value: Any, default: Any) -> Any:

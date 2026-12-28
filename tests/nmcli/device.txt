@@ -1,0 +1,3 @@
+wlan0:wifi:connected:HomeNet
+lo:loopback:connected (externally):lo
+eth0:ethernet:connected (externally):eth0

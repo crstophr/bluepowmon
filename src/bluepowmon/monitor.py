@@ -237,7 +237,7 @@ class Runtime:
     """What all monitors share."""
 
     store: Store
-    post: Callable[[list[AlertEvent]], None]  # queue alert events for delivery
+    post: Callable[[list[AlertEvent], str], None]  # Delivery.post
     radio: Radio
     poll: PollConfig
     urgent_repeat_s: int
@@ -280,7 +280,7 @@ class DeviceMonitor(ABC):
 
     def __init__(self, device: Device, driver: Driver, rt: Runtime, labelled: bool,
                  options: dict[str, Value] | None = None) -> None:
-        """labelled: put the device's name in front of its alert messages.
+        """labelled: put the device's name in front of its notifications.
         options: the overrides that ``device`` already contains."""
         self.device = device
         self.options: dict[str, Value] = options or {}
@@ -644,8 +644,7 @@ class DeviceMonitor(ABC):
             await self._rt.release([self.device.config.address])  # for the next poll
 
     def _post(self, events: list[AlertEvent]) -> None:
-        self._rt.post([
-            replace(e, device=self.name, message=self._label + e.message) for e in events])
+        self._rt.post([replace(e, device=self.name) for e in events], self._label)
 
     # --- driver time limit ---------------------------------------------------
 
@@ -887,6 +886,7 @@ class BatteryMonitor(DeviceMonitor):
         self._pre_command = False  # last reading predates a successful send
         self.decision: Decision | None = None  # last real controller decision
         self._awaiting: bool | None = None  # Charge MOS state sent, not yet reported
+        self._would: bool | None = None  # dry run: the wanted state already noted
         # discharge was switched off on purpose: no alert about it until a reading
         # shows it on again. Set it before the write.
         self.discharge_off_requested = False
@@ -1516,6 +1516,8 @@ class BatteryMonitor(DeviceMonitor):
             return self._held_decision()
         d = self.controller.step(mono, wall, self.mode, self.reading, self.age(mono),
                                  clock_ok=clock_ok)
+        if not self.control.allow_writes:
+            d = replace(d, events=self._dry_events(d))
         self.decision = d
         if (
             d.write_failed
@@ -1565,6 +1567,21 @@ class BatteryMonitor(DeviceMonitor):
         self.controller.confirm_sent(self._rt.mono(), d.command, ok=True)
         self._pre_command = True
         return d
+
+    def _dry_events(self, d: Decision) -> tuple[str, ...]:
+        """The controller's events in a dry run: one note of what it would send for each
+        change of what is wanted, not one for each retry, and no failure."""
+        if d.wanted_on is not None and d.wanted_on != self._would:
+            self._would = None
+        events = []
+        for name in d.events:
+            if name in ("charge_on_sent", "charge_off_sent"):
+                if self._would is None:
+                    self._would = d.wanted_on
+                    events.append("would_charge_on" if d.wanted_on else "would_charge_off")
+            elif name != "write_failed":
+                events.append(name)
+        return tuple(events)
 
     # --- alerts ----------------------------------------------------------------
 

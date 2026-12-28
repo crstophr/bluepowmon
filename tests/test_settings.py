@@ -117,6 +117,15 @@ def test_describe_leaves_out_empty_fields():
     assert ANY.describe()["min"] == 0  # zero is a value, not empty
 
 
+def test_describe_has_the_group_and_the_label():
+    found = replace(ANY, group="Alert", label="Raise above").describe()
+    assert (found["group"], found["label"]) == ("Alert", "Raise above")
+
+
+def test_describe_has_the_help():
+    assert replace(VOLTS, help="Stops charging.").describe()["help"] == "Stops charging."
+
+
 def test_dangerous_goes_with_the_warning():
     off = Setting(key="k", title="K", kind="switch", warning="cuts the power",
                   warning_value=False, dangerous=True)

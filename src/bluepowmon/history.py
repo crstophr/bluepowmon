@@ -196,7 +196,7 @@ def query_history(
     ``kind`` is the device's, "battery" or "charger". A name without readings of
     that kind gives no points; whether it exists is for the caller to know.
     ``all_fields`` are those its driver declares: ``fields`` must be among them,
-    and products take their factors from them.
+    and products and words take their parts from them.
 
     A point holds ``ts`` (start of its bucket), ``n`` (readings in it, about) and
     avg/min/max of each field that has data; for a stepped field avg is the last

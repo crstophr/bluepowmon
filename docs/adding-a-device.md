@@ -80,13 +80,17 @@ The keys go directly in the device's section, such as `[battery]` or `[batteries
 fields = (
     Field("soc", "State of charge", "%", "Charge", ("column", "soc"), overview=True),
     Field("voltage", "Voltage", "V", "Charge", ("column", "voltage")),
-    Field("current", "Current", "A", "Charge", ("column", "current")),
-    Field("power", "Power", "W", "Charge", ("product", "voltage", "current")),
+    Field("current", "Current", "A", "Charge", ("column", "current"), signed=True),
+    Field("power", "Power", "W", "Charge", ("product", "voltage", "current"), signed=True),
     Field("yield_today", "Yield today", "Wh", "Today", ("json", "details", "$.yield_today_wh")),
 )
 ```
 
-A `Field` has a key (`a-z`, `0-9` and `_`, unique in the driver), a title, a unit (`""` for none), a group (the heading it appears under) and a source. `stepped=True` marks an on/off or state value, which is never averaged across a change; `states=((0, "Off"), (2, "Boost"))` names its values, as far as you know them, and the page shows an unnamed one as it is. Give an on/off field `((0, "off"), (1, "on"))`. `overview=True` puts it on the Overview card.
+A `Field` has a key (`a-z`, `0-9` and `_`, unique in the driver), a title, a unit (`""` for none), a group (the heading it appears under) and a source. `stepped=True` marks an on/off or state value, which is never averaged across a change; `states=((0, "Off"), (2, "Boost"))` names its values, as far as you know them, and the page shows an unnamed one as "code 3". Give an on/off field `((0, "off"), (1, "on"))`. `overview=True` puts it on the Overview card. `signed=True` is for a value that can go both ways, such as a battery's current and power (positive is into the battery): the page then shows "+" above zero.
+
+A stepped field that is a set of flags has `bits` in place of `states`: `bits=((0x01, "cell over-voltage"), (0x02, "cell under-voltage"))`, one mask of a single bit (below 2³¹) and a name for each flag you know. The page shows the names of those that are set, "none" if there are none, and flags without a name as "unknown 0x28". Charts draw the number.
+
+`raw=True` marks a value kept for diagnosis only, because its meaning is not known or another field already says it. The Live view lists these at the bottom, folded away; they can be charted like the others.
 
 The source says where a stored reading holds the value. Readings are stored in the `battery` or `charger` table ([store.py](../src/bluepowmon/store.py)), with a column for each attribute of the reading type:
 
@@ -95,9 +99,10 @@ The source says where a stored reading holds the value. Readings are stored in t
 | `("column", name)` | a column |
 | `("json", column, path)` | an item of a JSON column, such as `cell_voltages`, `registers` or `details`. The path is `$` followed by `.name`, `."two words"` or `[2]`, and may not hold `'` |
 | `("json_min", column)`, `("json_max", column)`, `("json_spread", column)` | the lowest item of a JSON array, the highest, and the difference |
-| `("product", key_a, key_b)` | two other fields multiplied, neither of them a product |
+| `("product", key_a, key_b)` | two other fields multiplied, neither of them a product or words |
+| `("words", key_high, key_low)` | two other fields that are the high and low 16-bit words of one number: high x 65536 + low. Declare the two words as `raw`; neither may be a product or words |
 
-The value shown is the stored one times `scale` (1 unless given), for a number stored in another unit: `Field(..., "V", ..., ("json", "registers", "$[10]"), scale=0.1)`. It must be finite and not 0, and a product or stepped field has none. Whatever reads a source applies it, to the factors of a product too. Do not declare anything that holds a serial number or other identity. A driver with a bad field is refused when it is loaded.
+The value shown is the stored one times `scale` (1 unless given), for a number stored in another unit: `Field(..., "V", ..., ("json", "registers", "$[10]"), scale=0.1)`. It must be finite and not 0, and a product, words or stepped field has none. Whatever reads a source applies it, to the fields a product or words are made of too. Do not declare anything that holds a serial number or other identity. A driver with a bad field is refused when it is loaded.
 
 The service keeps hourly summaries of every numeric field. If you change the key, source, scale or `stepped` of a field, or add or remove one, all summaries of the device are made again from the stored readings, in the background. Those of readings that `keep_days` has removed stay as they are, except that a removed field loses its summaries.
 
@@ -128,7 +133,7 @@ Prove the exact frames by hand on the real battery first, and run with `allow_wr
 
 A driver can declare settings that the web page and MCP clients may change, after `allow_writes = true`. A battery driver needs `controls_charge = True` for this too, because without it `allow_writes` is always false for the battery.
 
-- `settings`: a tuple of `Setting` ([settings.py](../src/bluepowmon/settings.py)), each with a key, a title, a kind (`number`, `choice` or `switch`), and for numbers the unit, range and step. The service refuses values outside the range. End the range where the device's own protection would become weaker. Add a `warning` if the change can do harm; it is shown with the proposal. Set `dangerous=True` if that harm is serious, such as cutting the power: the web page then asks for a second confirmation, for the values that the `warning` is shown for (all of them, or only `warning_value`). Without a `warning` it does nothing. With `limit` the service warns when the present measurement is already past the new value.
+- `settings`: a tuple of `Setting` ([settings.py](../src/bluepowmon/settings.py)), each with a key, a title, a kind (`number`, `choice` or `switch`), and for numbers the unit, range and step. `help` is a sentence on what it does, shown under the title and given to MCP clients. The service refuses values outside the range. End the range where the device's own protection would become weaker. Add a `warning` if the change can do harm; it is shown with the proposal. Set `dangerous=True` if that harm is serious, such as cutting the power: the web page then asks for a second confirmation, for the values that the `warning` is shown for (all of them, or only `warning_value`). Without a `warning` it does nothing. With `limit` the service warns when the present measurement is already past the new value.
 - `setting_values(raw, reading)`: the present values by key, from what `read_settings` returned. Leave out what is missing or odd, and do not raise. A setting marked `live=True` is taken from the reading instead.
 - `check_setting(key, value, current)`: raise `ValueError` with a reason the user can understand. Optional.
 - `not_applicable(key, current)`: why a setting cannot be changed at present whatever the value, for example because it belongs to another battery type; the web page greys it with this text. `check_setting` must refuse the same. Optional.

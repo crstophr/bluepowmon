@@ -1,5 +1,5 @@
 // The Devices tab: the list of devices, and the frame around the parts of one device.
-import { html } from "../vendor/htm-preact.module.js";
+import { html, useState } from "../vendor/htm-preact.module.js";
 import { DeviceEvents } from "./events.js";
 import { decoded, deviceLink } from "./hash.js";
 import { DeviceCharts } from "./history.js";
@@ -49,18 +49,21 @@ function List({ batteries, others }) {
 }
 
 function Entry({ device, level }) {
+  return html`<${Heading} device=${device} level=${level} link /><${About} device=${device} />`;
+}
+
+function About({ device, children }) {
   const alerts = device.now.alerts?.length ?? 0;
   return html`
-    <${Heading} device=${device} level=${level} link />
-    <p class="about">${device.kind}, driver ${device.driver}
-      ${alerts > 0 && ` · ${alerts} active ${alerts === 1 ? "alert" : "alerts"}`}</p>`;
+    <p class="about">${device.kind}${alerts > 0
+      && ` · ${alerts} active ${alerts === 1 ? "alert" : "alerts"}`}${children}</p>`;
 }
 
 function Device({ device, part, path, state }) {
   return html`
     <div class=${device.old ? "card old" : "card"}>
       <${Heading} device=${device} />
-      <p class="about">${device.kind}, driver ${device.driver}</p>
+      <${ReadNow} device=${device} refresh=${state.refresh} />
     </div>
     <div class="parts" role="navigation" aria-label=${`Parts of ${device.name}`}>
       ${PARTS.map((p) => html`
@@ -68,4 +71,27 @@ function Device({ device, part, path, state }) {
           aria-current=${p === part ? "page" : undefined}>${p.title}</a>`)}
     </div>
     <${part.view} ...${state} device=${device} path=${path} />`;
+}
+
+/** What the device is, and the button for a new reading. */
+function ReadNow({ device, refresh }) {
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState(null);
+  const read = async () => {
+    setReading(true);
+    try {
+      await refresh(device.name);
+      setError(null);
+    } catch (e) {
+      setError(e.message);
+    }
+    setReading(false);
+  };
+  return html`
+    <div class="read">
+      <${About} device=${device}><small> · driver: ${device.driver}</small><//>
+      <button type="button" disabled=${reading} onClick=${read}>
+        ${reading ? "Reading…" : "Read now"}</button>
+    </div>
+    <div role="alert">${error && html`<p class="error">${error}</p>`}</div>`;
 }

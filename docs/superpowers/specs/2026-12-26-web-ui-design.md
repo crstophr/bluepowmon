@@ -82,7 +82,7 @@ Warnings for the dangerous ones (battery `discharge` off, `discharge_current_lim
 - **Config.** `[web] enabled = true`; the network settings are in `[server]`, see the owner's decisions below.
 - **Private data.** Unchanged: results come from `ControlApi`, so serial numbers, addresses, URLs, tokens and raw frames never reach the page either.
 - **Live values.** The page asks for status every 5 s while it is visible and stops when hidden **(builder)**. Status is answered from memory, with no database or Bluetooth work. A "read now" button calls refresh for one device.
-- **Static files** live inside the package (`src/bluepowmon/web/static` or similar), are included in the wheel, and are served with cache headers tied to the package version. Library files are committed with their licence texts. Budget: the whole page under 200 KB before compression.
+- **Static files** live inside the package (`src/bluepowmon/web/static` or similar), are included in the wheel, and are served with cache headers tied to the package version. Library files are committed with their licence texts. Budget: the whole page under 200 KB before compression; the Wi-Fi part raised it to 230 KB on 2026-12-27.
 - The systemd limits must be rechecked if any web route can add driver calls beyond what MCP already counts (refresh, propose, apply are the same operations).
 
 ## History of everything
@@ -108,7 +108,7 @@ Route names and JSON shapes; file layout; the exact libraries and versions; char
 
 ## Not included
 
-- **Hotspot fallback.** The owner wants the Pi to join known Wi-Fi and, when none is in range, offer its own network so the page is reachable on the road. That is Pi network setup, independent of this page, and gets its own design. The host rules already allow reaching the Pi by address or `.local` name.
+- **Hotspot fallback.** The owner wants the Pi to join known Wi-Fi and, when none is in range, offer its own network so the page is reachable on the road. That is Pi network setup, independent of this page, and gets its own design. The host rules already allow reaching the Pi by address or `.local` name. Done in [the Wi-Fi design](2026-12-27-wifi-fallback-design.md).
 - Installing this on the Pi: a separate step with the owner.
 
 ## Decided by the owner (2026-12-26)

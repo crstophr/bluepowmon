@@ -3,6 +3,7 @@ the page, and the two beside MCP on one port."""
 import ast
 import asyncio
 import hashlib
+import json
 import logging
 import shutil
 import subprocess
@@ -12,12 +13,15 @@ from pathlib import Path
 
 import httpx
 import pytest
+from starlette.requests import Request
 from test_control_api import SECRETS, SERVER_TOKEN, VOLTS, Rig, SlowQuery, in_thread
 from test_mcp_server import accepting, free_port
 
-from bluepowmon import cli, web
+from bluepowmon import cli, demo, web
 from bluepowmon.config import ServerConfig
-from bluepowmon.listener import serve
+from bluepowmon.listener import Guard, serve
+from bluepowmon.net.client import WifiClient, WifiTimeout, WifiUnavailable
+from bluepowmon.net.nm import Nmcli
 
 ROOT = Path(__file__).parent.parent
 STATIC = ROOT / "src" / "bluepowmon" / "web_static"
@@ -306,6 +310,358 @@ async def test_a_result_that_is_not_json_is_500(client, rig, monkeypatch):
     assert await api(client, "GET", "/api/status", 500) == INTERNAL
 
 
+# --- Wi-Fi ---------------------------------------------------------------------------
+
+UUID = "0b5b0000-0000-4000-8000-000000000001"
+STATE = {
+    "ok": True,
+    "state": {"phase": "joined", "ssid": "Home", "uuid": UUID, "addresses": ["192.168.50.7/24"]},
+    "networks": [{"uuid": UUID, "ssid": "Home"}], "hotspot": {"name": "camperpi", "secured": False},
+}
+
+
+class StubWifi:
+    """Records what is asked; answers STATE to "state" and ``answers[op]`` or ok to the rest."""
+
+    def __init__(self, **answers):
+        self.answers = {"state": STATE, **answers}
+        self.asked = []
+
+    async def request(self, op, **fields):
+        self.asked.append((op, fields))
+        answer = self.answers.get(op, {"ok": True})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class SlowWifi:
+    def __init__(self):
+        self.began = asyncio.Event()
+
+    async def request(self, op, **fields):
+        self.began.set()
+        await asyncio.Event().wait()
+
+
+def gone():
+    return StubWifi(**{op: WifiUnavailable("no answer on x") for op in ("state", *DONE)})
+
+
+def post(client, url, body, status=200):
+    return api(client, "POST", url, status, json=body)
+
+
+async def notes(client):
+    events = await api(client, "GET", "/api/events?device=")
+    assert all((e["key"], e["tier"], e["kind"], e["device"]) == ("wifi_changed", "info", "note", "")
+               for e in events)
+    return [e["message"] for e in events]
+
+
+@pytest.fixture
+def wifi():
+    return StubWifi(add={"ok": True, "uuid": "new", "joining": False},
+                    scan={"ok": True, "seen": []})
+
+
+@pytest.fixture
+async def wclient(rig, wifi):
+    async with client_for(web.build_app(rig.api, wifi)) as c:
+        yield c
+
+
+async def test_wifi_state_passes_through_and_says_available(wclient, wifi):
+    expected = {key: value for key, value in STATE.items() if key != "ok"}
+    assert await api(wclient, "GET", "/api/wifi") == {**expected, "available": True}
+    assert wifi.asked == [("state", {})]
+
+
+async def test_no_wifi_service_is_not_an_error(rig):
+    async with client_for(web.build_app(rig.api, gone())) as client:
+        assert await api(client, "GET", "/api/wifi") == {"available": False}
+
+
+async def test_a_wifi_service_that_is_slow_is_not_absent(rig):
+    slow = StubWifi(state=WifiTimeout("no answer in time on x"))
+    async with client_for(web.build_app(rig.api, slow)) as client:
+        assert await api(client, "GET", "/api/wifi") == {"available": True, "slow": True}
+
+
+NET = f"/api/wifi/networks/{UUID}"
+DONE = {  # op -> url, body, what is asked, the note
+    "scan": ("/api/wifi/scan", {}, {}, None),
+    "add": ("/api/wifi/networks", {"ssid": "Camp", "password": "hunter2secret", "join": True},
+            {"ssid": "Camp", "password": "hunter2secret", "join": True},
+            'Wi-Fi: network "Camp" added, to be joined now'),
+    "change": (NET, {"password": "hunter2secret", "autoconnect": False, "uuid": "x", "op": "y"},
+               {"uuid": UUID, "password": "hunter2secret", "autoconnect": False},
+               'Wi-Fi: network "Home" password changed, set not to join by itself'),
+    "remove": (f"{NET}/remove", {}, {"uuid": UUID}, 'Wi-Fi: network "Home" removed'),
+    "join": (f"{NET}/join", {}, {"uuid": UUID}, 'Wi-Fi: network "Home" asked to be joined'),
+    "keep": ("/api/wifi/keep", {"via_wifi": True}, {"via_wifi": False},
+             'Wi-Fi: network "Home" kept'),
+    "hotspot": ("/api/wifi/hotspot", {"name": "Van", "password": "hunter2secret"},
+                {"name": "Van", "password": "hunter2secret"},
+                'Wi-Fi: hotspot name set to "Van", password changed'),
+    "set_option": ("/api/wifi/options", {"key": "check_every_s", "value": 60},
+                   {"key": "check_every_s", "value": 60},
+                   "Wi-Fi: option check_every_s set to 60"),
+}
+
+
+@pytest.mark.parametrize("op", DONE)
+async def test_a_wifi_post_asks_and_leaves_a_note(wclient, wifi, op):
+    url, body, fields, note = DONE[op]
+    answer = await post(wclient, url, body)
+    assert wifi.asked[-1] == (op, fields)
+    assert answer == {k: v for k, v in wifi.answers.get(op, {"ok": True}).items() if k != "ok"}
+    assert await notes(wclient) == ([note] if note else [])
+
+
+@pytest.mark.parametrize("op, body, note", [
+    ("change", {"autoconnect": True}, 'Wi-Fi: network "Home" set to join by itself'),
+    ("hotspot", {"password": ""}, "Wi-Fi: hotspot password removed"),
+    ("hotspot", {"password": "hunter2secret"}, "Wi-Fi: hotspot password changed"),
+    ("set_option", {"key": "mode", "value": "hotspot"}, "Wi-Fi: option mode set to hotspot"),
+])
+async def test_what_a_wifi_note_says(wclient, op, body, note):
+    await post(wclient, DONE[op][0], body)
+    assert await notes(wclient) == [note]
+
+
+async def test_a_network_that_is_not_known_has_no_name_in_the_note(wclient):
+    await post(wclient, "/api/wifi/networks/nope/remove", {})
+    assert await notes(wclient) == ["Wi-Fi: a network removed"]
+
+
+@pytest.mark.parametrize("code, status", [
+    ("invalid", 400), ("refused", 403), ("busy", 409), ("failed", 502), ("new", 502),
+])
+@pytest.mark.parametrize("op", DONE)
+async def test_codes(wclient, wifi, op, code, status):
+    wifi.answers[op] = {"ok": False, "code": code, "error": "why not"}
+    url, body = DONE[op][:2]
+    assert await post(wclient, url, body, status) == {"error": "why not"}
+    assert await notes(wclient) == []
+
+
+async def test_a_state_that_fails_has_its_code(wclient, wifi):
+    wifi.answers["state"] = {"ok": False, "code": "failed", "error": "why not"}
+    assert await api(wclient, "GET", "/api/wifi", 502) == {"error": "why not"}
+
+
+@pytest.mark.parametrize("op", DONE)
+async def test_post_without_service_is_503(rig, op):
+    async with client_for(web.build_app(rig.api, gone())) as client:
+        found = await post(client, *DONE[op][:2], 503)
+        assert found == {"error": "the Wi-Fi service is not running or did not answer"}
+        assert await notes(client) == []
+
+
+@pytest.mark.parametrize("op", [op for op in DONE if op != "scan"])
+async def test_a_change_that_times_out_may_have_been_made(wclient, wifi, op):
+    wifi.answers[op] = WifiTimeout("no answer in time on x")
+    found = await post(wclient, *DONE[op][:2], 504)
+    assert found == {"error": "the Wi-Fi service did not answer in time; "
+                              "the change may still have been made"}
+
+
+async def test_a_scan_that_times_out_does_not_say_that_the_service_is_absent(wclient, wifi):
+    wifi.answers["scan"] = WifiTimeout("no answer in time on x")
+    found = await post(wclient, "/api/wifi/scan", {}, 504)
+    assert found == {"error": "the Wi-Fi service did not answer in time"}
+
+
+@pytest.mark.parametrize("state", [
+    WifiTimeout("no answer in time on x"), WifiUnavailable("no answer on x"),
+    {"ok": False, "code": "failed", "error": "why not"}])
+@pytest.mark.parametrize("op, done", [
+    ("change", "password changed, set not to join by itself"), ("remove", "removed"),
+    ("join", "asked to be joined")])
+async def test_a_change_is_made_also_when_its_network_cannot_be_named(
+        wclient, wifi, state, op, done):
+    wifi.answers["state"] = state
+    url, body, fields, _ = DONE[op]
+    await post(wclient, url, body)
+    assert wifi.asked[-1] == (op, fields)
+    assert await notes(wclient) == [f"Wi-Fi: a network {done}"]
+
+
+async def asked_to_keep(rig, addresses, arrived_on, host):
+    """The via_wifi that a Keep from ``host`` to the Pi's address ``arrived_on`` gives."""
+    wifi = StubWifi(state={**STATE, "state": {**STATE["state"], "addresses": addresses}})
+    transport = httpx.ASGITransport(app=web.build_app(rig.api, wifi), client=(host, 50000))
+    async with httpx.AsyncClient(transport=transport, base_url=f"http://{arrived_on}") as client:
+        await post(client, "/api/wifi/keep", {})
+    [(_, _), (op, fields)] = wifi.asked
+    assert op == "keep" and set(fields) == {"via_wifi"}
+    return fields["via_wifi"]
+
+
+@pytest.mark.parametrize("addresses, arrived_on, host, via_wifi", [
+    (["192.168.50.7/24"], "192.168.50.7", "192.168.50.20", True),
+    (["192.168.50.7/24"], "192.168.50.7", "10.0.0.5", False),
+    (["192.168.50.7/24"], "192.168.50.7", "192.168.51.7", False),
+    (["192.168.50.7/16"], "192.168.50.7", "192.168.51.7", True),
+    (["10.20.4.9/22"], "10.20.4.9", "10.20.7.200", True),
+    (["10.20.4.9/22"], "10.20.4.9", "10.20.8.1", False),
+    (["192.168.50.7/28"], "192.168.50.7", "192.168.50.20", False),
+    # the cable is in the same network, and the request came over it
+    (["192.168.50.7/24"], "192.168.50.8", "192.168.50.20", False),
+    (["10.42.0.1/24", "192.168.50.7/24"], "192.168.50.7", "192.168.50.20", True),
+    (["10.42.0.1/24", "192.168.50.7/24"], "10.42.0.1", "192.168.50.20", False),
+    (["nonsense", "", "192.168.50.7/24"], "192.168.50.7", "192.168.50.20", True),
+    (["fd00::7/64"], "[fd00::7]", "fd00::20", False),
+    (["fd00::7/64"], "192.168.50.7", "192.168.50.20", False),
+    (["192.168.50.7/24"], "192.168.50.7", "::1", False),
+    (["192.168.50.7/24"], "192.168.50.7", "testclient", False),
+    (["192.168.50.7/24"], "pi.local", "192.168.50.20", False),
+    (["nonsense", ""], "192.168.50.7", "192.168.50.20", False),
+    ([], "192.168.50.7", "192.168.50.20", False),
+])
+async def test_keep_counts_only_over_the_wifi_of_the_pi(
+        rig, addresses, arrived_on, host, via_wifi):
+    assert await asked_to_keep(rig, addresses, arrived_on, host) is via_wifi
+
+
+async def test_keep_understands_the_addresses_that_networkmanager_gives(rig):
+    recorded = (ROOT / "tests" / "nmcli" / "device_show.txt").read_text("utf-8")
+
+    async def run(*args):
+        line = " ".join(args)
+        out = {"CONNECTION device": "wlan0:wifi:connected:HomeNet\n", "radio": "enabled:enabled\n",
+               "device show wlan0": recorded}
+        return 0, next((text for end, text in out.items() if line.endswith(end)), ""), ""
+
+    addresses = list((await Nmcli(run=run).link()).addresses)
+    assert len(addresses) == 2
+    assert await asked_to_keep(rig, addresses, "192.0.2.31", "192.0.2.90") is True
+    assert await asked_to_keep(rig, addresses, "192.0.2.31", "198.51.100.90") is False
+
+
+@pytest.mark.parametrize("scope", [
+    {}, {"server": None, "client": None}, {"server": ("/run/x.sock", None)},
+    {"server": ("192.168.50.7", 80)}, {"client": ("192.168.50.20", 1)}])
+def test_keep_without_both_addresses_does_not_count(scope):
+    request = Request({"type": "http", **scope})
+    assert web._over_wifi(request, ["192.168.50.7/24"]) is False
+
+
+async def test_a_change_leaves_a_note_without_the_password(wclient, caplog):
+    caplog.set_level(logging.DEBUG)
+    await post(wclient, "/api/wifi/networks",
+               {"ssid": "Camp", "password": "hunter2secret", "join": False})
+    events = await api(wclient, "GET", "/api/events?device=")
+    assert any("Camp" in e["message"] for e in events)
+    assert "hunter2secret" not in json.dumps(events) + caplog.text
+
+
+async def test_a_note_that_cannot_be_written_does_not_hide_the_change(wclient, rig, monkeypatch):
+    def fail(_event):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(rig.svc, "post", fail)
+    assert await post(wclient, f"{NET}/remove", {}) == {}
+
+
+@pytest.mark.parametrize("url, body", [
+    *[(url, body) for url in ("/api/wifi/networks", NET, "/api/wifi/hotspot", "/api/wifi/options")
+      for body in (b"", b"{", b"\xff", b"[1]", b"null", b'"hunter2secret"', b"[" * 60000)],
+    ("/api/wifi/networks", b'{"ssid": "Camp", "password": "hunter2secret"}'),
+    ("/api/wifi/networks", b'{"ssid": 1, "password": "", "join": false}'),
+    ("/api/wifi/networks", b'{"ssid": "Camp", "password": ["hunter2secret"], "join": false}'),
+    ("/api/wifi/networks", b'{"ssid": "Camp", "password": "hunter2secret", "join": 1}'),
+    (NET, b'{"password": 12345678}'),
+    (NET, b'{"autoconnect": "yes"}'),
+    ("/api/wifi/hotspot", b'{"name": null}'),
+    ("/api/wifi/hotspot", b'{"password": {}}'),
+    ("/api/wifi/options", b'{"key": "mode"}'),
+    ("/api/wifi/options", b'{"value": 1}'),
+    ("/api/wifi/options", b'{"key": 1, "value": 1}'),
+    ("/api/wifi/options", b'{"key": "mode", "value": []}'),
+])
+async def test_a_bad_wifi_body_is_400_and_is_not_passed_on(wclient, wifi, caplog, url, body):
+    caplog.set_level(logging.DEBUG)
+    found = await api(wclient, "POST", url, 400, content=body, headers=JSON)
+    assert found["error"] and "hunter2secret" not in found["error"] + caplog.text
+    assert wifi.asked == []
+
+
+@pytest.mark.parametrize("op", DONE)
+async def test_a_wifi_post_needs_json_as_its_type(wclient, wifi, op):
+    await api(wclient, "POST", DONE[op][0], 415, content=b"{}",
+              headers={"Content-Type": "text/plain"})
+    assert wifi.asked == []
+
+
+async def test_wifi_routes_need_the_token_when_one_is_set(rig, wifi):
+    app = Guard(web.build_app(rig.api, wifi), SERVER_TOKEN, [])
+    async with client_for(app) as client:
+        for method, url in [("GET", "/api/wifi"),
+                            *[("POST", url) for url, *_ in DONE.values()]]:
+            assert (await client.request(method, url, json={})).status_code == 401
+        assert wifi.asked == []
+        auth = {"Authorization": f"Bearer {SERVER_TOKEN}"}
+        assert (await client.get("/api/wifi", headers=auth)).status_code == 200
+
+
+async def test_a_slow_wifi_service_does_not_delay_status(rig):
+    wifi = SlowWifi()
+    async with client_for(web.build_app(rig.api, wifi)) as client:
+        waiting = asyncio.create_task(client.get("/api/wifi"))
+        async with asyncio.timeout(5):
+            await wifi.began.wait()
+            await api(client, "GET", "/api/status")
+        assert not waiting.done()
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+async def test_the_default_wifi_is_the_client_of_the_service(rig, monkeypatch):
+    async def request(_self, op, **fields):
+        return STATE
+
+    monkeypatch.setattr(WifiClient, "request", request)
+    async with client_for(web.build_app(rig.api)) as client:
+        assert (await api(client, "GET", "/api/wifi"))["available"]
+
+
+async def test_demo_has_a_wifi_part(rig, tmp_path):
+    now = [1000.0]
+    wifi = demo.DemoWifi(tmp_path, clock=lambda: now[0])
+    stop = asyncio.Event()
+    ticking = asyncio.create_task(wifi.run(stop))
+    async with client_for(web.build_app(rig.api, wifi)) as client:
+        async with asyncio.timeout(5):
+            while (found := await api(client, "GET", "/api/wifi"))["state"]["phase"] != "joined":
+                await asyncio.sleep(0.01)
+        assert found["available"] and found["allow_changes"]
+        assert found["hotspot"] == {"name": "camperpi", "secured": False}
+        joined, away = found["networks"]
+        assert joined["current"] and joined["in_range"] and not away["in_range"]
+        assert found["state"]["addresses"][0].endswith("/24")
+        seen = (await post(client, "/api/wifi/scan", {}))["seen"]
+        assert len(seen) >= 3 and any(n["secured"] for n in seen)
+        assert not all(n["secured"] for n in seen)
+
+        # a neighbour is added with its password, joined and kept
+        added = await post(client, "/api/wifi/networks", {
+            "ssid": "Camp Office", "password": "campfire123", "join": True})
+        for _ in range(2):  # the request is due after a few seconds
+            now[0] += 5
+            await wifi.tick()
+        assert (await api(client, "GET", "/api/wifi"))["state"]["phase"] == "trial"
+        await post(client, "/api/wifi/keep", {})
+        found = await api(client, "GET", "/api/wifi")
+        assert found["state"]["phase"] == "joined"
+        assert found["state"]["uuid"] == added["uuid"]
+        await post(client, "/api/wifi/options", {"key": "check_every_s", "value": 60})
+        assert (await api(client, "GET", "/api/wifi"))["options"]["check_every_s"]["value"] == 60
+    stop.set()
+    await asyncio.wait_for(ticking, 5)
+
+
 # --- the files of the page ----------------------------------------------------------
 
 @pytest.fixture
@@ -437,7 +793,7 @@ def test_web_reaches_the_service_through_the_control_api_only():
         else:
             continue
         ours |= {n for n in names if n.startswith((".", "bluepowmon"))}
-    assert ours == {"bluepowmon.control_api"}
+    assert ours == {"bluepowmon.control_api", "bluepowmon.net.client"}
 
 
 @pytest.fixture
