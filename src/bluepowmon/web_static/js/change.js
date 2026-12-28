@@ -111,13 +111,13 @@ export function useChange(after) {
   };
 }
 
-/** Buttons for a few values: [[value, name]]. */
-export function Buttons({ label, choices, value, choose }) {
+/** Buttons for a few values: [[value, name]]. `again`: the present one can be chosen too. */
+export function Buttons({ label, choices, value, choose, again }) {
   return html`
     <div class="choice" role="group" aria-label=${label}>
       ${choices.map(([v, name]) => html`
         <button key=${name} type="button" aria-pressed=${v === value}
-          onClick=${() => v !== value && choose(v)}>${name}</button>`)}
+          onClick=${() => (again || v !== value) && choose(v)}>${name}</button>`)}
     </div>`;
 }
 

@@ -812,7 +812,9 @@ class ControlApi:
             new = option["file"]
         else:
             value = new = setting.parse(value)
-            if same(old, new):
+            # setting the present mode says that it is right, see Service.mode_unsure
+            unsure = key == "mode" and target in self._service.mode_unsure
+            if same(old, new) and not unsure:
                 raise ApiError(f"{key} is already {setting.show(old)}")
         self._service.set_option(target, key, value, check_only=True)
         return self._keep(_Proposal(target, setting, value, old, new, True, self._expiry()),

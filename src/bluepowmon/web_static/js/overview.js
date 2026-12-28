@@ -28,12 +28,14 @@ export function devicesNow(state) {
 
 export function Overview(state) {
   const { devices, batteries, others } = devicesNow(state);
+  // then setting the present mode says that it is right
+  const unsure = state.status.alerts.some((a) => a.key === "kept_options_unread");
   return html`
     <${Alerts} devices=${devices} />
     <div class="cards">
       ${batteries.map((b) => html`
         <${Battery} key=${b.name} device=${b} chargers=${b.chargers} time=${state.askedAt}
-          change=${state.change} />`)}
+          change=${state.change} unsure=${unsure} />`)}
       ${others.map((c) => html`
         <article key=${c.name} class=${c.old ? "card old" : "card"}>
           <${Heading} device=${c} link />
@@ -56,7 +58,7 @@ export function Alerts({ devices }) {
     </ul>`;
 }
 
-function Battery({ device, chargers, time, change }) {
+function Battery({ device, chargers, time, change, unsure }) {
   const shown = device.fields.filter((f) => f.overview);
   const main = shown.find((f) => f.unit === "%");
   const level = main && device.now.values[main.key];
@@ -76,7 +78,7 @@ function Battery({ device, chargers, time, change }) {
       ${line && html`<p class="state">${line}</p>`}
       <${Facts} device=${device} fields=${shown.filter((f) => f !== main)} />
       ${main && html`<${DayLine} device=${device.name} field=${main} time=${time} />`}
-      <${Mode} device=${device} change=${change} />
+      <${Mode} device=${device} change=${change} unsure=${unsure} />
       ${chargers.map((c) => html`
         <section key=${c.name} class=${c.old ? "linked old" : "linked"}>
           <${Heading} device=${c} level="h3" link />
@@ -107,13 +109,13 @@ function Facts({ device, fields }) {
 }
 
 /** Shows the old mode until the change has been confirmed and made. */
-function Mode({ device, change }) {
+function Mode({ device, change, unsure }) {
   const option = device.options.find((o) => o.key === "mode");
   return device.controllable && option && html`
     <div class="mode">
       <span role="status">${change.waiting(device.name, option.key) ? "Checking…" : option.title}</span>
       <${Buttons} label=${`${option.title} of ${device.name}`} value=${device.now.mode}
-        choices=${option.choices.map((c) => [c, c])}
+        choices=${option.choices.map((c) => [c, c])} again=${unsure}
         choose=${(mode) => change.ask(device.name, option.key, mode)} />
     </div>`;
 }

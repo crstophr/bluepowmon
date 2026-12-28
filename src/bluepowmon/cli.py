@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
@@ -250,7 +250,10 @@ async def _open_database(cfg: Config) -> _Opened:
     sidecar = Sidecar(path)
     kept = sidecar.read()
     unread = kept is not None and kept.id is None
-    unknown = replaced_state(cfg.devices, {}, False)  # no limits either
+
+    def unknown(saved: Iterable[str]) -> dict[str, str | None]:
+        return replaced_state(cfg.devices, {}, False, saved)  # no limits either
+
     error: Exception
     for last in (False, True):
         try:
@@ -273,7 +276,7 @@ async def _open_database(cfg: Config) -> _Opened:
             state = replaced_state(cfg.devices, found.state, found.state_complete)
             if kept is not None:
                 rows = kept.rows(found.state)
-                state |= {**unknown, **rows}
+                state |= {**unknown([*found.state, *kept.batteries]), **rows}
                 if OPTIONS_KEY not in rows:  # it has none, or they are in the database already
                     kept = replace(kept, options=None, changes={})
                 elif kept.options is None and OPTIONS_KEY not in found.state:
@@ -289,7 +292,7 @@ async def _open_database(cfg: Config) -> _Opened:
     log.error("going on without the database; it is tried again while the service runs")
     store = Store(":memory:")
     if kept is not None:
-        store.put({**unknown, **kept.rows({})})
+        store.put({**unknown(kept.batteries), **kept.rows({})})
     return _Opened(store, error, None, kept, unread)
 
 

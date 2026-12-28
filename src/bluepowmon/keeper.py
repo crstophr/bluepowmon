@@ -99,7 +99,8 @@ def fill_restored(store: Store, source: Path, aside: Path, now: float,
     kept: what a run without the database left beside it, which is not to be used now."""
     store.clear_outbox()  # sent long ago
     own = _in_own(_own_of(_saved_backup_state(store)), source)
-    store.put({**replaced_state(devices, {}, False), BACKUP_KEY: _backup_text(
+    saved = [*store.states(), *(() if kept is None else kept.batteries)]
+    store.put({**replaced_state(devices, {}, False, saved), BACKUP_KEY: _backup_text(
         source, own, _restored(now, source, aside, options=True)),
         **({} if kept is None or kept.id is None else {DONE_KEY: kept.id})})
 
@@ -193,8 +194,8 @@ class Keeper:
         self._restored: dict[str, object] | None = None
         self._own: list[str] | None = None
         store.on_damage = self._wake.set
-        # an earlier run may have learned that the cold limits in the file do not hold
-        self._limits_doubted = carried is not None
+        # what an earlier run left beside the database, until that has taken it over
+        self._carried = carried
         service.keep_in(sidecar or Sidecar(self._path), carried)
         # --- hourly summaries: the signature of the fields of each device that has any
         self._signatures = {m.name: rollup.signature(m.driver.fields)
@@ -258,6 +259,7 @@ class Keeper:
         safety.py. Never raises. Takes little longer than LAST_TRY_S: a database in the old
         format is not converted here."""
         if self._service.database_error is None:
+            self._service.keep_safe(again=True)
             return
         try:
             async with asyncio.timeout(LAST_TRY_S):
@@ -289,9 +291,8 @@ class Keeper:
                     self._service.save_known()
                     sent = self._rescued.outbox
                 try:
-                    if self._limits_doubted:  # those known to this run are written after it
-                        file.put({key: None for key, value in replaced_state(
-                            self._devices, {}, False).items() if value is None})
+                    if self._carried is not None:
+                        file.put(self._doubted(file.states()))
                     file.add_rows_of(self._store, state=self._newer_states(), sent=sent)
                 except sqlite3.Error as exc:
                     if file.damaged is not None:
@@ -305,13 +306,26 @@ class Keeper:
         log.info("the database can be used again; what was kept in memory is in it")
         replaced = self._rescued is not None
         self._rescued, self._newer, self._confirmed = None, frozenset(), False
-        self._limits_doubted = False
+        self._carried = None
         self._load_backup_state()
         if options_due and replaced and self._restored is not None and self._restored["options"]:
             for b in self._service.batteries:
                 log.warning("battery %s: mode %s, as in the backup or changed since",
                             b.name, b.mode.value)
         return None
+
+    def _doubted(self, saved: Iterable[str]) -> dict[str, str | None]:
+        """What an earlier run may have learned, and only told by leaving a file: that the
+        cold limits in the database do not hold, and that a cell was cold. This run knows the
+        latter for the batteries that it looks after; its limits are written after this."""
+        assert self._carried is not None
+        found = replaced_state(self._devices, {}, False, [*saved, *self._carried.batteries])
+        return {k: v for k, v in found.items() if v is None or k not in self._looked_after}
+
+    @property
+    def _looked_after(self) -> set[str]:
+        """The keys of the cold state of the batteries of this run."""
+        return {state_key(b.name, "battery", "cold_seen") for b in self._service.batteries}
 
     def _open(self, ending: bool) -> Store | str:
         """The file, or why it cannot be used."""
@@ -375,7 +389,10 @@ class Keeper:
             # no await, so that nothing is written in between
             self._rescued, self._newer = backup.salvage(self._path), None
             memory = Store(":memory:")
-            memory.put(self._rescued.state, self._rescued.changes, self._rescued.outbox)
+            others = {k: v for k, v in cold_unknown(self._devices, self._rescued.state).items()
+                      if k not in self._looked_after}  # nobody knows more than the file
+            memory.put({**self._rescued.state, **others}, self._rescued.changes,
+                       self._rescued.outbox)
             self._store.attach(memory)
             self._service.database_left("it is damaged and is being replaced")
 
@@ -482,7 +499,8 @@ class Keeper:
         own = [] if source is None else _in_own(own, source)
         restored = _restored(keep.now, source, aside, options=keep.options_lost)
         store.clear_outbox()  # what was waiting when the backup was made
-        store.put({**replaced_state(self._devices, keep.state, keep.state_complete),
+        saved = [*store.states(), *(() if self._carried is None else self._carried.batteries)]
+        store.put({**replaced_state(self._devices, keep.state, keep.state_complete, saved),
                    BACKUP_KEY: _backup_text(source, own, restored)},
                   keep.rescued.changes, keep.rescued.outbox)
         event = self._repaired_event(keep, source, aside, bool(restored["options"]))

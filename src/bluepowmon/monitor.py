@@ -106,27 +106,32 @@ def state_key(name: str, kind: str, what: str) -> str:
     return f"{what}:{name}"
 
 
-def cold_unknown(devices: Iterable[Device]) -> dict[str, str | None]:
+def cold_unknown(devices: Iterable[Device],
+                 saved: Iterable[str] = ()) -> dict[str, str | None]:
     """State for a database that does not have the latest cold state: it can be new, or a
-    backup. A cold latch may have been in the lost one."""
-    return {state_key(d.name, d.kind, "cold_seen"): COLD_UNKNOWN
-            for d in devices if d.kind == "battery"}
+    backup. A cold latch may have been in the lost one. saved: keys of states; the batteries
+    that they belong to count as well, as one can be out of the config for a while."""
+    keys = [state_key(d.name, d.kind, "cold_seen") for d in devices if d.kind == "battery"]
+    for key in saved:
+        what, sep, name = key.partition(":")
+        if what in ("controller", "cold_seen", "limits", "limits_refused"):
+            keys.append(f"cold_seen{sep}{name}")
+    return dict.fromkeys(keys, COLD_UNKNOWN)
 
 
-def replaced_state(devices: Iterable[Device], known: Mapping[str, str],
-                   complete: bool) -> dict[str, str | None]:
+def replaced_state(devices: Iterable[Device], known: Mapping[str, str], complete: bool,
+                   saved: Iterable[str] = ()) -> dict[str, str | None]:
     """State to put into a backup that takes the place of a lost database. ``known``: what
     is left of the lost one, or newer; ``complete``: that is all there was. The cold limits
     of the backup go: the battery may have others by now, or some that were refused. So do
-    those in ``known`` if a refusal of them may be lost."""
-    devices = list(devices)
-    state: dict[str, str | None] = {}
-    for d in devices:
-        if d.kind == "battery":
-            state[state_key(d.name, d.kind, "limits")] = None
+    those in ``known`` if a refusal of them may be lost. saved: as in cold_unknown, besides
+    ``known``."""
+    unknown = cold_unknown(devices, [*known, *saved])
+    state: dict[str, str | None] = {
+        key.replace("cold_seen", "limits", 1): None for key in unknown}
     kept = {k: v for k, v in known.items() if k not in state or complete
             or k.replace("limits", "limits_refused", 1) in known}
-    return {**state, **kept, **cold_unknown(devices)}
+    return {**state, **kept, **unknown}
 
 
 class DeviceBusy(Exception):
@@ -1216,6 +1221,8 @@ class BatteryMonitor(DeviceMonitor):
             self._awaiting = None  # gave up, slowed down, or no longer wanted
         if d.command is Command.NONE:
             return d
+        if self.controller.cold_latched and not self._latch_synced:
+            self._save_cold_state()  # the send can take long, and the process can end in it
         on = d.command is Command.CHARGE_ON
         self._awaiting = on
         if not self.control.allow_writes:

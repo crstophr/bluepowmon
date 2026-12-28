@@ -8,15 +8,18 @@ in the database, and also if the file cannot be read: the file can only make it 
 The service writes it when it goes on without the database, and again when an option changes
 (Service.keep_safe). It is removed only when the database in use has the facts. The id of the
 file is saved with them, so the options of one that could not be removed are not used again.
+It is also emptied then, for a start that cannot ask the database.
 """
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
+import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,8 @@ from typing import Any
 from bluepowmon.store import Store
 
 log = logging.getLogger(__name__)
+
+FOLDER_SYNC = os.name != "nt"  # Windows cannot sync a folder
 
 OPTIONS_KEY = "options"  # state key: {target: {option: value}}
 DONE_KEY = "safety_done"  # state key: the id of the last file whose options were taken over
@@ -33,10 +38,13 @@ DONE_KEY = "safety_done"  # state key: the id of the last file whose options wer
 class Kept:
     """options: all saved options, None if the run did not know them; then ``changes`` are
     those it changed, with None for one that was removed. id: that of the file; None if it
-    could not be read, and then there are no options."""
+    could not be read, and then there are no options. batteries: the keys of the cold state
+    of those that the run looked after. The next start may not have them in its config, and
+    the database may not know them."""
 
     options: Mapping[str, Any] | None = None
     changes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    batteries: tuple[str, ...] = ()
     id: str | None = field(default=None, compare=False)
 
     def rows(self, saved: Mapping[str, str]) -> dict[str, str]:
@@ -77,12 +85,16 @@ def _parse(data: bytes) -> Kept:
     if not isinstance(found, dict):
         raise ValueError("not a table")
     id_, options, changes = (found.get(k) for k in ("id", "options", "changes"))
-    if not isinstance(id_, str) or not id_:
-        raise ValueError("no id")
+    if not isinstance(id_, str) or not re.fullmatch("[0-9a-f]+", id_):
+        raise ValueError("no valid id")
+    batteries = found.get("batteries", [])
+    if not isinstance(batteries, list) or not all(
+            isinstance(key, str) and key.isprintable() for key in batteries):
+        raise ValueError("no valid batteries")
     if not (options is None or isinstance(options, dict)) or not isinstance(changes, dict) or (
             not all(isinstance(own, dict) for own in changes.values())):
         raise ValueError("no valid options")
-    return Kept(options, changes, id_)
+    return Kept(options, changes, tuple(batteries), id_)
 
 
 class Sidecar:
@@ -100,11 +112,17 @@ class Sidecar:
                         "the latest changes: %r", self.path, exc)
             return Kept()
 
+    @property
+    def exists(self) -> bool:
+        return os.path.exists(self.path)
+
     def write(self, facts: Kept) -> str:
-        """All of it or, on a failure, nothing, and on the disk. Returns its id."""
+        """All of it, and on the disk. Returns its id. On a failure the old one is still
+        there, or the new one is but may be gone after a power cut."""
         id_ = uuid.uuid4().hex
-        data = json.dumps(
-            {"id": id_, "options": facts.options, "changes": facts.changes}).encode()
+        data = json.dumps({
+            "id": id_, "options": facts.options, "changes": facts.changes,
+            "batteries": facts.batteries}).encode()
         partial = Path(f"{self.path}.partial")
         try:
             with open(partial, "wb") as f:
@@ -119,34 +137,57 @@ class Sidecar:
         self._sync_folder()
         return id_
 
-    def remove(self) -> None:
-        """Only when a database has the facts and the id. Never raises."""
+    def remove(self) -> bool:
+        """Only when a database has the facts and the id. Never raises. False if it is still
+        there; then without its options, if that much can be done."""
         try:
             self._unlink()
         except OSError as exc:
-            log.warning("%s could not be removed. Its options are not used any more, but each "
-                        "start waits until the batteries are seen warm: %s", self.path, exc)
-        else:
+            log.warning("%s could not be removed: %s", self.path, exc)
+            self._empty()
+            return False
+        with contextlib.suppress(OSError):  # if it comes back, the database knows its id
             self._sync_folder()
+        return True
+
+    def _empty(self) -> None:
+        """In place: whoever may not remove a file may often write it. Cut off half-way it
+        cannot be read, which is safe too."""
+        with contextlib.suppress(OSError, ValueError):
+            kept = _parse(self.path.read_bytes())
+            if kept.options is None and not kept.changes:
+                return
+            with open(self.path, "r+b") as f:
+                f.truncate(0)
+                f.write(json.dumps({"id": kept.id, "options": None, "changes": {},
+                                    "batteries": kept.batteries}).encode())
+                f.flush()
+                os.fsync(f.fileno())
 
     def _unlink(self) -> None:
         self.path.unlink(missing_ok=True)
 
     def _sync_folder(self) -> None:
-        with contextlib.suppress(OSError):  # not every system can sync a folder
-            fd = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        if not FOLDER_SYNC:
+            return
+        fd = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP):  # this file system cannot
+                raise
+        finally:
+            os.close(fd)
 
 
 def take_over(store: Store, sidecar: Sidecar, kept: Kept,
-              unknown: Mapping[str, str | None]) -> None:
-    """At a start, before anything reads the database: put into it ``unknown``, by which the
-    cold state is not known, and the options that an earlier run kept. Raises only if the
+              unknown: Callable[[Iterable[str]], Mapping[str, str | None]]) -> None:
+    """At a start, before anything reads the database: put into it that the cold state is not
+    known, and the options that an earlier run kept. unknown: gives the states for the first,
+    also for the batteries to which the states with these keys belong. Raises only if the
     database does; then the file stays."""
     log.warning("the last run ended without its database (there is %s): charging is held until "
                 "the batteries are seen warm", sidecar.path)
-    store.put({**unknown, **kept.rows(store.states())})
+    saved = store.states()
+    store.put({**unknown([*saved, *kept.batteries]), **kept.rows(saved)})
     sidecar.remove()
