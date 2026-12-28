@@ -16,6 +16,15 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")  # Linux makes a new one at ea
 JUMP_S = 30  # a larger change against the monotonic clock between two looks is a jump
 
 
+def duration(seconds: float) -> str:
+    """For a message. Whole units, rounded down from hours on."""
+    if seconds < 2 * 3600:
+        return f"{seconds / 60:.0f} min"
+    if seconds < 48 * 3600:
+        return f"{seconds // 3600:.0f} hours"
+    return f"{seconds // 86400:.0f} days"
+
+
 def read_boot_id(path: Path = BOOT_ID) -> str | None:
     """Two runs with the same one can compare their monotonic clocks. None: not known."""
     try:

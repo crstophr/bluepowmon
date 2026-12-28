@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from operator import ge, gt, le, lt
 
+from bluepowmon.clock import duration
 from bluepowmon.controller import TEMP_RANGE_C, Decision, Mode
 from bluepowmon.drivers import COLD_TRIP_RANGE_C
 from bluepowmon.readings import (
@@ -52,7 +53,7 @@ class AlertEvent:
     key: str
     tier: Tier
     # "raised" | "cleared" | "repeat" | "note" | "returned" (an urgent alert that keeps
-    # coming back is there again)
+    # coming back is there again, or one that is repeated only once in a long time)
     kind: str
     message: str
     device: str = ""  # name of the device it is about; "" = the service itself
@@ -273,10 +274,10 @@ def _silent(age: Callable[[Context], float | None], name: str) -> Cond:
 
 
 def _silence_text(kind: str, age_s: float | None, v: _View) -> str:
-    minutes = f"{(age_s or 0) / 60:.0f} min"
+    silent = duration(age_s or 0)
     if v.ctx.age_known:
-        return f"No {kind} data for {minutes}"
-    return f"No {kind} data since the service started {minutes} ago, possibly longer"
+        return f"No {kind} data for {silent}"
+    return f"No {kind} data since the service started {silent} ago, possibly longer"
 
 
 def _charger_silent(v: _View) -> bool:

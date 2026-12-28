@@ -1,7 +1,9 @@
 import pytest
 
 from bluepowmon.alerts import Tier
+from bluepowmon.notify import Dispatcher
 from bluepowmon.service_alerts import ServiceAlerts
+from bluepowmon.store import Store
 
 WALL0 = 1_800_000_000.0
 
@@ -98,7 +100,31 @@ def test_an_alert_can_have_a_repeat_time_of_its_own(rig):
     rig.repeat_s = 60
     for rig.t in range(0, 7200, 60):
         rig.alerts.set("k", Tier.URGENT, "the title", "m", repeat_s=3600)
-    assert [e.kind for e in rig.events] == ["raised", "repeat"]
+    # not "repeat": of those, one that cannot be delivered at once is dropped, and the next
+    # can be a day away
+    assert [e.kind for e in rig.events] == ["raised", "returned"]
+
+
+async def test_a_daily_reminder_is_delivered_after_the_network_was_down(rig):
+    store, got = Store(":memory:"), []
+
+    class Phone:
+        name, up = "phone", True
+
+        async def send(self, event):
+            if self.up:
+                got.append(event.message)
+            return self.up
+
+    phone = Phone()
+    out = Dispatcher(store, [phone], wall=lambda: WALL0 + rig.t, mono=lambda: rig.t)
+    for rig.t, phone.up in ((0, True), (86400, False), (86400 + 900, True)):
+        rig.events.clear()
+        rig.alerts.set("k", Tier.URGENT, "the title", "stuck", repeat_s=86400)
+        out.enqueue(rig.events)
+        await out.flush()
+    store.close()
+    assert got == ["stuck", "[2027-01-16 08:00 UTC] stuck"]
 
 
 def test_a_level_that_goes_up_and_down_is_not_told_each_time(rig):

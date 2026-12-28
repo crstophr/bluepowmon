@@ -719,10 +719,11 @@ async def test_silence_is_reported_on_time_though_the_device_is_asked_less_often
     for key, silent, after, device in (
             ("battery_silent", battery, 1800, "b"), ("charger_silent", charger, 1800, "c"),
             ("battery_silent_urgent", battery, 7200, "b")):
+        text = {1800: "30 min", 7200: "2 hours"}[after]
         [event] = fleet.raised(key)
         late = event.wall - WALL0 - silent.good[-1] - after
         assert event.device == device and 0 <= late <= 90, key  # looked at once a minute, as ever
-        assert event.message.endswith(f"data for {after // 60} min")
+        assert event.message.endswith(f"data for {text}")
     urgent = [e for e in fleet.rec.events if e.key == "battery_silent_urgent"]
     assert [e.kind for e in urgent] == ["raised", "repeat"]
     assert 3600 <= urgent[1].wall - urgent[0].wall <= 3690
@@ -1284,7 +1285,7 @@ async def test_the_alert_is_repeated_once_a_day_at_most(store):
     alerts = [e for e in fleet.rec.events if e.key == "bluetooth_recovery"]
     assert [(e.tier, e.kind) for e in alerts] == [
         (Tier.WARNING, "raised"), (Tier.URGENT, "raised"),
-        (Tier.URGENT, "repeat"), (Tier.URGENT, "repeat")]
+        (Tier.URGENT, "returned"), (Tier.URGENT, "returned")]
     assert alerts[3].wall - alerts[2].wall >= DAY
     assert "for 2 days" in alerts[3].message
 

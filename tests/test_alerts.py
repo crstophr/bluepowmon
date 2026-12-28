@@ -1087,10 +1087,10 @@ def test_a_repeat_of_a_silence_has_its_present_length():
     eng = engine(repeat=1800)
     [ev] = [e for e in run(eng, [7200], battery=None, battery_age_s=7200.0)
             if e.key == "battery_silent_urgent"]
-    assert ev.message == "No battery data for 120 min"
+    assert ev.message == "No battery data for 2 hours"
     [ev] = run(eng, [36000], battery=None, battery_age_s=36000.0)
-    assert (ev.kind, ev.message) == ("repeat", "Still active: No battery data for 600 min")
-    assert {a["message"] for a in eng.active()} == {"No battery data for 600 min"}
+    assert (ev.kind, ev.message) == ("repeat", "Still active: No battery data for 10 hours")
+    assert {a["message"] for a in eng.active()} == {"No battery data for 10 hours"}
 
 
 def test_active_shows_the_present_length_of_a_charger_silence():

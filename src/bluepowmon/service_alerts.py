@@ -39,7 +39,8 @@ class ServiceAlerts:
         """A message raises the alert, also again if it becomes urgent, or repeats an urgent
         one once repeat_s has passed; None clears it. One that is urgent on and off is sent
         as such only once in that time. Without an event, the message still replaces the last
-        one. repeat_s: instead of the common one. told: it was sent lately, before a restart, so
+        one. repeat_s: instead of the common one; such a repeat is sent also when it comes
+        late, as the next one may be a day away. told: it was sent lately, before a restart, so
         raising it now makes no event. urgent_at: monotonic; when an earlier run last sent it
         as urgent. That counts as if this one had."""
         mono, wall = self._mono(), self._wall()
@@ -62,11 +63,12 @@ class ServiceAlerts:
         alert.tier, alert.title, alert.message = tier, title, message
         if tier is not Tier.URGENT:
             return
+        own_repeat_s = repeat_s
         repeat_s = self._repeat_s() if repeat_s is None else repeat_s
         if alert.urgent_at is None or mono - alert.urgent_at >= repeat_s:
             alert.urgent_at = mono
-            self._post(AlertEvent(
-                wall, key, tier, "raised" if rises else "repeat", message))
+            again = "repeat" if own_repeat_s is None else "returned"  # see Dispatcher._is_stale
+            self._post(AlertEvent(wall, key, tier, "raised" if rises else again, message))
 
     def urgent_at(self, key: str) -> float | None:
         """Monotonic; when it was last sent as urgent. None if it was not or is not active."""
