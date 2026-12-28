@@ -34,12 +34,14 @@ class ServiceAlerts:
         self._active: dict[str, _Active] = {}
 
     def set(self, key: str, tier: Tier, title: str, message: str | None,
-            repeat_s: float | None = None, told: bool = False) -> None:
+            repeat_s: float | None = None, told: bool = False,
+            urgent_at: float | None = None) -> None:
         """A message raises the alert, also again if it becomes urgent, or repeats an urgent
         one once repeat_s has passed; None clears it. One that is urgent on and off is sent
         as such only once in that time. Without an event, the message still replaces the last
         one. repeat_s: instead of the common one. told: it was sent lately, before a restart, so
-        raising it now makes no event."""
+        raising it now makes no event. urgent_at: monotonic; when an earlier run last sent it
+        as urgent. That counts as if this one had."""
         mono, wall = self._mono(), self._wall()
         alert = self._active.get(key)
         if message is None:
@@ -48,8 +50,11 @@ class ServiceAlerts:
                 self._post(AlertEvent(wall, key, alert.tier, "cleared", f"Cleared: {alert.title}"))
             return
         if alert is None:
-            self._active[key] = _Active(tier, title, message, wall,
-                                        mono if tier is Tier.URGENT else None)
+            if tier is Tier.URGENT and not told and urgent_at is not None:
+                told = mono - urgent_at < (self._repeat_s() if repeat_s is None else repeat_s)
+            if tier is Tier.URGENT and (not told or urgent_at is None):
+                urgent_at = mono
+            self._active[key] = _Active(tier, title, message, wall, urgent_at)
             if not told:
                 self._post(AlertEvent(wall, key, tier, "raised", message))
             return
@@ -62,6 +67,11 @@ class ServiceAlerts:
             alert.urgent_at = mono
             self._post(AlertEvent(
                 wall, key, tier, "raised" if rises else "repeat", message))
+
+    def urgent_at(self, key: str) -> float | None:
+        """Monotonic; when it was last sent as urgent. None if it was not or is not active."""
+        alert = self._active.get(key)
+        return None if alert is None else alert.urgent_at
 
     def is_active(self, key: str) -> bool:
         return key in self._active

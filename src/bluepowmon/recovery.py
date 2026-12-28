@@ -81,15 +81,19 @@ def _pause(rounds: int) -> float:
     return ROUND_PAUSES_S[min(rounds, len(ROUND_PAUSES_S)) - 1]
 
 
-def _parsed(saved: str) -> tuple[int, int, int, int]:
-    """Of a snapshot: reboots, rounds, index, stepped. Raises if it makes no sense."""
+def _parsed(saved: str) -> dict[str, Any]:
+    """A snapshot. Raises if it makes no sense."""
     state = json.loads(saved)
     if type(state) is int:
-        state = {"reboots": state, "rounds": 0, "index": 0, "stepped": 0}
-    found = state["reboots"], state["rounds"], state["index"], state["stepped"]
-    if not all(type(n) is int and n >= 0 for n in found):
+        state = {"reboots": state, "rounds": 0, "index": 0, "stepped": 0, "count": 0,
+                 "urgent_at": None, "boot": None}
+    numbers = [state[key] for key in ("reboots", "rounds", "index", "stepped", "count")]
+    if state["urgent_at"] is not None:
+        numbers.append(state["urgent_at"])
+    if (not all(type(n) is int and n >= 0 for n in numbers)
+            or not isinstance(state["boot"], str | None)):
         raise ValueError("not the state of a recovery")
-    return found
+    return state
 
 
 class Recovery:
@@ -97,9 +101,10 @@ class Recovery:
     last good reading of any device, or since the start."""
 
     def __init__(self, command: bool, reboot: bool, saved: str | None = None,
-                 since_boot_s: float = 0.0) -> None:
+                 since_boot_s: float = 0.0, boot_id: str | None = None) -> None:
         """saved: the snapshot of an earlier run. This one, which begins since_boot_s after the
-        boot, goes on from there, unless the Pi has been restarted in between. But what was
+        boot with boot_id, goes on from there, unless the Pi has been restarted in between:
+        then only the number of reboots counts. But what was
         heard before is not known any more: a reboot that was next is left out, and one later
         in the round comes no sooner than in a first round."""
         # each step with its time in the round
@@ -108,15 +113,23 @@ class Recovery:
             self._steps.append((STEP_S, Step.COMMAND))
         if reboot:
             self._steps.append((2 * STEP_S, Step.REBOOT))
+        self._boot_id = boot_id
         self._start_over()
         self.unread = False  # what was saved makes no sense
-        self.reboots = rounds = index = stepped = 0  # see snapshot
+        self.reboots = 0  # see snapshot
+        state = {}
         if saved is not None:
             try:
-                self.reboots, rounds, index, stepped = _parsed(saved)
+                state = _parsed(saved)
+                self.reboots = state["reboots"]
             except (ValueError, TypeError, KeyError, RecursionError):
                 self.reboots, self.unread = 10, True  # there may have been many
-        if (rounds or index) and stepped <= since_boot_s:
+        # without an id the time since the boot has to do
+        if state and (state["rounds"] or state["index"]) and state["boot"] == boot_id and (
+                state["stepped"] <= since_boot_s):
+            rounds, index, stepped = state["rounds"], state["index"], state["stepped"]
+            self.restored, self.count = True, max(1, state["count"])
+            self.urgent_at = state["urgent_at"]
             self._rounds, self._index, self._began = rounds, index, FIRST_S
             self._stepped, self._stepped_boot = stepped - since_boot_s, stepped
             if index and self._steps[index:index + 1] != [(STEP_S, Step.COMMAND)]:
@@ -129,6 +142,10 @@ class Recovery:
         self._began = self._stepped = 0.0
         self._stepped_boot = 0.0  # the same as _stepped, in seconds since the boot
         self._due: float = FIRST_S
+        self.count = 0  # steps since the last good reading, also of earlier runs
+        self.restored = False  # there were some in an earlier run
+        # when the alert was last sent as urgent, in seconds since the boot; for the caller
+        self.urgent_at: float | None = None
 
     def due(self, silent_s: float) -> bool:
         return silent_s >= self._due
@@ -153,6 +170,7 @@ class Recovery:
                                                     REBOOT_UPTIME_MAX_S):
                 return None  # its turn comes again in the next round
             self.reboots += 1
+        self.count += 1
         return step
 
     def _end_round(self) -> None:
@@ -177,11 +195,15 @@ class Recovery:
 
     def snapshot(self) -> str:
         """The reboots without a good reading since; if there were steps, also the rounds that
-        have ended, the steps in the present one, and when the last was, in s since the boot."""
+        have ended, the steps in the present one and in all, when the last was, in s since the
+        boot, urgent_at, and the id of the boot."""
         if not self._rounds and not self._index:
             return str(self.reboots)
-        return json.dumps({"reboots": self.reboots, "rounds": self._rounds,
-                           "index": self._index, "stepped": int(self._stepped_boot)})
+        return json.dumps({
+            "reboots": self.reboots, "rounds": self._rounds, "index": self._index,
+            "stepped": int(self._stepped_boot), "count": self.count,
+            "urgent_at": None if self.urgent_at is None else int(self.urgent_at),
+            "boot": self._boot_id})
 
 
 async def run_command(
@@ -255,7 +277,7 @@ class Restarter:
         self._start_process = start_process
         self._started = rt.mono()  # counts from the boot
         self._recovery = Recovery(bool(cfg.recovery_command), bool(cfg.reboot_command), saved,
-                                  self._started)
+                                  self._started, rt.boot_id)
         # an earlier run rebooted the Pi, and there has been no reading since
         self._rebooted = self._recovery.reboots > 0 and not self._recovery.unread
         self.pausing = False  # the radio is closed, or about to be
@@ -391,10 +413,17 @@ class Restarter:
                 m.ask_afresh()
         if self._away:
             self._recovery.away()
-        if self._steps:
+        if self._to_show():
             self._show()
         if self._recovery.due(self._silent_s()) and self._suspicion() is not None:
             await self._restart()
+
+    def _to_show(self) -> bool:
+        """Whether there is an alert: from the first step on. After steps of an earlier run it
+        is there again as soon as this one knows that the silence goes on, and why."""
+        return (self._steps > 0 or self._service.alerts.is_active(ALERT_KEY)
+                or (self._recovery.restored and self._silent_s() >= FIRST_S
+                    and (self._away or self._suspicion() is not None)))
 
     def _came_back(self, answered: float) -> None:
         if not self._recovery.begun:
@@ -404,10 +433,13 @@ class Restarter:
             self._last["readings_back"] = True
             self._note(f"Readings are back {duration(answered - self._stepped_at)} after "
                        "the last step")
+        if self._service.alerts.is_active(ALERT_KEY):
             self._service.alerts.set(ALERT_KEY, Tier.WARNING, TITLE, None)
-        elif self._rebooted:  # the alert was raised by that run
+        elif self._rebooted or self._recovery.restored:  # the alert was raised by that run
+            urgent = self._rebooted or self._recovery.urgent_at is not None
             self._service.post(AlertEvent(
-                self._rt.wall(), ALERT_KEY, Tier.URGENT, "cleared", f"Cleared: {TITLE}"))
+                self._rt.wall(), ALERT_KEY, Tier.URGENT if urgent else Tier.WARNING, "cleared",
+                f"Cleared: {TITLE}"))
         self._recovery.good_reading()
         self._steps = 0
         self._rebooted = False
@@ -418,24 +450,34 @@ class Restarter:
         """Raise the alert, or bring it up to date."""
         tried = ", ".join(what if n == 1 else f"{what} ({n} times)"
                           for what, n in self._tried.items())
-        silent = duration(self._silent_s())
+        silent, before = duration(self._silent_s()), self._recovery.restored
+        if before:  # there has been no reading in this run
+            silent = f"more than {silent}"
+            tried += f"{', and ' if tried else ''}steps before the service was restarted"
         if self._away:
             self._service.alerts.set(
                 ALERT_KEY, Tier.WARNING, AWAY_TITLE,
                 f"No reading from any device for {silent}. They seem to be out of range or off: "
-                f"other Bluetooth devices are heard. Tried before: {tried}")
+                f"other Bluetooth devices are heard. Tried before: {tried}",
+                told=before, urgent_at=self._recovery.urgent_at)
             return
-        first = self._steps == 1 and not self._rebooted  # that run has told about it
+        # that run has told about it
+        first = self._recovery.count == 1 and not self._rebooted
         self._service.alerts.set(
             ALERT_KEY, Tier.WARNING if first else Tier.URGENT, TITLE,
             f"No device has {'answered' if self._heard_since() else 'been heard'} for {silent}. "
-            f"Tried: {tried}", repeat_s=ALERT_REPEAT_S)
+            f"Tried: {tried}", repeat_s=ALERT_REPEAT_S, told=before and first,
+            urgent_at=self._recovery.urgent_at)
+        sent_at = self._service.alerts.urgent_at(ALERT_KEY)
+        if sent_at != self._recovery.urgent_at:  # at most once in ALERT_REPEAT_S
+            self._recovery.urgent_at = sent_at
+            self._save()
 
     def _note(self, message: str) -> None:
         self._service.post(AlertEvent(self._rt.wall(), NOTE_KEY, Tier.INFO, "note", message))
 
     def _save(self, durable: bool = False) -> bool:
-        """Whether the number of reboots and the pause are in the database."""
+        """Whether the state of the recovery is in the database."""
         if self._service.database_error is not None or self._rt.store.in_memory:
             return False
         try:

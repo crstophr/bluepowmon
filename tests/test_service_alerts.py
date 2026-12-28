@@ -107,3 +107,29 @@ def test_a_level_that_goes_up_and_down_is_not_told_each_time(rig):
         rig.set("bad", Tier.URGENT)
     assert [(e.tier, e.kind) for e in rig.events] == [
         (Tier.WARNING, "raised"), (Tier.URGENT, "raised"), (Tier.URGENT, "raised")]
+
+
+@pytest.mark.parametrize(("ago", "sent"), [(3599, []), (3600, [("raised", "a")])])
+def test_what_an_earlier_run_sent_counts_for_the_repeat(rig, ago, sent):
+    rig.t = 5000.0
+    rig.alerts.set("k", Tier.URGENT, "the title", "a", urgent_at=5000.0 - ago)
+    assert rig.sent == sent and rig.alerts.is_active("k")
+    rig.t = 5001.0 if not sent else 5000.0 + 3600
+    rig.set("b")
+    assert rig.sent == [*sent, ("repeat", "b")]
+    assert rig.alerts.urgent_at("k") == rig.t
+
+
+def test_a_lowered_alert_keeps_the_time_of_an_earlier_run(rig):
+    rig.t = 5000.0
+    rig.alerts.set("k", Tier.WARNING, "the title", "a", told=True, urgent_at=4000.0)
+    rig.t = 7599.0
+    rig.set("b")
+    assert rig.sent == [] and rig.alerts.urgent_at("k") == 4000.0
+    rig.t = 7600.0
+    rig.set("c")
+    assert len(rig.sent) == 1
+
+
+def test_the_time_of_what_is_not_active(rig):
+    assert rig.alerts.urgent_at("k") is None

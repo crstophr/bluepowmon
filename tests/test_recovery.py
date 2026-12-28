@@ -1,5 +1,6 @@
 """When Bluetooth is restarted, and how. Nothing here has been tried with BlueZ."""
 import asyncio
+import json
 import sys
 
 import pytest
@@ -152,6 +153,15 @@ def test_the_pause_does_not_outlive_a_boot_of_the_pi():
     assert after.reboots == 1 and steps(after, HOUR, 30) == [(15, P), (30, C)]
 
 
+def test_a_boot_is_known_by_its_id_whatever_the_time_since():
+    r = Recovery(False, False, None, 0, "one")
+    steps(r, 10 * HOUR, boot_s=0)
+    same = Recovery(False, False, r.snapshot(), 11 * HOUR, "one")
+    other = Recovery(False, False, r.snapshot(), 11 * HOUR, "two")
+    assert same.restored and not same.due(900) and same.count == r.count > 1
+    assert not other.restored and other.due(900) and other.count == 0
+
+
 def test_a_reading_ends_the_pause_also_for_the_next_run():
     r = Recovery(False, False)
     steps(r, 10 * HOUR)
@@ -161,10 +171,20 @@ def test_a_reading_ends_the_pause_also_for_the_next_run():
     assert r.due(900) and not r.begun and r.snapshot() == "0"
 
 
+GOOD = {"reboots": 1, "rounds": 1, "index": 0, "stepped": 5, "count": 2, "urgent_at": 5,
+        "boot": None}
+
+
+def test_the_state_below_is_good_apart_from_what_is_changed():
+    r = Recovery(True, True, json.dumps(GOOD), UP)
+    assert (r.reboots, r.count, r.urgent_at, r.unread, r.restored) == (1, 2, 5, False, True)
+
+
 @pytest.mark.parametrize("saved", [
-    '{"reboots": 1}', "[1]", "true", "1.5",
-    '{"reboots": 1, "rounds": 1, "index": 0, "stepped": NaN}',
-    '{"reboots": 1, "rounds": -1, "index": 0, "stepped": 5}', "-1", "{", ""])
+    "[1]", "true", "1.5", "-1", "{", "", '{"reboots": 1}', *(
+        json.dumps({**GOOD, key: value}) for key, value in [
+            ("reboots", -1), ("rounds", "x"), ("index", 1.5), ("stepped", float("nan")),
+            ("count", None), ("urgent_at", "x"), ("urgent_at", -1), ("boot", 3)])])
 def test_a_state_that_makes_no_sense_counts_as_many_reboots_and_holds_nothing_up(saved):
     r = Recovery(True, True, saved, UP)
     assert r.reboots == 10 and r.next(900, UP) is P

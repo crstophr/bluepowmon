@@ -157,6 +157,7 @@ class Fleet:
         self.devices, self.drivers = [], {}
         self.adapter = NoAdapter()
         self.bluetooth = BluetoothConfig()
+        self.boot = "boot-1"
 
     def battery(self, name, script=None, control=STORAGE, address=None, seconds=5.0, **kw):
         return self._add("battery", SlowBattery, name, script or [bat()], address, seconds,
@@ -185,7 +186,7 @@ class Fleet:
             Dispatcher(self.store, [self.rec], wall=self.vt.wall, mono=self.vt.mono),
             mono=self.vt.mono, wall=self.vt.wall, sleep=self.vt.sleep,
             http=httpx.AsyncClient(transport=httpx.MockTransport(answer)),
-            adapter=self.adapter)
+            adapter=self.adapter, boot_id=lambda: self.boot)
         return self.svc
 
     async def run(self, seconds, shutdown=True):
@@ -1389,6 +1390,125 @@ async def test_restarts_of_the_service_do_not_make_the_steps_more_frequent(tmp_p
     at = fleet.vt.now - 1000
     await fleet.run(2400, shutdown=False)
     assert fleet.adapter.cycles[-1][0] - at < 1200
+    store.close()
+
+
+def told(fleet):
+    """(hours, tier, kind) of each message about it"""
+    return [(round((e.wall - WALL0 - 1000) / 3600, 1), e.tier, e.kind)
+            for e in fleet.rec.events if e.key == "bluetooth_recovery"]
+
+
+async def shown(fleet, seconds):
+    """The time in the next run at which the fault is on the page, with its tier."""
+    svc, stop, seen = fleet.build(), asyncio.Event(), []
+
+    async def body():
+        task, began = asyncio.create_task(svc.run(stop)), fleet.vt.now
+        for _ in range(seconds // 30):
+            await fleet.vt.sleep(30)
+            if not seen and (active := svc.alerts.active()):
+                seen.append((fleet.vt.now - began, active[0]["key"], active[0]["tier"]))
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body())
+    return seen
+
+
+@pytest.mark.parametrize("command", [False, True])
+async def test_a_restart_in_a_pause_does_not_hide_the_fault(tmp_path, command):
+    """It is there again as soon as it is certain, as urgent as it was, without a message."""
+    store = file_store(tmp_path)
+    fleet, devices = stuck_fleet(store, cured=False)
+    if command:
+        fleet.bluetooth = BluetoothConfig(recovery_command=("no such program",))
+    await fleet.run(9 * 3600, shutdown=False)
+    before = told(fleet)
+    assert [(t, k) for _, t, k in before] == [
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
+    [(at, key, tier)] = await shown(fleet, 15 * 3600)
+    assert 900 <= at <= 1000 and (key, tier) == ("bluetooth_recovery", "urgent")
+    assert told(fleet) == before  # the last message is less than a day old
+    [alert] = fleet.svc.alerts.active()
+    assert "for more than" in alert["message"]
+    assert "before the service was restarted" in alert["message"]
+    await shown(fleet, 3 * 3600)
+    [again] = told(fleet)[2:]
+    assert again[1] is Tier.URGENT and 24 <= again[0] - before[1][0] <= 25.5
+    change(devices, AWAY, away=False)
+    await fleet.run(300, shutdown=False)  # in a run that has not shown it yet
+    assert told(fleet)[-1][1:] == (Tier.URGENT, "cleared") and len(told(fleet)) == 4
+    await fleet.run(300, shutdown=False)
+    assert len(told(fleet)) == 4
+    store.close()
+
+
+async def test_after_one_step_the_next_one_is_the_second_also_in_the_next_run(tmp_path):
+    store = file_store(tmp_path)
+    fleet, _ = stuck_fleet(store, cured=False)
+    await fleet.run(1200, shutdown=False)
+    [(at, _, tier)] = await shown(fleet, 1800)
+    assert 900 <= at <= 1000 and tier == "warning" and len(told(fleet)) == 1
+    await fleet.run(3 * 3600, shutdown=False)
+    assert [(t, k) for _, t, k in told(fleet)] == [
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
+    store.close()
+
+
+async def test_many_restarts_give_one_urgent_message_a_day(tmp_path):
+    store = file_store(tmp_path)
+    fleet, _ = stuck_fleet(store, cured=False)
+    for _ in range(4 * DAY // (5 * 3600)):
+        await fleet.run(5 * 3600, shutdown=False)
+    urgent = [at for at, tier, _ in told(fleet) if tier is Tier.URGENT]
+    assert len(urgent) == 4 and min(
+        b - a for a, b in zip(urgent, urgent[1:], strict=False)) >= 23.9
+    store.close()
+
+
+async def test_a_restart_while_the_devices_are_away_shows_that_and_sends_nothing(tmp_path):
+    store = file_store(tmp_path)
+    fleet, devices = stuck_fleet(store, cured=False)
+    await fleet.run(2 * 3600, shutdown=False)
+    before = told(fleet)
+    change(devices, OUT_OF_REACH)
+    for _ in range(3):
+        [(at, _, tier)] = await shown(fleet, 30 * 3600)
+        assert 900 <= at <= 1000 and tier == "warning"
+        assert "out of range or off" in fleet.svc.alerts.active()[0]["message"]
+    assert told(fleet) == before
+    store.close()
+
+
+async def test_a_state_from_before_a_boot_does_not_count_later_in_that_boot(tmp_path):
+    """The Pi was off, all worked, and the service restarts when it has been up for longer than
+    it had been at the last step."""
+    store = file_store(tmp_path)
+    fleet, devices = stuck_fleet(store, cured=False)
+    await fleet.run(20 * 3600, shutdown=False)
+    began, up = len(fleet.adapter.cycles), fleet.vt.now
+    fleet.boot, fleet.vt.now = "boot-2", 1000.0
+    change(devices, AWAY, away=False)
+    await fleet.run(600, shutdown=False)
+    fleet.vt.now = up + 1800
+    change(devices, AWAY)
+    at = fleet.vt.now - 1000
+    await fleet.run(1200, shutdown=False)
+    assert 900 <= fleet.adapter.cycles[began][0] - at <= 1000
+    store.close()
+
+
+async def test_a_state_that_cannot_be_read_says_nothing_of_a_reboot(tmp_path):
+    store = file_store(tmp_path)
+    store.set_state("recovery", "nonsense")
+    fleet, devices = stuck_fleet(store, cured=False)
+    await fleet.run(1200, shutdown=False)
+    assert [(t, k) for _, t, k in told(fleet)] == [(Tier.WARNING, "raised")]
+    store.set_state("recovery", "nonsense")
+    change(devices, AWAY, away=False)
+    await fleet.run(300, shutdown=False)
+    assert len(told(fleet)) == 1 and store.get_state("recovery") == "0"
     store.close()
 
 
