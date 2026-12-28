@@ -62,6 +62,7 @@ from bluepowmon.notify import (
 )
 from bluepowmon.options import (
     CHARGING,
+    RESERVED_KEYS,
     apply_device,
     apply_service,
     device_settings,
@@ -227,7 +228,13 @@ class Service:
         # what that left, while this run has not had the database; see Kept.base
         self._carried: Kept | None = None
         self._kept_unread = False  # see kept_options_unread
-        self.mode_unsure: set[str] = set()  # see kept_options_unread and _show_changed_back
+        # see kept_options_unread, _show_changed_back and options_lost
+        self.mode_unsure: set[str] = set()
+        # --- see options_lost
+        self._all_lost = False  # the saved options, or
+        self.modes_lost: set[str] = set()  # the saved mode of these batteries
+        self._lost_untold = False
+        self._lost_at = 0.0  # monotonic
         # the modes in force that came from an old file, until the saved ones apply
         self._outdated_modes: dict[str, str] = {}
         self._changed_back: dict[str, tuple[str, str]] = {}  # (from, to) of these batteries
@@ -303,6 +310,7 @@ class Service:
             self.database_unavailable(database_error)
         if self._options_unread:
             self._post_options_unread()
+        self._tell_lost(self._changed)
 
     @property
     def batteries(self) -> list[BatteryMonitor]:
@@ -385,23 +393,71 @@ class Service:
 
     def _read_options(self) -> dict[str, Any]:
         """Raises only if the database does. In a text that is no table there is
-        nothing to lose."""
-        text = self._store.get_state(OPTIONS_KEY) or "{}"
+        nothing more to lose, but the owner is told, see options_lost."""
+        text, why = self._store.get_state(OPTIONS_KEY), "expected a table"
+        if text is None:
+            # removing the last one leaves an empty table, so there must be one if any was ever
+            # set. While the database is away, saved_options_due tells it
+            if self.database_error is None and any(
+                    key in RESERVED_KEYS and (target, key) not in self._changed
+                    for target, key in self._store.applied_changes()):
+                log.warning("the saved options have gone")
+                self._all_lost = self._lost_untold = True
+            return {}
         try:
             saved = json.loads(text)
+            if isinstance(saved, dict):
+                return saved
         except Exception as exc:
-            log.warning("saved options ignored, cannot be read: %r", exc)
-            return {}
-        if not isinstance(saved, dict):
-            log.warning("saved options ignored: expected a table")
-            return {}
-        return saved
+            why = repr(exc)
+        log.warning("saved options ignored, they make no sense: %s", why)
+        self._all_lost = self._lost_untold = True
+        return {}
 
-    @staticmethod
-    def _usable(device: Device, driver: Driver, saved: object) -> dict[str, Value]:
+    def _tell_lost(self, changed: Collection[tuple[str, str]] = ()) -> None:
+        """If what has just been read was damaged or gone. changed: the options that were set
+        since then."""
+        if not self._lost_untold:
+            return
+        self._lost_untold, self._lost_at = False, self._mono()
+        if self._all_lost:
+            self.modes_lost |= {b.name for b in self.batteries if _controllable(b.driver)
+                                 and (b.name, "mode") not in changed}
+        self.mode_unsure |= self.modes_lost
+        if (text := self.options_lost) is not None:
+            self.post(AlertEvent(wall=self._wall(), key="options_unread", tier=Tier.WARNING,
+                                 kind="note", message=text))
+
+    @property
+    def options_lost(self) -> str | None:
+        """What the owner must know if the saved options, or the mode of a battery in them, are
+        damaged or gone. That stays until the mode of each such battery is set, also to the one
+        in force, or this run ends. Without a battery that has a mode only the latter ends it."""
+        if names := self.modes_lost & self.mode_unsure:
+            return (f"The saved mode of {', '.join(sorted(names))} is damaged or gone, so that of "
+                    "the config file applies. Set the mode, also if it is right, and check the "
+                    "other options")
+        if self._all_lost and not any(_controllable(b.driver) for b in self.batteries):
+            return ("The saved options are damaged or gone, so those of the config file apply: "
+                    "check them. This stays until the service is restarted")
+        return None
+
+    @property
+    def options_lost_s(self) -> float:
+        """For how long, if there are any."""
+        return self._mono() - self._lost_at
+
+    def _mode_lost(self, name: str) -> None:
+        self.modes_lost.add(name)
+        self._lost_untold = True
+
+    def _usable(self, device: Device, driver: Driver, saved: object) -> dict[str, Value]:
         """The saved overrides of a device that hold on the present config file."""
         options = valid_overrides(device, saved, _controllable(driver),
                                   alert_defaults=driver.alert_defaults)
+        if _controllable(driver) and saved is not None and "mode" not in options and (
+                not isinstance(saved, dict) or "mode" in saved):
+            self._mode_lost(device.name)
         if CHARGING in options and not device.control.allow_writes:
             log.warning("%s: saved option %s ignored: allow_writes is false",
                         device.name, CHARGING)
@@ -438,6 +494,7 @@ class Service:
         self._store.set_state(OPTIONS_KEY, json.dumps(self._with_unused(
             unused, {} if options is None else {target: options})), durable=True)
         self._unused_options, self._options_unread = unused, False
+        self._tell_lost(self._changed)
 
     def _with_unused(self, unused: Mapping[str, Any],
                      new: Mapping[str, Mapping[str, Value]] | None = None) -> dict[str, Any]:
@@ -822,12 +879,13 @@ class Service:
         saved = self._load_options()
         if self._options_unread:
             return
-        self.saved_options_due = False
+        self.saved_options_due, changed = False, set(self._changed)
         try:
             self._apply_saved_options(saved)
         except Exception:
             log.exception("the saved options could not be applied")
             self._note_unread()  # so that _save_options keeps them
+        self._tell_lost(changed)
         before, self._outdated_modes = self._outdated_modes, {}
         for name, old in before.items():
             if (new := self.devices[name].mode.value) != old:
@@ -839,6 +897,10 @@ class Service:
         for target in (SERVICE, *self.devices):
             found = saved.pop(target, None)
             present = self._options if target == SERVICE else self.devices[target].options
+            if not (found is None or isinstance(found, dict) or target == SERVICE
+                    or (target, "mode") in self._changed) and _controllable(
+                        self.devices[target].driver):
+                self._mode_lost(target)
             # those changed first: valid_overrides drops the later of two that contradict
             # each other. Others can only be from an old file, see carried_is_outdated
             found = {**{k: v for k, v in present.items() if (target, k) in self._changed},

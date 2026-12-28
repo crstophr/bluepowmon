@@ -2193,6 +2193,34 @@ def unsure(rig):
     return [name for name, d in rig.api.status()["devices"].items() if d.get("mode_unsure")]
 
 
+async def test_a_saved_mode_that_is_damaged_is_a_fault_until_it_is_set(rig):
+    rig.store.set_state("options", json.dumps(
+        {"house": {"mode": "x", "low_soc": 41}, "second": {"mode": "travel"}}))
+    rig.build()
+    pass_time(rig, 300)
+    assert fault(rig, "options_unread") == {
+        "key": "options_unread", "tier": "warning", "since": "2027-01-15T08:00:00Z",
+        "message": "The saved mode of house is damaged or gone, so that of the config file "
+                   "applies. Set the mode, also if it is right, and check the other options"}
+    assert unsure(rig) == ["house"] and rig.svc.devices["house"].control.low_soc == 41
+    await rig.change("house", "low_soc", 42)
+    assert faults(rig) == ["options_unread"]
+    await rig.change("house", "mode", "storage")
+    assert faults(rig) == [] and unsure(rig) == []
+
+
+async def test_all_saved_options_lost_is_a_fault_until_each_mode_is_set(rig):
+    await rig.change("second", "mode", "travel")
+    rig.store.put({"options": None})
+    rig.build()
+    pass_time(rig, 300)
+    assert "mode of house, second is" in fault(rig, "options_unread")["message"]
+    await rig.change("second", "mode", "travel")
+    assert "mode of house is" in fault(rig, "options_unread")["message"]
+    await rig.change("house", "mode", None)  # that of the config file is to apply
+    assert faults(rig) == [] and saved_options(rig) == {"second": {"mode": "travel"}}
+
+
 async def test_the_mode_in_force_can_be_confirmed_after_unread_options(rig, monkeypatch):
     unread_options(rig, monkeypatch, {"house": {"mode": "travel"}})
     assert faults(rig) == ["options_unread"] and unsure(rig) == ["house", "second"]

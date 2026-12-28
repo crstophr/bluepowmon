@@ -207,11 +207,13 @@ The service never writes to your config file. A changed option is stored in the 
 This decides which `mode` applies:
 
 - The mode last set on the web page or through MCP.
-- The mode in the config file, if none was set or the override was removed, if the database is new or cannot be opened, or if the saved options cannot be read.
+- The mode in the config file, if none was set or the override was removed, if the database is new or cannot be opened, or if the saved options cannot be read, are damaged or have gone.
 
 If the mode is not known, the service charges as in travel mode.
 
 If the saved options cannot be read when the service starts, the config file applies and you get a warning (`options_unread`), which is also a [fault of the service](#faults-of-the-service). They are not lost. The first option you change after that is saved together with them, and they apply again after the next restart. If they still cannot be read at that moment, the change is refused. Until each of them is in force, you can also set an option to the value that it has already, or remove an override that is not in force: that is then saved and applies. The warning ends without a restart when each saved option that was not in force has been set or removed.
+
+If they can be read but make no sense, or have gone from a database in which options were set before, the config file applies in their place, and you get the same warning and fault. It names the batteries whose saved mode is lost. Set the mode of each, also if it is right: that ends the fault, and so does a restart after another option was changed. Check the other options too: only a lost mode is told by name. Without a battery that has a mode only a restart ends it.
 
 If the database cannot be opened at all, the config file applies too, and you get the urgent alert `database_unavailable`. `get_status` then says so under `database`. You can still change options: the change is kept in memory and in a small file beside the database, so a restart does not lose it. If that file cannot be written either, the proposal says so, and you get the warning `state_not_kept`: the change may not survive a restart. If the next start cannot read the file, you get the warning `kept_options_unread`, and the options are those saved before; it ends when the mode of each battery is set, which then also works for the mode in force, or with a restart. Changing another option does not end it, and without a battery that has a mode only a restart does. When the database is back, the saved options apply again without a restart, except those changed meanwhile, which are saved. See [What is recorded](../README.md#what-is-recorded).
 
@@ -243,7 +245,7 @@ If you edit the config file so that an override no longer fits, the service igno
 | `summaries_failing` | The hourly summaries of the devices named cannot be made. Why is in `summaries_failing` of the device. Until that works its old readings are not removed, whatever `keep_days` says |
 | `database_replacing` | The database is damaged and is being replaced, so what is recorded is only in memory. If that fails or takes more than an hour, the alert `database_unavailable` takes the place of this |
 | `database_repaired` | In the last 7 days the database was replaced by a backup, also by `bluepowmon restore`, or by an empty one. Readings may be missing |
-| `options_unread` | The saved options could not be read, so the mode and options in force may not be the saved ones. It ends when they have been read, when each saved option that is not in force has been set, also to the value in force, or removed, or after a restart that can read them |
+| `options_unread` | The saved options could not be read, so the mode and options in force may not be the saved ones. It ends when they have been read, when each saved option that is not in force has been set, also to the value in force, or removed, or after a restart that can read them. Or the saved mode is damaged or gone: then it ends when the mode of each battery that the message names has been set, also to the one in force |
 | `status_incomplete` | A part of the status could not be made. The message says what it is about, and it is null or empty below. A device whose state could not be made is missing from `devices` |
 
 The other fields of `service`:

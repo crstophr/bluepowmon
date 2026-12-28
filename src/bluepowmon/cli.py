@@ -361,6 +361,8 @@ async def _run(cfg: Config) -> int:
             source = "saved option" if "mode" in saved.get(d.name, {}) else "config file"
             if service.saved_options_due or service.options_unread_s is not None:
                 source += ", the saved mode could not be read"
+            elif d.name in service.modes_lost:
+                source += ", the saved mode is damaged or gone"
             elif d.name in service.mode_unsure:  # the file beside the database
                 source += ", a later change of the mode could not be read"
             log.info("battery %s (%s): mode %s (%s), allow_writes %s", d.name,

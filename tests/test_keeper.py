@@ -311,6 +311,28 @@ async def test_a_change_after_the_return_wins_over_options_read_later(system, mo
     assert s.bat.mode.value == "storage" and s.bat.control.low_soc == 45
 
 
+@pytest.mark.parametrize("text", ["{", '{"battery": 7}', '{"battery": {"mode": "x"}}', None])
+async def test_lost_options_in_the_file_are_told_when_it_is_back(system, text):
+    s = system(FakeBattery([bat(55)]), state={} if text is None else {"options": text})
+    with contextlib.closing(Store(s.prepared)) as store:
+        store.add_change(1.0, "battery", "mode", "storage", "travel", "applied", "")
+    await s.back()
+    await s.polls()
+    assert s.events("options_unread") == ["note"] and s.svc.mode_unsure == {"battery"}
+
+
+@pytest.mark.parametrize("text", ["{", '{"battery": 7}', '{"battery": {"mode": "x"}}', None])
+async def test_a_mode_set_meanwhile_is_not_lost_with_the_options_in_the_file(system, text):
+    s = system(FakeBattery([bat(55)]), state={} if text is None else {"options": text})
+    s.svc.set_option("battery", "mode", "storage")
+    s.store.add_change(1.0, "battery", "mode", "travel", "storage", "applied", "")
+    await s.back()
+    await s.polls()
+    assert s.svc.mode_unsure == set() and s.svc.options_lost is None
+    assert s.events("options_unread") == []
+    assert json.loads(s.saved("options")) == {"battery": {"mode": "storage"}}
+
+
 async def test_saved_options_that_cannot_be_applied_are_kept(system, monkeypatch):
     options = {"battery": {"mode": "storage"}, "gone": {"low_soc": 1}}
     s = system(FakeBattery([bat(55)]), state={"options": options})

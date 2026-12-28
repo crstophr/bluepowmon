@@ -205,7 +205,9 @@ def service_status(
     def options_unread() -> dict[str, Any] | None:
         unread = service.options_unread_s
         if unread is None:
-            return None
+            lost = service.options_lost
+            return None if lost is None else _fault(
+                "options_unread", Tier.WARNING, lost, ago(service.options_lost_s))
         waiting = service.waiting_options()
         names = "; ".join(f"{target}: {', '.join(k for t, k in waiting if t == target)}"
                           for target in dict.fromkeys(t for t, _ in waiting))

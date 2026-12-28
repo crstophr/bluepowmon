@@ -1108,6 +1108,18 @@ def test_attach_keeps_the_object_and_closes_the_old_connection(tmp_path):
         memory.close()
 
 
+def test_the_options_that_were_ever_changed(tmp_path):
+    store = Store(str(tmp_path / "x.db"))
+    try:
+        assert store.applied_changes() == set()
+        for n, (key, result) in enumerate(
+                (("mode", "applied"), ("mode", "applied"), ("k", "confirmed"))):
+            store.add_change(float(n), "house", key, "1", "2", result, "")
+        assert store.applied_changes() == {("house", "mode")}
+    finally:
+        store.close()
+
+
 def test_a_change_takes_the_place_of_the_same_one(tmp_path):
     memory, file = Store(":memory:"), Store(str(tmp_path / "x.db"))
     try:

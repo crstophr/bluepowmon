@@ -705,6 +705,11 @@ class Store:
         ).fetchall()
         return [dict(zip(_CHANGE_NAMES, row, strict=True)) for row in rows]
 
+    def applied_changes(self) -> set[tuple[str, str]]:
+        """(target, key) of all options that were ever set or removed on request."""
+        return set(self._db.execute(
+            "SELECT DISTINCT target, key FROM changes WHERE result = 'applied'"))
+
     def events(
         self, since: float, limit: int = 100, device: str | None = None
     ) -> list[dict[str, object]]:

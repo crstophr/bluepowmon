@@ -933,14 +933,55 @@ async def test_a_change_that_is_not_saved_leaves_the_options_unread(clock, store
         "mode": "travel", "low_soc": 40, "high_soc": 70}
 
 
-@pytest.mark.parametrize("text", ["{", "[]"])
-async def test_saved_options_that_are_no_table_count_as_read(clock, store, text):
+@pytest.mark.parametrize("text", ["", "{", "[]", '{"battery": 7}',
+                                  '{"battery": {"mode": "trovel"}}', '{"battery": {"mode": []}}'])
+async def test_a_saved_mode_that_makes_no_sense_is_told_and_can_be_set(clock, store, text):
     store.set_state("options", text)
     rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
     await rig.polls(1)
-    assert options_unread(rig) == []
+    [note] = options_unread(rig)
+    assert (note.tier, note.kind) == (Tier.WARNING, "note")
+    assert note.message == (
+        "The saved mode of battery is damaged or gone, so that of the config file applies. Set "
+        "the mode, also if it is right, and check the other options")
+    assert rig.svc.mode_may_differ("battery")
     rig.svc.set_option("battery", "mode", "travel")
     assert json.loads(store.get_state("options")) == {"battery": {"mode": "travel"}}
+    assert not rig.svc.mode_may_differ("battery") and rig.svc.options_lost is None
+    again = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    await again.polls(1)
+    assert options_unread(again) == []
+
+
+@pytest.mark.parametrize(("changes", "told"), [
+    ([], False), ([("battery", "charge_voltage_limit", "confirmed")], False),
+    ([("battery", "mode", "applied")], True), ([("service", "poll_interval_s", "applied")], True)])
+async def test_options_that_have_gone_are_told_if_any_were_ever_set(clock, store, changes, told):
+    for target, key, result in changes:
+        store.add_change(1.0, target, key, "a", "b", result, "")
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    await rig.polls(1)
+    assert len(options_unread(rig)) == told == rig.svc.mode_may_differ("battery")
+
+
+async def test_options_that_were_all_removed_have_not_gone(clock, store):
+    store.add_change(1.0, "battery", "mode", "storage", "travel", "applied", "")
+    store.set_state("options", "{}")
+    rig = Rig(clock, store, config(), FakeBattery([bat(55)]))
+    await rig.polls(1)
+    assert options_unread(rig) == [] and not rig.svc.mode_may_differ("battery")
+
+
+async def test_lost_options_without_a_battery_that_has_a_mode(clock, store):
+    store.set_state("options", "{")
+    b = FakeBattery([bat(55)])
+    b.controls_charge = False
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    [note] = options_unread(rig)
+    assert note.message == ("The saved options are damaged or gone, so those of the config file "
+                            "apply: check them. This stays until the service is restarted")
+    assert rig.svc.options_lost == note.message and rig.svc.mode_unsure == set()
 
 
 async def test_active_alert_survives_restart(clock, store):
