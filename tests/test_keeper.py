@@ -580,7 +580,7 @@ async def test_a_file_replaced_before_the_exchange_failed_is_marked(system, monk
 
 async def test_a_good_controller_state_in_the_file_is_not_unknown(system):
     s = system(FakeBattery([bat(45, on=False, temp=20.0)], limit_failures=NEVER),
-               state={"controller": CONTROLLER})
+               state={"controller": CONTROLLER, "limits": {"trip_c": 0.0, "recover_c": 2.0}})
     await s.polls()
     await s.back()
     assert s.saved("cold_seen") is None

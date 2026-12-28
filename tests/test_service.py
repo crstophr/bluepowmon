@@ -3035,6 +3035,42 @@ async def test_old_limits_are_read_again_before_on(clock, store):
     assert b.writes == [True]
 
 
+@pytest.mark.parametrize("restart", [False, True])
+async def test_a_latch_that_ended_by_old_limits_holds_until_the_new_recover_value(
+        clock, store, restart):
+    b = FakeBattery([bat(55, on=False, temp=t) for t in (2.0, 4.9, 5.0)],
+                    limits=ColdLimits(5.0, 5.0))
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert not rig.bat.controller.cold_latched
+    if restart:
+        await rig.svc.shutdown()  # saves that it has ended
+        assert json.loads(store.get_state("controller"))["cold_latched"] == "0"
+        b = FakeBattery([bat(45, on=False)])
+        rig = Rig(clock, store, config(), b)
+    b._limits = ColdLimits(0.0, 8.0)
+    b._script._items[:] = [bat(45, on=False, temp=t) for t in (5.0, 7.9, 8.0)]
+    clock.advance(7200)
+    await rig.polls(2)
+    assert b.writes == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
+async def test_a_cold_latch_saved_without_the_limits_is_not_known_to_have_ended(clock, store):
+    """As an older version left it: which limits ended it, nobody knows."""
+    store.set_state("controller", json.dumps({"cold_latched": "0"}))
+    b = FakeBattery([bat(45, on=False, temp=t) for t in (3.0, 7.9, 8.0)],
+                    limits=ColdLimits(0.0, 8.0))
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(2)
+    assert b.writes == []
+    clock.advance(60)
+    await rig.svc.poll_once()
+    assert b.writes == [True]
+
+
 async def test_old_limits_that_have_not_changed_let_on_go_out(clock, store):
     rig, b = await waiting_to_charge(clock, store, 5.0)
     await rig.svc.poll_once()

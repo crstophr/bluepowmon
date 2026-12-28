@@ -102,13 +102,16 @@ class ChargeController:
     def set_limits(self, limits: ColdLimits) -> None:
         """Use new cold limits, just read from the battery, from the next step. The cold
         latch clears only by the normal rule (temperature reaching the recover value).
-        If the limits have changed, a cell that was below the new trip since the last
-        read counts as cold: nobody knows when they changed. Ends doubt_limits and
+        If the limits have changed, nobody knows when. So a cell that was below the new
+        trip since the last read counts as cold, and a latch that was set at any time since
+        then is set again: it ended by a recover value that may have been the old one. The
+        next reading at or above the new one clears it. Ends doubt_limits and
         refuse_limits: the send attempts start afresh, but a command that step() has
         given and that is not confirmed yet still counts as the first of them."""
-        if limits != self._limits and self._coldest < limits.trip_c:
+        if limits != self._limits and (self._was_latched or self._coldest < limits.trip_c):
             self._cold_latched = True
         self._limits = limits
+        self._was_latched = self._cold_latched
         self._coldest = math.inf
         self._refused = False
         if self._doubted:
@@ -168,6 +171,9 @@ class ChargeController:
         self._refused = False  # see refuse_limits
         # lowest cell temperature since the limits were read
         self._coldest = -math.inf if limits_saved else math.inf
+        # the cold latch was set at some time since then. Not persisted: with saved limits
+        # _coldest does the same, and without any the caller calls note_cold(-inf)
+        self._was_latched = False
         # persisted across restarts (see snapshot)
         self._storage_on: bool | None = None  # band memory: last wanted state in storage
         self._cold_latched = False
@@ -322,7 +328,8 @@ class ChargeController:
         self._coldest = min(self._coldest, t)
         if t < self._limits.trip_c:
             self._cold_latched = True
-        elif t >= self._limits.recover_c:
+        self._was_latched = self._was_latched or self._cold_latched
+        if t >= self._limits.recover_c:
             self._cold_latched = False
 
     def _update_guard(self, mono: float, r: BatteryReading, events: list[str]) -> bool:

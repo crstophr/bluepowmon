@@ -1238,6 +1238,7 @@ class BatteryMonitor(DeviceMonitor):
         if wrong is not None:
             # whether they have changed, and a cell was cold by them, is not known
             self._warn_limits_unusable(wrong)
+        if saved is None:  # also if there were none: by which ones a latch ended is not known
             self.controller.note_cold(-math.inf)
         self.controller.set_limits(limits)
         self.limits, self.limits_refused = limits, None

@@ -1904,6 +1904,59 @@ def test_unchanged_limits_do_not_make_a_recovered_cell_cold():
     assert c.may_send_on(reading(temp=1.0), 5.0, certain=True)
 
 
+@pytest.mark.parametrize(("limits", "temps", "new"), [
+    # latched by the first reading; the last one reaches the recover value of ``limits``
+    (ColdLimits(5.0, 5.0), (2.0, 4.9, 5.0), ColdLimits(0.0, 8.0)),
+    (ColdLimits(0.0, 2.0), (-1.0, 1.9, 2.0, 3.8), ColdLimits(0.0, 5.0))])
+def test_a_latch_that_ended_by_old_limits_holds_by_the_new_ones(limits, temps, new):
+    c = ChargeController(ControlConfig(), limits)
+    for t, temp in enumerate(temps):
+        d = step(c, t * 60, T, reading(charge_on=False, temp=temp))
+    assert d.command is Command.CHARGE_ON
+    c.set_limits(new)
+    assert not c.may_send_on(reading(temp=temps[-1]), 5.0, certain=True)
+    assert not c.may_send_on(reading(temp=new.recover_c - 0.1), 5.0, certain=True)
+    assert c.may_send_on(reading(temp=new.recover_c), 5.0, certain=True)
+
+
+def test_an_unknown_cold_state_that_ended_by_old_limits_holds_by_the_new_ones():
+    c = ctl()
+    c.note_cold(-float("inf"))
+    c.set_limits(LIMITS)  # as at a start with a new database
+    for t, temp in enumerate((0.0, 3.8)):
+        d = step(c, t * 60, T, reading(charge_on=False, temp=temp))
+    assert d.command is Command.CHARGE_ON
+    c.set_limits(ColdLimits(0.0, 5.0))
+    assert not c.may_send_on(reading(temp=3.8), 5.0, certain=True)
+
+
+def test_a_reading_at_the_new_recover_value_ends_the_latch_at_once():
+    c = ctl()
+    for t, temp in enumerate((-1.0, 9.0)):
+        step(c, t * 60, T, reading(charge_on=False, temp=temp))
+    c.set_limits(ColdLimits(0.0, 8.0))
+    assert c.cold_latched
+    assert c.may_send_on(reading(temp=9.0), 5.0, certain=True)
+
+
+def test_a_latch_that_ended_before_the_last_read_does_not_come_back():
+    c = ctl()
+    for t, temp in enumerate((-1.0, 3.0)):
+        step(c, t * 60, T, reading(temp=temp))
+    c.set_limits(LIMITS)  # the battery had them when the latch had ended
+    c.set_limits(ColdLimits(0.0, 8.0))
+    assert c.may_send_on(reading(temp=3.0), 5.0, certain=True)
+
+
+@pytest.mark.parametrize("latched", ["0", "1"])
+def test_a_latch_that_ended_before_a_restart_holds_by_new_limits(latched):
+    c = ChargeController(ControlConfig(), LIMITS, {"cold_latched": latched}, limits_saved=True)
+    step(c, 0, T, reading(charge_on=False, temp=3.0))
+    c.set_limits(ColdLimits(0.0, 5.0))
+    assert not c.may_send_on(reading(temp=3.0), 5.0, certain=True)
+    assert c.may_send_on(reading(temp=5.0), 5.0, certain=True)
+
+
 def test_limits_accepted_while_a_command_waits_count_that_command():
     c = ctl(write_attempts=1)
     c.doubt_limits()
