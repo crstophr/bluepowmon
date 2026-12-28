@@ -1,7 +1,7 @@
 """What can be asked of the Wi-Fi service: a request dict in, an answer dict out.
 
-Ticks and changes never run at the same time. No answer and no log line holds a
-password.
+Ticks and changes, but for keep, never run at the same time. No answer and no log line
+holds a password.
 """
 from __future__ import annotations
 
@@ -153,15 +153,21 @@ class Handler:
         if op not in _READS and not (local_root or self._config().allow_changes):
             raise _Refused("refused", _SWITCHED_OFF)
         try:
+            if op == "keep":  # may come during a tick, and others could hold it up with scans
+                self._not_joining()
+                return await action(request)
             return await self._alone(lambda: action(request))
         finally:
             if op not in _READS:
                 self._outdated = True
 
-    async def _alone(self, action: Callable[[], Awaitable[dict]]) -> dict:
-        """Runs action with no tick beside it; Busy rather than wait for a join."""
+    def _not_joining(self) -> None:
         if self._fallback.state()["phase"] == "joining":
             raise Busy(_BUSY)
+
+    async def _alone(self, action: Callable[[], Awaitable[dict]]) -> dict:
+        """Runs action with no tick beside it; Busy rather than wait for a join."""
+        self._not_joining()
         try:
             async with asyncio.timeout(WAIT_S):
                 await self._lock.acquire()
@@ -234,15 +240,13 @@ class Handler:
         ssid, password = _ssid(request), _password(request)
         join = _field(request, "join", bool)
         log.info("request add %r", ssid)
+        if join:
+            self._fallback.check_free()  # before anything is written
         # one that is in range would be joined at once, without a trial
         in_range = ssid in self._signals
         uuid = await self._nm.add(ssid, password, not join and not in_range)
         if join:
-            try:
-                self._fallback.request_join(uuid, trial=True)
-            except Busy:
-                await self._nm.remove(uuid)  # busy means that nothing was done
-                raise
+            self._fallback.request_join(uuid, trial=True)
         elif in_range:
             return {"uuid": uuid, "joining": False, "in_range": True}
         return {"uuid": uuid, "joining": join}
@@ -298,6 +302,8 @@ class Handler:
             except ValueError as error:
                 raise _invalid(str(error)) from None
         log.info("request hotspot %r", name if name is not None else "")
+        if password is None and self._overrides.holds("hotspot_name", name):
+            return {"unchanged": True}
         # first, so that Busy leaves all as it was; no tick runs it before this ends
         if self._fallback.state()["phase"] == "hotspot":
             self._fallback.request_hotspot_restart()
@@ -312,6 +318,8 @@ class Handler:
         if "value" not in request:
             raise _invalid("value: missing")
         try:
+            if self._overrides.holds(key, request["value"]):
+                return {"unchanged": True}
             self._overrides.set(key, request["value"])
         except ValueError as error:
             raise _invalid(str(error)) from None

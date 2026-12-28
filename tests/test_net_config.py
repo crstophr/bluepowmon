@@ -168,6 +168,16 @@ def test_set_keeps_the_other_options_and_leaves_no_temp_file(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["o.json"]
 
 
+def test_a_value_that_is_saved_already_is_not_written_again(tmp_path, monkeypatch):
+    o = Overrides(tmp_path / "o.json")
+    assert not o.holds("mode", "auto")  # the default, but the config file can say another
+    o.set("mode", "auto")
+    assert o.holds("mode", "auto") and not o.holds("mode", "off")
+    monkeypatch.setattr("bluepowmon.net.config.write_json", None)
+    o.set("mode", "auto")
+    assert Overrides(tmp_path / "o.json").holds("mode", "auto")
+
+
 def test_a_refused_or_unwritten_value_changes_nothing(tmp_path, monkeypatch):
     path = tmp_path / "o.json"
     o = Overrides(path)

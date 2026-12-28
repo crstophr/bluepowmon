@@ -289,6 +289,7 @@ async def test_add_and_join_while_a_join_is_waiting_is_busy_and_adds_nothing(rig
     await rig.ok("join", uuid=first)
     refused(await rig.ask("add", ssid="Camp", password="", join=True), "busy")
     assert list(rig.nm.saved) == [first]
+    assert "add" not in [call[0] for call in rig.nm.calls]  # not even for a moment
 
 
 @pytest.mark.parametrize("autoconnect, kept, trial", [
@@ -488,6 +489,45 @@ async def test_a_change_waits_for_a_short_tick_but_not_for_ever(rig, monkeypatch
     refused(await rig.ask("set_option", key="mode", value="auto"), "busy")
     release.set()
     await tick
+
+
+async def test_a_value_that_is_there_already_is_said_and_not_written(rig, tmp_path):
+    path = tmp_path / "options.json"
+    assert await rig.ask("set_option", key="check_every_s", value=60) == {"ok": True}
+    path.unlink()
+    assert await rig.ask("set_option", key="check_every_s", value=60) == {
+        "ok": True, "unchanged": True}
+    assert not path.exists()
+    refused(await rig.ask("set_option", key="check_every_s", value=60.0), "invalid")
+
+
+async def test_the_name_that_the_hotspot_has_already_does_not_restart_it(rig):
+    assert await rig.ask("hotspot", name="Camper") == {"ok": True}
+    await rig.run(100)
+    assert rig.phase == "hotspot"
+    rig.nm.calls.clear()
+    assert await rig.ask("hotspot", name="Camper") == {"ok": True, "unchanged": True}
+    await rig.run(TICK_S)
+    assert not [call for call in rig.nm.calls if call[0] == "hotspot_down"]
+    assert await rig.ask("hotspot", name="Camper", password=PASSWORD) == {"ok": True}
+    assert rig.nm.hotspot_password == PASSWORD
+
+
+async def test_keep_waits_for_no_scan(rig):
+    """Others can keep the service scanning, and a keep that is refused cuts the owner off."""
+    rig.nm.visible["Camp"] = 60
+    await rig.ok("add", ssid="Camp", password="", join=True)
+    await rig.run(2 * TICK_S)
+    assert rig.phase == "trial"
+    started, release = held(rig, "scan")
+    scan = asyncio.create_task(rig.ask("scan"))
+    await started.wait()
+    async with asyncio.timeout(1):
+        await rig.ok("keep", via_wifi=True)
+    release.set()
+    await scan
+    await rig.run(400)
+    assert rig.phase == "joined"
 
 
 async def test_a_tick_waits_for_the_request_under_way(rig):

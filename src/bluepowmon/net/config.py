@@ -148,7 +148,13 @@ class Overrides:
     def apply(self, cfg: WifiConfig) -> WifiConfig:
         return replace(cfg, **self._values)
 
+    def holds(self, key: str, value: object) -> bool:
+        """Whether that is saved already. ValueError if the value will not do."""
+        return check_option(key, value) == self._values.get(key)
+
     def set(self, key: str, value: object) -> None:
-        values = {**self._values, key: check_option(key, value)}
+        if self.holds(key, value):
+            return  # each write wears the card
+        values = {**self._values, key: value}
         write_json(self._path, values)
         self._values = values

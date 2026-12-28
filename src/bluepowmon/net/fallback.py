@@ -163,9 +163,13 @@ class Fallback:
     def request_hotspot_restart(self) -> None:
         self._ask("", False)
 
-    def _ask(self, uuid: str, trial: bool) -> None:
+    def check_free(self) -> None:
+        """Busy if a join or hotspot restart could not be requested now."""
         if self._request or self._moving:
             raise Busy("another join or hotspot restart is under way")
+
+    def _ask(self, uuid: str, trial: bool) -> None:
+        self.check_free()
         self._request = _Request(uuid, trial, self._clock() + REQUEST_DELAY_S)
 
     def keep(self) -> bool:
