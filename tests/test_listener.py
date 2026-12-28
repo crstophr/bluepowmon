@@ -83,6 +83,17 @@ async def test_guard_refusal_names_the_setting(header):
     assert "server.allowed_hosts" in response.text
 
 
+@pytest.mark.parametrize(("site", "status"), [
+    (b"cross-site", 403), (b"Cross-Site", 403), (b"same-site", 200), (b"same-origin", 200),
+    (b"none", 200)])
+@pytest.mark.parametrize("path", ["/api/devices/a/settings", "/mcp"])
+async def test_a_request_from_a_page_of_another_site_is_refused(path, site, status):
+    """A GET has no Origin, but could make the service talk to a device."""
+    sent = [(b"sec-fetch-site", site)]
+    assert await ask_path(path, token="", headers=sent) == status
+    assert await ask_path("/", token="", headers=sent) == 200  # a link to the page works
+
+
 async def test_guard_listed_host():
     headers = [("Host", "power.example.com"), ("Origin", "https://power.example.com")]
     assert (await ask(headers=headers, allowed=["power.example.com"])).status_code == 200

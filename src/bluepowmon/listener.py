@@ -122,7 +122,8 @@ async def _refuse(send: Any, status: int, text: str) -> None:
 class Guard:
     """ASGI wrapper that answers unwanted requests itself: 403 host, 401 token, 413 size.
 
-    Host, Origin and size are checked for every path, the token for /mcp and /api.
+    Host, Origin and size are checked for every path, the token for /mcp and /api, and
+    there also that the request is not from a page of another site.
     """
 
     def __init__(self, app: Any, token: str, allowed_hosts: Collection[str]) -> None:
@@ -169,6 +170,11 @@ class Guard:
         if len(origins) > 1 or not all(
                 _origin_allowed(o.decode("latin-1"), self._allowed_hosts) for o in origins):
             return 403, "Origin not allowed; the owner can add it to server.allowed_hosts\n"
+        # Some requests of a page of another site have no Origin. Where the browser says so
+        # (over plain http it does only for this computer itself), they are refused.
+        if (any(site.strip().lower() == b"cross-site" for site in values(b"sec-fetch-site"))
+                and _needs_token(scope["path"])):
+            return 403, "Requests from other sites are not allowed\n"
         if self._token and _needs_token(scope["path"]):
             sent = values(b"authorization")
             scheme, _, token = sent[0].partition(b" ") if len(sent) == 1 else (b"", b"", b"")
