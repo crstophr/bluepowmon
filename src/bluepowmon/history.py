@@ -20,6 +20,7 @@ from bluepowmon.store import HOUR_S, hour_of, intact_from
 # Of the time that is not summarised yet, at most so much is read, the newest; a year would
 # take a small Pi a minute. Points of less than an hour cover less than this in any case
 RAW_MAX_S = 31 * 86400
+OLDEST_S = 10 * 366 * 86400  # a reading older than this has its time from a wrong clock
 _KINDS = ("battery", "charger")  # each is also the name of its detail table
 
 
@@ -77,13 +78,17 @@ def _bucket(ts: str) -> str:
     return f"MAX(0, MIN(:last, CAST(({ts} - :start) / :bucket AS INTEGER)))"
 
 
-def _readings_sql(kind: str, fields: Sequence[Field], declared: Mapping[str, Field]) -> str:
+def _readings_sql(kind: str, fields: Sequence[Field], declared: Mapping[str, Field],
+                  only_numbers: bool) -> str:
     """Bucket, number of readings, and a _Part for each field. ``kind``, ``fields`` and
-    ``declared`` are interpolated: they must have been checked."""
-    raw = totals = picked = ""
+    ``declared`` are interpolated: they must have been checked. only_numbers: what is not one
+    is no value, as in the summaries. That takes a quarter longer."""
+    raw = numbers = totals = picked = ""
     for i, field in enumerate(fields):
         value = value_sql(field, declared)
-        raw += f", {value} AS v{i}"
+        raw += f", {value} AS r{i}"
+        numbers += (f", CASE WHEN typeof(r{i}) IN ('integer', 'real') THEN r{i} END AS v{i}"
+                    if only_numbers else f", r{i} AS v{i}")
         if field.stepped:
             totals += f", MAX(CASE WHEN v{i} IS NOT NULL THEN ts END) AS w{i}"
             picked += (f", w{i}, (SELECT {value} FROM {kind} "
@@ -97,11 +102,11 @@ def _readings_sql(kind: str, fields: Sequence[Field], declared: Mapping[str, Fie
         f"SELECT b, n{picked} FROM (SELECT {_bucket('ts')} AS b, COUNT(*) AS n{totals} "
         # LIMIT -1 stops SQLite flattening this, which would parse the JSON
         # once for each use of a value
-        f"FROM (SELECT ts{raw} FROM {kind} "
+        f"FROM (SELECT ts{numbers} FROM (SELECT ts{raw} FROM {kind} "
         "WHERE device = :device AND ts BETWEEN :raw_from AND :end "
         f"UNION ALL SELECT ts{raw} FROM ({_REDO} AND {_OVERLAPPING}) AS redo CROSS JOIN {kind} "
         "WHERE device = :device AND ts >= MAX(redo.hour, :start) AND ts < redo.hour + 3600 "
-        "AND ts <= :end LIMIT -1) GROUP BY b) AS g"
+        "AND ts <= :end LIMIT -1)) GROUP BY b) AS g"
     )
 
 
@@ -140,7 +145,11 @@ def _points(db: sqlite3.Connection, kind: str, fields: Sequence[Field],
     many fields side by side costs the square of their number."""
     counts: dict[int, int] = {}
     parts: list[dict[int, _Part]] = [{} for _ in fields]
-    for b, n, *values in db.execute(_readings_sql(kind, fields, declared), params):
+    rows = db.execute(_readings_sql(kind, fields, declared, False), params).fetchall()
+    # to SQLite a text is more than any number, so if there is one it is a highest value
+    if any(isinstance(value, str | bytes) for row in rows for value in row):
+        rows = db.execute(_readings_sql(kind, fields, declared, True), params).fetchall()
+    for b, n, *values in rows:
         counts[b] = n
         for i, found in enumerate(parts):
             found[b] = tuple(values[4 * i:4 * i + 4])
@@ -163,12 +172,16 @@ def _points(db: sqlite3.Connection, kind: str, fields: Sequence[Field],
 
 
 def _truncated_before(db: sqlite3.Connection, device: str, kind: str, fields: Sequence[Field],
-                      start: float) -> float | None:
-    oldest = db.execute(f"SELECT MIN(ts) FROM {kind} WHERE device = ?", (device,)).fetchone()[0]
+                      start: float, end: float) -> float | None:
+    since = end - OLDEST_S
+    oldest = db.execute(f"SELECT MIN(ts) FROM {kind} WHERE device = ? AND ts >= ?",
+                        (device, since)).fetchone()[0]
     if oldest is None or start >= oldest:
         return None
-    older = "SELECT 1 FROM hourly WHERE device = ? AND field = ? AND hour < ? LIMIT 1"
-    if all(db.execute(older, (device, f.key, hour_of(oldest))).fetchone() for f in fields):
+    older = ("SELECT 1 FROM hourly WHERE device = ? AND field = ? AND hour >= ? AND hour < ? "
+             "LIMIT 1")
+    if all(db.execute(older, (device, f.key, since, hour_of(oldest))).fetchone()
+           for f in fields):
         return None
     return oldest
 
@@ -191,7 +204,8 @@ def query_history(
     before there were any of all fields lack most of them and some statistics (None).
 
     If a field has no summary from before the oldest reading and the range starts before
-    that, ``truncated_before`` is the time of that reading, else None. ``not_summarised``
+    that, ``truncated_before`` is the time of that reading, else None; readings and summaries
+    from more than OLDEST_S before ``end`` do not count there. ``not_summarised``
     is None, or the time ("from", "to") that is left out until the Keeper has got there: its
     readings have no summaries yet and are too many to read (see RAW_MAX_S), or are gone.
 
@@ -220,7 +234,7 @@ def query_history(
             "device": device, "start": start, "end": end, "bucket": bucket_s,
             "last": max_points - 1, "split": split, "redo_from": redo_from,
             "raw_from": raw_from})
-        truncated = _truncated_before(db, device, kind, wanted, start)
+        truncated = _truncated_before(db, device, kind, wanted, start, end)
     return {"device": device, "start": start, "end": end, "bucket_s": bucket_s, "points": points,
             "truncated_before": truncated,
             "not_summarised": left_out and dict(zip(("from", "to"), left_out, strict=True))}

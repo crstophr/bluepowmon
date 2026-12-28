@@ -103,11 +103,11 @@ You do not need to know these to use the server.
 |---|---|
 | Less than an hour, for example 24 hours or 7 days with 200 points | Every reading |
 | An hour or more, for example 30 days or a year with 200 points | The [hourly summaries](../README.md#what-is-recorded), and the readings of the hours that are not summarised yet, so the newest are there. An hour counts as a whole for the point in which it begins |
-| Any length, from before the oldest reading that is left (`keep_days`) | The hourly summaries, so there is at most one point an hour |
+| Any length, from before the oldest reading that is left or the time up to which readings have been removed (`keep_days`) | The hourly summaries, so there is at most one point an hour. A reading that a wrong clock has dated before that is not used by itself |
 
 The lowest and highest are those of the readings in both cases. Summaries made by a version that did not keep them of every value lack most values, and some averages are null. `n` is the number of readings, about.
 
-If more than 31 days of the range have no summaries yet, for example in the hours after an update, only the last 31 days of the range are read from the readings. Older data of which only the summaries of `keep_days` are left appears a few minutes after the update. `not_summarised` then says which time is left out (`from`, `to`); otherwise it is null. Readings in that time can still be had by asking for a range of 31 days or less, with `end_hours_ago`. If `summaries_failing` in `get_status` is not null for the device, the summaries cannot be made at present, so waiting alone may not help.
+If more than 31 days of the range have no summaries yet, for example in the hours after an update, only the last 31 days of the range are read from the readings. Older data of which only the summaries of `keep_days` are left appears a few minutes after the update. `not_summarised` then says which time is left out (`from`, `to`); otherwise it is null. Readings in that time that have not been removed can still be had by asking for a range of 31 days or less, with `end_hours_ago`. If `summaries_failing` in `get_status` is not null for the device, the summaries cannot be made at present, so waiting alone may not help.
 
 ## Device settings
 

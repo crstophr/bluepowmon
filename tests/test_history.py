@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import random
 import sqlite3
@@ -399,6 +400,33 @@ def test_truncated_before(db):
     # a summary of the hour of the oldest reading is not an older one
     summarise(s, path, "battery", "battery", oldest, oldest + HOUR)
     assert truncated(["mos_temp_c"], T0) == oldest
+
+
+def test_a_reading_from_1970_does_not_hide_where_the_data_begins(tmp_path):
+    path, now = str(tmp_path / "x.db"), 20_000 * DAY
+    with contextlib.closing(Store(path)) as s:
+        s.add_battery("battery", bat(5.0))
+        summarise(s, path, "battery", "battery", 0, HOUR)
+        s.add_battery("battery", bat(now - 2 * DAY))
+        got = ask(path, "battery", "battery", ["soc"], now - 30 * DAY, now)
+    assert got["truncated_before"] == now - 2 * DAY
+
+
+def test_a_text_in_a_point_with_summaries_is_left_out(db):
+    path, s = db
+    fields = [field("soc", "column", "soc"), field("state", "column", "soc", stepped=True)]
+    for hour, soc in ((0, 40), (1, 60), (2, "?"), (3, 80), (3.5, "?")):
+        s.add_battery("battery", bat(T0 + hour * HOUR, soc=soc))
+    summarise(s, path, "battery", "battery", T0, T0 + 2 * HOUR, fields)
+
+    def points(end, count):
+        return query_history(path, "battery", "battery", fields, fields, T0, T0 + end, count)[
+            "points"]
+
+    [point] = points(DAY, 1)
+    assert point["soc"] == {"avg": 60, "min": 40, "max": 80}
+    assert point["state"] == {"avg": 80, "min": 40, "max": 80} and point["n"] == 5
+    assert "soc" not in points(4 * HOUR, 8)[2]  # also without summaries
 
 
 def test_demo_data_fills_every_declared_field(tmp_path):

@@ -34,7 +34,7 @@ from bluepowmon.drivers import (
     field_values,
 )
 from bluepowmon.estimate import estimate
-from bluepowmon.history import query_history
+from bluepowmon.history import OLDEST_S, query_history
 from bluepowmon.monitor import (
     OP_SETTLE_S,
     BatteryMonitor,
@@ -64,7 +64,7 @@ MAX_CHANGES = 10  # applied within CHANGES_S, all targets together; each one is 
 CHANGES_S = 600
 YOUNG_S = 10  # what was read from a device less than this ago is not read again on request
 READING_MAX_AGE_S = 180  # an older reading does not count as the present state
-MAX_HOURS = 10 * 366 * 24
+MAX_HOURS = OLDEST_S // 3600
 MAX_ROWS = 500
 MAX_ARGUMENT = 100  # characters in a text from the client; longer ones are refused
 MAX_FIELDS = 50
