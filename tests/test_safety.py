@@ -301,7 +301,7 @@ def run_until_it_opens(folder, away, battery, during=None):
         away.undo()
 
     away.setattr(service.Service, "run", once)
-    away.setattr(cli, "build_drivers", lambda cfg: {
+    away.setattr(cli, "build_drivers", lambda cfg, *_: {
         "battery": battery, "charger": FakeCharger([chg()])})
     assert cli.main(["run", "--config", write_config(folder)]) == 0
 
@@ -756,7 +756,7 @@ def run_two(folder, monkeypatch, batteries, returns=None, how=None, replaced=Fal
             returns.undo()
 
     with monkeypatch.context() as patch:
-        patch.setattr(cli, "build_drivers", lambda cfg: batteries)
+        patch.setattr(cli, "build_drivers", lambda cfg, *_: batteries)
         patch.setattr(service.Service, "run", run)
         assert cli.main(["run", "--config", str(path)]) == 0
 

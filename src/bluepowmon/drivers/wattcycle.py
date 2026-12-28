@@ -513,7 +513,9 @@ class WattcycleBattery(BatteryDriver):
         client = self._client_factory(target)
         client.frame_head = _FRAME_HEAD
         try:
+            started = time.monotonic()
             await client.connect()
+            log.debug("%s: connected in %.1f s", self.name, time.monotonic() - started)
             return await work(client)
         except DriverError:
             raise

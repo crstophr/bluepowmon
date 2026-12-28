@@ -47,6 +47,10 @@ class DriverError(Exception):
     """A device read or write failed; no usable data was produced."""
 
 
+class DeviceNotFound(DriverError):
+    """The device was not heard, so no connection was tried."""
+
+
 class WriteRejected(DriverError):
     """The device received a write and refused it (as opposed to not getting it)."""
 
@@ -261,6 +265,8 @@ class Driver(ABC):
     """
 
     config_type: ClassVar[type[DeviceConfig]] = DeviceConfig
+    # what the device is called, for the driver's own log lines; set by its monitor
+    name: str = ""
     # settings whose change raises an INFO note (keys of read_settings)
     watched_settings: ClassVar[frozenset[int]] = frozenset()
     # alert thresholds that suit this device better than alerts.DEFAULT_THRESHOLDS;

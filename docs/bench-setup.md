@@ -96,7 +96,7 @@ sudo systemctl enable --now bluepowmon
 journalctl -u bluepowmon -f
 ```
 
-The unit is `Type=notify` with a watchdog (`WatchdogSec=510`). The service reports ready once every device has been polled, and pings the watchdog every 30 s while polling works. `TimeoutStartSec=390` and `TimeoutStopSec=600` limit starting and stopping; the service asks for more time while it is making progress. The timings are checked in `tests/test_deploy.py`.
+The unit is `Type=notify` with a watchdog (`WatchdogSec=510`). The service reports ready once every device has been polled, and pings the watchdog every 30 s while polling works. A device that does not answer, and so is asked less often, does not stop the pings. `TimeoutStartSec=390` and `TimeoutStopSec=600` limit starting and stopping; the service asks for more time while it is making progress. The timings are checked in `tests/test_deploy.py`.
 
 ## 8. Hardware watchdog
 
@@ -113,6 +113,7 @@ and reboot (or run `sudo systemctl daemon-reexec`). Confirm with `systemctl show
 Open items, not yet done:
 
 - Sandboxing and BlueZ. The unit sets `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` and `NoNewPrivileges=yes`. Confirm that the service still reaches BlueZ over D-Bus and completes a poll under these settings. If it does not, remove only the `ProtectSystem=strict` line (the least likely to be needed for safety), reload, and record here why.
+- Connections left over. While the service is connected to a device, kill it (`sudo systemctl kill -s KILL bluepowmon`), check with `bluetoothctl devices Connected` whether the device is still connected, and confirm that the service finds it again after its restart. Its journal says `connections left over that were ended` if it had to end one. This uses D-Bus calls that have been tested with a simulated bus only.
 - Current sign. The battery driver multiplies the library's current by `CURRENT_SIGN` (1). Confirm that charging current reads positive and discharge negative, by watching a snapshot while a charger runs and while a load is on. If the sign is reversed, change the constant and its tests.
 - Charger live fields. The charge current, alternator, solar, charging state and fault fields of the charger are unverified (see `docs/protocols.md`). Check them with the charger connected to a source.
 - Dry run. Run the service with `allow_writes = false` for a day and read the journal for the commands it says it would send.

@@ -31,7 +31,7 @@ Chargers use the group `bluepowmon.charger_drivers`. A built-in name cannot be r
 
 Rules for both:
 
-- Find the device with `await find(address)`, never with a scan of your own: BlueZ allows one scan at a time, and other devices may be using it.
+- Find the device with `await find(address)`, never with a scan of your own: BlueZ allows one scan at a time, and other devices may be using it. Let the `DeviceNotFound` that it raises pass (it is a `DriverError`): the service then ends a connection that was left over from a crash.
 - Raise `DriverError` when anything goes wrong, and nothing else. Check length and checksum before using a reply. No reading is better than a wrong one.
 - There is one driver object per device, and its calls never overlap, apart from the cleanup of a cancelled one. Drivers of different devices do run at the same time, so keep state on the object, not in the module or class.
 - One call has 45 seconds at most, including finding the device. After that it is cancelled and the next call may start while its cleanup still runs. A cancelled call must stop and never send anything later, so no `asyncio.shield` and no threads that carry on.

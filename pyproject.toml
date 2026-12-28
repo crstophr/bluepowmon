@@ -16,6 +16,8 @@ dependencies = [
     "starlette>=1.11,<2",
     # imported directly; listener.py subclasses its H11Protocol, which is not documented API
     "uvicorn>=0.58,<0.59",
+    # drivers/wattcycle.py: _Client.connect is a copy of the library's own with a time limit.
+    # Compare it with the library when this pin moves.
     "wattcycle_ble @ git+https://github.com/qume/wattcycle_ble@624428dab56bf7f927581eb56a866e36333592f7",
 ]
 

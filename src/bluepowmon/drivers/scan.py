@@ -14,7 +14,7 @@ from typing import Any
 
 from bleak import BleakScanner
 
-from bluepowmon.drivers import DriverError, normal_address
+from bluepowmon.drivers import DeviceNotFound, normal_address
 
 log = logging.getLogger(__name__)
 
@@ -38,15 +38,22 @@ class SharedScanner:
         self._waiting: dict[asyncio.Future, str] = {}
         self._scanner: Any = None
         self._switching = asyncio.Lock()  # held only while starting or stopping
+        # told the address of whatever else is heard; no scan is started for this
+        self.on_heard: Callable[[str], None] | None = None
 
     def _on_seen(self, device: Any, _advert: Any) -> None:
         address = normal_address(device.address)
         for waiter, wanted in self._waiting.items():
             if wanted == address and not waiter.done():
                 waiter.set_result(device)
+        if self.on_heard is not None and address not in self._waiting.values():
+            try:
+                self.on_heard(address)
+            except Exception:
+                log.exception("a device was heard, but that could not be passed on")
 
     async def find(self, address: str) -> Any:
-        """The device, as soon as it is heard. DriverError if it is not."""
+        """The device, as soon as it is heard. DeviceNotFound if it is not."""
         waiter = asyncio.get_running_loop().create_future()
         self._waiting[waiter] = normal_address(address)
         try:
@@ -54,7 +61,7 @@ class SharedScanner:
                 await self._start()
                 return await waiter
         except TimeoutError:
-            raise DriverError(f"device not found in {self._timeout:g} s") from None
+            raise DeviceNotFound(f"device not found in {self._timeout:g} s") from None
         finally:
             del self._waiting[waiter]
             await self._stop_if_unused()

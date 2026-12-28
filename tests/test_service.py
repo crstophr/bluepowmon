@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import itertools
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from test_renogy import held_charger
 
 from bluepowmon import backup, cli, delivery, keeper, monitor
 from bluepowmon import store as store_module
@@ -22,7 +24,7 @@ from bluepowmon.config import (
     NotifyConfig,
 )
 from bluepowmon.controller import ColdLimits
-from bluepowmon.drivers import DriverError, WriteRejected
+from bluepowmon.drivers import DeviceNotFound, DriverError, WriteRejected
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.drivers.renogy import RenogyConfig
 from bluepowmon.notify import Dispatcher
@@ -459,6 +461,180 @@ async def test_charger_reading_is_stored(clock, store):
               charger=FakeCharger([chg()]))
     await rig.polls(1)
     assert store.latest_charger("charger") is not None
+
+
+# --- asked less often --------------------------------------------------------
+
+AWAY = DeviceNotFound("device not found in 20 s")
+
+
+async def gaps(rig, name, polls):
+    """Run the loop of a device for so many polls; the times between them."""
+    m, stop, asked = rig.svc.devices[name], asyncio.Event(), []
+    read = m.driver.read
+
+    async def counted():
+        asked.append(rig.clock.mono_t)
+        if len(asked) == polls:
+            stop.set()
+        return await read()
+
+    m.driver.read = counted
+    await m.loop(stop)
+    return [b - a for a, b in itertools.pairwise(asked)]
+
+
+async def test_a_silent_charger_is_asked_less_often(clock, store):
+    rig = Rig(clock, store, config(charger=True), FakeBattery([bat()]),
+              charger=FakeCharger([AWAY]))
+    assert await gaps(rig, "charger", 11) == [
+        60, 60, 60, 60, 120, 240, 480, 900, 900, 900]
+    assert max(rig.sleeps) <= 60 and min(rig.sleeps) >= 60  # looks at its alerts meanwhile
+
+
+async def test_a_long_interval_is_not_made_shorter_and_years_do_no_harm(clock, store):
+    rig = Rig(clock, store, config(charger=True), FakeBattery([bat()]),
+              charger=FakeCharger([AWAY]))
+    m = rig.svc.devices["charger"]
+    m.failures = 10**7
+    assert m.interval_s == monitor.BACKOFF_MAX_S == 900
+    m._rt.poll = replace(m._rt.poll, interval_s=5)
+    assert m.interval_s == 900
+    m.failures = monitor.BACKOFF_AFTER
+    assert m.interval_s == 10
+
+
+async def test_a_reading_ends_the_back_off(clock, store):
+    rig = Rig(clock, store, config(charger=True), FakeBattery([bat()]),
+              charger=FakeCharger([*[AWAY] * 7, chg(), AWAY]))
+    assert await gaps(rig, "charger", 14) == [
+        60, 60, 60, 60, 120, 240, 480, 60, 60, 60, 60, 60, 120]
+
+
+async def test_a_battery_that_charges_is_asked_less_often_too(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([bat(on=True), AWAY]))
+    assert await gaps(rig, "battery", 9) == [60, 60, 60, 60, 60, 120, 240, 480]
+
+
+async def test_a_battery_with_charging_off_is_asked_as_often_as_ever(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([bat(on=False), AWAY]))
+    assert await gaps(rig, "battery", 12) == [60] * 11
+
+
+async def test_a_battery_that_has_not_been_read_is_asked_as_often_as_ever(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([AWAY]))
+    assert await gaps(rig, "battery", 12) == [60] * 11
+
+
+async def test_a_battery_is_asked_as_often_as_ever_until_a_command_is_seen(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([bat(61), AWAY]))
+    assert await gaps(rig, "battery", 12) == [15] * 11
+    assert rig.battery.writes == [False]
+
+
+async def test_status_says_that_a_device_is_asked_less_often_and_why(clock, store):
+    rig = Rig(clock, store, config(charger=True), FakeBattery([bat()]),
+              charger=FakeCharger([*[AWAY] * 6, DriverError("cell voltage 1.2 V refused"), chg()]))
+    m, seen = rig.svc.devices["charger"], []
+
+    async def sleep(s):
+        seen.append(rig.svc.snapshot()["charger"])
+        await rig.fake_sleep(s)
+
+    m._rt.sleep = sleep
+    first = rig.svc.snapshot()["charger"]
+    keys = ("failures", "interval_s", "asked_less_for_s", "next_poll_s", "last_error")
+    assert [first[k] for k in keys] == [0, 60, None, None, None]
+    await gaps(rig, "charger", 8)
+    after = [tuple(s[k] for k in keys) for s in seen]
+    text = "device not found in 20 s"
+    assert after[0] == (1, 60, None, 60, text)
+    assert after[4:6] == [(5, 120, 0, 120, text), (5, 120, 60, 60, text)]
+    assert after[6] == (6, 240, 120, 240, text)
+    assert after[10] == (7, 480, 360, 480, "cell voltage 1.2 V refused")
+    last = rig.svc.snapshot()["charger"]
+    assert [last[k] for k in keys] == [0, 60, None, None, None]
+
+
+async def test_a_held_connection_works_as_before_after_a_back_off(clock, store):
+    charger, stubs = held_charger()
+    calls, order = [], []
+
+    async def find(address):
+        calls.append(address)
+        if len(calls) <= 7 or len(calls) == 9:
+            raise AWAY
+        return address
+
+    charger._find = find
+    cfg = config(charger=True)
+    rig = Rig(clock, store, cfg, FakeBattery([bat()]), charger=charger, adapter=Releases(order))
+    assert await gaps(rig, "charger", 10) == [60, 60, 60, 60, 120, 240, 480, 60, 60]
+    assert len(calls) == 8 and len(stubs) == 1 and stubs[0].connects == 1  # one for three reads
+    assert len(order) == 7  # none while the connection is held
+    stubs[0].is_connected = False  # lost
+    m = rig.svc.devices["charger"]
+    await m.poll()
+    assert m.failures == 1 and len(order) == 8
+    await m.poll()
+    assert m.failures == 0 and len(stubs) == 2 and stubs[1].is_connected
+
+
+async def test_settings_are_not_read_from_a_device_that_gave_no_reading(clock, store):
+    b, c = FakeBattery([AWAY, bat()]), FakeCharger([AWAY, chg()])
+    rig = Rig(clock, store, config(charger=True), b, charger=c)
+    await rig.polls(1)
+    assert b.settings_reads == c.settings_reads == 0
+    await rig.polls(1)
+    assert b.settings_reads == c.settings_reads == 1
+
+
+class Releases:
+    """An adapter that notes what it is asked to release, and when."""
+
+    def __init__(self, order, fails=False):
+        self.order, self.fails = order, fails
+
+    async def release(self, addresses):
+        self.order.append(sorted(addresses))
+        if self.fails:
+            raise RuntimeError("boom")
+        return []
+
+
+async def test_a_device_that_is_not_found_is_released(clock, store):
+    order = []
+    b = FakeBattery([AWAY, DriverError("no reply"), bat(), AWAY])
+    rig = Rig(clock, store, config(), b, adapter=Releases(order))
+    await rig.polls(1)
+    assert order == [["AA:BB:CC:DD:EE:01"]]
+    await rig.polls(2)
+    assert len(order) == 1
+    await rig.polls(1)
+    assert len(order) == 2
+
+
+async def test_a_fault_in_the_release_does_not_matter(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([AWAY]), adapter=Releases([], fails=True))
+    await rig.polls(4)
+    assert rig.raised("internal_error") == [] and rig.bat.failures == 4
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_connections_left_over_are_released_before_the_first_poll(clock, store, fails):
+    order, stop = [], asyncio.Event()
+
+    class Battery(FakeBattery):
+        async def read(self):
+            order.append("read")
+            stop.set()
+            return await super().read()
+
+    rig = Rig(clock, store, config(charger=True), Battery([bat()]), charger=FakeCharger([chg()]),
+              adapter=Releases(order, fails))
+    await rig.svc.run(stop)
+    await rig.svc.shutdown()
+    assert order[:2] == [["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"], "read"]
 
 
 # --- notifications -----------------------------------------------------------
@@ -898,7 +1074,7 @@ def write_config(tmp_path, extra=""):
 def test_cli_snapshot_is_read_only(tmp_path, monkeypatch, capsys):
     b = FakeBattery([bat(61)])
     c = FakeCharger([chg()])
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": b, "charger": c})
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {"battery": b, "charger": c})
     assert cli.main(["snapshot", "--config", write_config(tmp_path)]) == 0
     assert b.writes == [] and b.limit_reads == 0
     assert b.reads == 1 and c.reads == 1
@@ -910,7 +1086,7 @@ def test_cli_snapshot_is_read_only(tmp_path, monkeypatch, capsys):
 def test_cli_snapshot_read_failure_exits_1(tmp_path, monkeypatch):
     b = FakeBattery([DriverError("away")])
     drivers = {"battery": b, "charger": FakeCharger([chg()])}
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: drivers)
     assert cli.main(["snapshot", "--config", write_config(tmp_path)]) == 1
 
 
@@ -922,14 +1098,14 @@ def test_config_error_exits_78(tmp_path, capsys):
 
 
 def test_unknown_alert_key_exits_78(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {"battery": FakeBattery([bat()])})
     path = write_config(tmp_path, "[alerts]\nno_such_alert = 3.0\n")
     assert cli.main(["run", "--config", path]) == 78
     assert "no_such_alert" in capsys.readouterr().err
 
 
 def test_battery_disabled_exits_78(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {"battery": FakeBattery([bat()])})
     path = tmp_path / "config.toml"
     path.write_text(
         f'db_path = "{(tmp_path / "x.db").as_posix()}"\n'
@@ -943,7 +1119,7 @@ def test_battery_disabled_exits_78(tmp_path, monkeypatch, capsys):
 def test_the_service_runs_without_its_database(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     b = FakeBattery([bat(61, on=False, temp=1.0)])  # between trip and recover
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {
         "battery": b, "charger": FakeCharger([chg()])})
     monkeypatch.setattr(cli, "DATABASE_RETRY_S", 0)
     tries, open_store, seen = [], cli.open_store, []
@@ -978,7 +1154,7 @@ def test_the_service_runs_without_its_database(tmp_path, monkeypatch, caplog):
 
 def run_once(tmp_path, monkeypatch, battery, during=None):
     """`bluepowmon run` with one poll in place of the loops."""
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {
         "battery": battery, "charger": FakeCharger([chg()])})
 
     async def once(self, stop):
@@ -996,7 +1172,7 @@ GARBAGE = b"not a database\n" * 200
 
 def run_until_replaced(tmp_path, monkeypatch, battery, polls=1):
     """`bluepowmon run` until the database is back in its place, then some polls."""
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {
         "battery": battery, "charger": FakeCharger([chg()])})
     seen = []
 
@@ -1070,7 +1246,7 @@ def test_a_damaged_database_is_not_forgotten_before_there_is_a_controller(
         run_until_replaced(tmp_path, monkeypatch, away)
         assert away.writes == []
     else:
-        monkeypatch.setattr(cli, "build_drivers", lambda cfg: {"battery": FakeBattery([bat()])})
+        monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {"battery": FakeBattery([bat()])})
         path = write_config(tmp_path, "[alerts]\nno_such_alert = 3.0\n")
         assert cli.main(["run", "--config", path]) == 78
     assert run_once(tmp_path, monkeypatch, between()) == []
@@ -1121,7 +1297,7 @@ def test_a_replacement_that_fails_leaves_no_file_without_the_cold_mark(
         cold = between()
         with monkeypatch.context() as patch:
             fail_at(patch, step, sqlite3.OperationalError("database or disk is full"), db)
-            patch.setattr(cli, "build_drivers", lambda cfg, cold=cold: {
+            patch.setattr(cli, "build_drivers", lambda cfg, *_, cold=cold: {
                 "battery": cold, "charger": FakeCharger([chg()])})
             patch.setattr(Service, "run", once)
             assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
@@ -1176,7 +1352,7 @@ def test_a_process_that_ends_during_the_replacement_loses_no_cold_state(
                     await asyncio.sleep(0.001)
 
         first = between()
-        patch.setattr(cli, "build_drivers", lambda cfg: {
+        patch.setattr(cli, "build_drivers", lambda cfg, *_: {
             "battery": first, "charger": FakeCharger([chg()])})
         patch.setattr(Service, "run", once)
         assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
@@ -1224,7 +1400,7 @@ def test_the_file_has_the_cold_latch_as_soon_as_the_cold_mark_has_gone(tmp_path,
     with monkeypatch.context() as patch:
         patch.setattr(backup, "restore", restore)
         patch.setattr(Store, "add_rows_of", add_rows_of)
-        patch.setattr(cli, "build_drivers", lambda cfg: {
+        patch.setattr(cli, "build_drivers", lambda cfg, *_: {
             "battery": between(), "charger": FakeCharger([chg()])})
         patch.setattr(Service, "run", once)
         assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
@@ -1244,7 +1420,7 @@ def test_a_repair_that_the_power_cut_off_waits_for_an_hour(tmp_path, monkeypatch
                 await asyncio.sleep(0.001)
         notes.extend(self.alerts.active())
 
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {
         "battery": between(), "charger": FakeCharger([chg()])})
     monkeypatch.setattr(Service, "run", once)
     assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
@@ -1340,7 +1516,7 @@ def test_a_failed_conversion_is_not_tried_twice_at_the_start(tmp_path, monkeypat
         await keepers[0].round()
         notes.append(self.database_note)
 
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {
         "battery": FakeBattery([bat()]), "charger": FakeCharger([chg()])})
     monkeypatch.setattr(Service, "run", once)
     assert cli.main(["run", "--config", write_config(tmp_path)]) == 0
@@ -1378,7 +1554,7 @@ def test_build_drivers_passes_charger_device_id():
 def test_cli_run_stops_and_shuts_down(tmp_path, monkeypatch):
     b = FakeBattery([bat(55, on=False)])
     drivers = {"battery": b, "charger": FakeCharger([chg()])}
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: drivers)
 
     async def run_once(self, stop):
         await self.poll_once()
@@ -1407,7 +1583,7 @@ enabled = false
 [web]
 enabled = false
 ''')
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: {
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: {
         "house": FakeBattery([bat(55)]), "trailer": FakeBattery([bat(55)])})
 
     async def run_once(self, stop):

@@ -345,7 +345,7 @@ def test_snapshot_prints_plugin_settings(tmp_path, plugins, clock, store,  # noq
                                          monkeypatch, capsys):
     rig, _ = example_rig(tmp_path, clock, store)
     drivers = {name: m.driver for name, m in rig.svc.devices.items()}
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: drivers)
     path = write(tmp_path, PLUGIN_CONFIG)
     assert cli.main(["snapshot", "--config", str(path), "--full"]) == 0
     out = capsys.readouterr().out

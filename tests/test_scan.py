@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from bluepowmon.drivers import DriverError
+from bluepowmon.drivers import DeviceNotFound, DriverError
 from bluepowmon.drivers.renogy import RenogyCharger
 from bluepowmon.drivers.scan import SharedScanner
 from bluepowmon.drivers.wattcycle import WattcycleBattery
@@ -50,7 +50,7 @@ async def test_a_missing_device_does_not_stop_the_other_being_found():
         assert (await found).address == CHG
     assert not missing.done()
     assert radio.starts == 1 and radio.stops == 0  # one scan served them all
-    with pytest.raises(DriverError, match="not found"):
+    with pytest.raises(DeviceNotFound, match="^device not found in 0.2 s$"):
         await missing
     assert radio.stops == 1 and radio.on_seen is None
 
@@ -124,3 +124,30 @@ async def test_drivers_report_a_failed_scan_as_driver_error(driver):
 
     with pytest.raises(DriverError, match="scan failed"):
         await driver(BAT, find=find).read()
+
+
+async def test_a_scan_tells_of_devices_that_it_was_not_started_for():
+    radio, heard = Radio(), []
+    scan = SharedScanner(scanner_factory=radio, timeout=1)
+    scan.on_heard = heard.append
+    t = asyncio.create_task(scan.find(BAT))
+    await asyncio.sleep(0.01)
+    radio.advert(CHG)
+    radio.advert(BAT)
+    await t
+    assert heard == [CHG]
+
+
+async def test_a_fault_in_what_is_told_does_not_end_the_scan(caplog):
+    def broken(_address):
+        raise RuntimeError("boom")
+
+    radio = Radio()
+    scan = SharedScanner(scanner_factory=radio, timeout=1)
+    scan.on_heard = broken
+    t = asyncio.create_task(scan.find(BAT))
+    await asyncio.sleep(0.01)
+    radio.advert(CHG)
+    radio.advert(BAT)
+    assert (await t).address == BAT
+    assert "boom" in caplog.text

@@ -409,7 +409,9 @@ class RenogyCharger(ChargerDriver):
         client = self._client_factory(target)
         rx = _Rx()
         self._link = (client, rx)  # set before connecting, so a failure closes it
+        started = time.monotonic()
         await client.connect()
+        log.debug("%s: connected in %.1f s", self.name, time.monotonic() - started)
         await client.start_notify(NOTIFY_CHAR, rx.on_notify)
         if self._hold_open:
             log.info("charger connected; holding the connection open")
@@ -421,13 +423,15 @@ class RenogyCharger(ChargerDriver):
             return
         client = link[0]
         try:
-            await client.stop_notify(NOTIFY_CHAR)
-        except Exception:
-            log.debug("stop_notify failed", exc_info=True)
-        try:
-            await client.disconnect()
-        except Exception:
-            log.debug("disconnect failed", exc_info=True)
+            try:
+                await client.stop_notify(NOTIFY_CHAR)
+            except Exception:
+                log.debug("stop_notify failed", exc_info=True)
+        finally:  # also when cancelled meanwhile: only this closes the D-Bus connection
+            try:
+                await client.disconnect()
+            except Exception:
+                log.debug("disconnect failed", exc_info=True)
 
     async def _session(self, work: Callable[[Any, _Rx], Awaitable[T]]) -> T:
         """Run work on a connection with notifications on. The connection is

@@ -25,6 +25,7 @@ from typing import Any, cast
 
 import httpx
 
+from bluepowmon.adapter import Adapter, NoAdapter
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, Device
 from bluepowmon.delivery import Delivery
@@ -140,6 +141,7 @@ class Service:
         database_error: str | None = None,
         being_replaced: bool = False,
         changed: Collection[tuple[str, str]] = (),
+        adapter: Adapter | None = None,
     ) -> None:
         """drivers: one per enabled device, by device name.
         database_error: why the database could not be opened. ``store`` is then one in
@@ -147,7 +149,8 @@ class Service:
         being_replaced: it is damaged, and the Keeper begins with that at once. So it raises
         the alert only if that fails.
         changed: (target, key) of the options in ``store`` that an earlier run changed; the
-        others were not known to it."""
+        others were not known to it.
+        adapter: None does nothing."""
         self.database_error = database_error
         # the options in the database have not been seen in this run
         self.saved_options_due = (
@@ -200,7 +203,7 @@ class Service:
             store=store, post=self.delivery.post, radio=Radio(cfg.poll.max_parallel),
             poll=cfg.poll, urgent_repeat_s=cfg.notify.urgent_repeat_s, mono=mono, wall=wall,
             sleep=sleep, driver_timeout_s=driver_timeout_s, save_options=self._save_options,
-            keep_safe=self.keep_safe,
+            keep_safe=self.keep_safe, adapter=adapter or NoAdapter(),
             saved_state_lost=database_error is not None)
         # every enabled device by name, batteries first
         self.devices: dict[str, DeviceMonitor] = {}
@@ -696,6 +699,13 @@ class Service:
 
     # --- polling -------------------------------------------------------------------
 
+    def heard(self, address: str) -> None:
+        """For SharedScanner.on_heard."""
+        address = normal_address(address)
+        for monitor in self.devices.values():
+            if normal_address(monitor.device.config.address) == address:
+                monitor.heard()
+
     async def poll_once(self) -> None:
         """Every device once, one after the other, then one delivery round
         (run() does all of this in parallel)."""
@@ -774,6 +784,8 @@ class Service:
         on; shutdown() waits for them."""
         self._rt.stop = stop
         self._report_cut_off()  # before anything is awaited, so no new change has begun
+        # no session is open yet, so what is connected is left over from a run that was killed
+        await self._rt.release([m.device.config.address for m in self.devices.values()])
         now = self._delivered_at = self._mono()
         for name, monitor in self.devices.items():
             monitor.progress_at = now
@@ -836,7 +848,8 @@ class Service:
         """Longest time between two finished polls of a device when everything
         that can hang does: the interval, the wait for a turn on the radio behind
         all other devices, and its own poll. Each device can have an operation
-        besides its poll."""
+        besides its poll. A device that is asked less often needs no longer: its loop
+        still comes round in every interval (DeviceMonitor._pause)."""
         monitors = self.devices.values()
         turns = math.ceil(len(self.devices) / self.config.poll.max_parallel)
         shared = max(Counter(normal_address(m.device.config.address)

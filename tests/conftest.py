@@ -2,6 +2,8 @@
 import bleak
 import pytest
 
+from bluepowmon import adapter
+
 
 @pytest.fixture(autouse=True)
 def no_bluetooth(monkeypatch):
@@ -9,11 +11,14 @@ def no_bluetooth(monkeypatch):
     end."""
     reached = []
 
-    def refused(self, *_args, **_kwargs):
-        reached.append(type(self).__name__)
+    def refused(*args, **_kwargs):
+        reached.append(type(args[0]).__name__ if args else "the system bus")
         raise AssertionError("a test reached for Bluetooth")
 
     for owner in (bleak.BleakClient, bleak.BleakScanner):
         monkeypatch.setattr(owner, "__init__", refused)
+    # nor the system bus: `bluepowmon run` gets no adapter, on Linux either
+    monkeypatch.setattr(adapter._SystemBus, "open", refused)
+    monkeypatch.setattr(adapter, "system_adapter", adapter.NoAdapter)
     yield
     assert reached == [], "the test reached for Bluetooth"

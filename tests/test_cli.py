@@ -60,7 +60,7 @@ CHARGER_SETTINGS = {
 
 def run(tmp_path, monkeypatch, b, c, *flags):
     drivers = {"battery": b, "charger": c} if c else {"battery": b}
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: drivers)
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: drivers)
     return cli.main(["snapshot", "--config", write_config(tmp_path), *flags])
 
 
@@ -120,7 +120,7 @@ def test_a_database_in_use_is_refused(tmp_path, monkeypatch, capsys, command):
 
     built = []
     monkeypatch.setattr(lockfile, "hold", held)
-    monkeypatch.setattr(cli, "build_drivers", lambda cfg: built.append(cfg) or {})
+    monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: built.append(cfg) or {})
     assert cli.main([command, "--config", write_config(tmp_path)]) == cli.EXIT_IN_USE == 75
     err = capsys.readouterr().err
     assert "already running" in err and db in err
@@ -240,7 +240,7 @@ def service_run(tmp_path, monkeypatch):
             return serve(*args)
 
         battery = FakeBattery([dataclasses.replace(bat(), soc=61)])
-        monkeypatch.setattr(cli, "build_drivers", lambda _cfg: {
+        monkeypatch.setattr(cli, "build_drivers", lambda _cfg, *_: {
             "battery": battery, "charger": FakeCharger([chg()])})
         monkeypatch.setattr(cli, "serve", noted_serve)
 
@@ -458,7 +458,7 @@ def test_a_damaged_database_stays_when_the_service_cannot_be_built(tmp_path, mon
     garbage = b"not a database\n" * 200
     (tmp_path / "x.db").write_bytes(garbage)
 
-    def build(_cfg):
+    def build(_cfg, _scanner):
         if fault == "driver":
             raise ConfigError("no such adapter")
         return {"battery": FakeBattery([bat()]), "charger": FakeCharger([chg()])}
@@ -723,3 +723,30 @@ def test_demo_config_is_one_that_a_file_could_have(read_only):
             ] == ([read_only] if read_only else [])
     with pytest.raises(FileExistsError):
         demo.prepare(str(Path(__file__)))
+
+
+def test_run_passes_the_adapter_on_and_what_the_scan_hears(tmp_path, monkeypatch):
+    released, scanners, heard = [], [], []
+
+    class Adapter:
+        async def release(self, addresses):
+            released.append(sorted(addresses))
+            return []
+
+    def build(_cfg, scanner):
+        scanners.append(scanner)
+        return {"battery": FakeBattery([bat()]), "charger": FakeCharger([chg()])}
+
+    async def run_once(self, stop):
+        monkeypatch.setattr(self.devices["charger"], "heard", lambda: heard.append(1))
+        scanners[0].on_heard("AA:BB:CC:DD:EE:02")
+        await self._rt.release(["x"])
+
+    monkeypatch.setattr(cli, "build_drivers", build)
+    monkeypatch.setattr(cli.adapter, "system_adapter", Adapter)
+    monkeypatch.setattr(Service, "run", run_once)
+    path = write_config(tmp_path)
+    with open(path, "a") as f:
+        f.write("[mcp]\nenabled = false\n[web]\nenabled = false\n")
+    assert cli.main(["run", "--config", path]) == 0
+    assert heard == [1] and released == [["x"]]

@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from bluepowmon import backup, demo, lockfile
+from bluepowmon import adapter, backup, demo, lockfile
 from bluepowmon.config import Config, ConfigError, load_config
 from bluepowmon.control_api import PROPOSAL_S, ControlApi
 from bluepowmon.drivers import Driver, DriverError
@@ -51,9 +51,9 @@ NETWORK_CANCEL_S = 1.0  # ...and then for its cancellation
 log = logging.getLogger("bluepowmon")
 
 
-def build_drivers(cfg: Config) -> dict[str, Driver]:
+def build_drivers(cfg: Config, scanner: SharedScanner | None = None) -> dict[str, Driver]:
     """A driver for every enabled device, by device name."""
-    find = SharedScanner().find  # one scan at a time, shared by all drivers
+    find = (scanner or SharedScanner()).find  # one scan at a time, shared by all drivers
     drivers: dict[str, Driver] = {}
     for d in cfg.devices:
         if not d.config.enabled:
@@ -314,10 +314,12 @@ async def _run(cfg: Config) -> int:
         http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         dispatcher = build_dispatcher(cfg, store, http)
         try:
-            drivers = build_drivers(cfg)
+            scanner = SharedScanner()
+            drivers = build_drivers(cfg, scanner)
             service = Service(cfg, drivers, store, dispatcher, http=http,
                               database_error=database_error, being_replaced=rescued is not None,
-                              changed=changed)
+                              changed=changed, adapter=adapter.system_adapter())
+            scanner.on_heard = service.heard
         except Exception as exc:  # a damaged database stays as it is, for the next start
             await http.aclose()
             if not isinstance(exc, ValueError):

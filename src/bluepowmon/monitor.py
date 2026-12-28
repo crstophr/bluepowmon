@@ -14,10 +14,19 @@ import json
 import logging
 import math
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+)
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
+from bluepowmon.adapter import Adapter, NoAdapter
 from bluepowmon.alerts import (
     BATTERY_RULES,
     CHARGER_RULES,
@@ -36,6 +45,7 @@ from bluepowmon.drivers import (
     BatteryDriver,
     ChargerDriver,
     ColdLimitsRefused,
+    DeviceNotFound,
     Driver,
     DriverError,
     WriteRejected,
@@ -74,6 +84,10 @@ OP_MARGIN_S = 10.0  # for what it does besides; Runtime.operation_s ends one tha
 OP_WAIT_S = 60.0  # an operation that has not got its turn by then is refused
 # Charging option "off" returns to "auto" at low_soc or this, whichever is higher.
 CHARGING_OFF_MIN_SOC = 20
+# A device that has given no reading for so many polls in a row is asked less often: the
+# interval doubles with each further failure, up to the maximum. A reading ends that.
+BACKOFF_AFTER = 5
+BACKOFF_MAX_S = 900
 # The "SOC 24 h ago" comparison only uses a reading within this long of the
 # 24 h mark, so a gap in the data (service off, battery unreachable) is not
 # read as a fall in charge.
@@ -196,6 +210,7 @@ class Runtime:
     driver_timeout_s: float = DRIVER_TIMEOUT_S
     save_options: Callable[[], None] = lambda: None  # write all present overrides
     keep_safe: Callable[[], None] = lambda: None  # see Service.keep_safe
+    adapter: Adapter = field(default_factory=NoAdapter)
     # what earlier runs saved could not be read, or was lost, when this one started
     saved_state_lost: bool = False
     # set when the service is stopping: no operation starts any more
@@ -210,6 +225,15 @@ class Runtime:
         """Longest time that an operation can hold a device and the radio."""
         return OP_DRIVER_CALLS * self.driver_timeout_s + OP_SETTLE_S + OP_MARGIN_S
 
+    async def release(self, addresses: Collection[str]) -> None:
+        """End connections that BlueZ still has from a session that was cut off. A device
+        that is connected does not advertise, so it would never be found. Only while no
+        session with these addresses is open."""
+        try:
+            await self.adapter.release(addresses)
+        except Exception:
+            log.warning("connections left over could not be ended", exc_info=True)
+
 
 class DeviceMonitor(ABC):
     allow_writes: bool  # whether anything at all may be written to the device
@@ -223,6 +247,7 @@ class DeviceMonitor(ABC):
         self.name = device.name
         self.kind = device.kind
         self.driver = driver
+        driver.name = device.name
         self._rt = rt
         self._label = f"{device.name}: " if labelled else ""
         self.stages = Stages(device.name if labelled else "")
@@ -235,11 +260,18 @@ class DeviceMonitor(ABC):
         self._poll_waiters: list[asyncio.Future[bool]] = []  # answered by the next poll
         self._good_reads = 0
         self.last_poll_ok: bool | None = None  # it gave a reading; None = not polled yet
+        self.failures = 0  # polls in a row without a reading
+        self.last_error: str | None = None  # why the last read failed; None: it did not
+        self._not_found = False  # it failed because the device was not heard
+        self._backed_off_at: float | None = None  # asked less often since then
+        self._asked_at = rt.mono()  # when the last poll began, or its wait for a turn
+        self._due_at: float | None = None  # when the next one does; None while one is going on
         self.reading: Any = None  # last good reading...
         self.reading_at: float | None = None  # ...and the monotonic time it was obtained
         self._stop: asyncio.Event | None = None  # set when the service is stopping
         self.polled = False  # the first poll has ended
-        self.progress_at = rt.mono()  # when the loop last finished a poll
+        # when the loop last finished a poll, or a look at the alerts between two (_pause)
+        self.progress_at = rt.mono()
         self._started = rt.mono()
         # timed-out driver calls still running their cleanup; asyncio holds
         # tasks only weakly, so without this a hung one could be collected
@@ -264,15 +296,29 @@ class DeviceMonitor(ABC):
         self.engine.reconfigure(self._thresholds(), self._rt.urgent_repeat_s)
 
     def status(self) -> dict[str, object]:
+        """``asked_less_for_s``: for how long the device has been asked less often than the
+        others, because it does not answer; None if it is not. ``next_poll_s``: None while a
+        poll is going on. ``last_error`` is the text of the driver or of a library, and so
+        can have an address in it."""
+        mono = self._rt.mono()
         return {
-            "kind": self.kind, "reading": self.reading, "age_s": self.age(self._rt.mono()),
+            "kind": self.kind, "reading": self.reading, "age_s": self.age(mono),
             "last_poll_ok": self.last_poll_ok, "alerts": self.engine.active(),
             "allow_writes": self.allow_writes,
+            "failures": self.failures, "interval_s": self.interval_s,
+            "asked_less_for_s":
+                None if self._backed_off_at is None else mono - self._backed_off_at,
+            "next_poll_s": None if self._due_at is None else max(0.0, self._due_at - mono),
+            "last_error": self.last_error,
         }
 
     @abstractmethod
     async def _poll(self) -> None:
         """One poll, with the device and a radio slot held."""
+
+    @abstractmethod
+    def _silent_context(self) -> Context:
+        """For the alerts, when the last poll gave no reading and nothing was asked since."""
 
     # --- polling -------------------------------------------------------------
 
@@ -333,7 +379,10 @@ class DeviceMonitor(ABC):
             if asyncio.iscoroutine(awaitable):
                 awaitable.close()  # never started
             raise DriverError("not sent: too late within the operation")
-        return await self._bounded(awaitable)
+        result = await self._bounded(awaitable)
+        if self.backed_off:
+            self.wake.set()  # it answers again
+        return result
 
     async def request_poll(self, timeout_s: float = 100.0) -> bool:
         """Have the device polled now and wait for a poll that began after this
@@ -369,23 +418,87 @@ class DeviceMonitor(ABC):
                     await self._poll()
             finally:
                 self.last_poll_ok = self._good_reads > before
+                self._count(self.last_poll_ok)
                 self._answer(waiters, self.last_poll_ok)
         self.polled = True
         self.progress_at = self._rt.mono()
 
+    def _count(self, ok: bool) -> None:
+        self.failures = 0 if ok else self.failures + 1
+        if not self.backed_off:
+            if self._backed_off_at is not None:
+                log.info("%s: asked as often as usual again", self.name)
+            self._backed_off_at = None
+        elif self._backed_off_at is None:
+            self._backed_off_at = self._rt.mono()
+            log.info("%s: no reading in %d polls, asked less often from now on", self.name,
+                     self.failures)
+
     @property
     def interval_s(self) -> float:
-        return self._rt.poll.interval_s
+        """From the beginning of one poll to that of the next."""
+        normal = self._rt.poll.interval_s
+        if self.failures < BACKOFF_AFTER or not self._may_back_off:
+            return normal
+        doublings = min(self.failures - BACKOFF_AFTER + 1, 10)  # more make no difference
+        return max(normal, min(normal * 2**doublings, BACKOFF_MAX_S))
+
+    @property
+    def _may_back_off(self) -> bool:
+        return True
+
+    @property
+    def backed_off(self) -> bool:
+        return self.interval_s > self._rt.poll.interval_s
+
+    def heard(self) -> None:
+        """The device was heard in a scan for another one. If it could not be found before,
+        that is news, and it is asked now, though not more often than usual. One that was
+        found and then did not answer may well be heard all the time."""
+        if (self._not_found and self.backed_off and self._due_at is not None
+                and self._rt.mono() - self._asked_at >= self._rt.poll.interval_s):
+            self.wake.set()
 
     async def loop(self, stop: asyncio.Event) -> None:
         try:
             while not stop.is_set():
-                started = self._rt.mono()
+                self._asked_at = self._rt.mono()
                 await self.poll(stop)
-                delay = max(0.0, self.interval_s - (self._rt.mono() - started))
-                await wait_first(self._rt.sleep(delay), stop, self.wake)
+                await self._pause(stop)
         finally:
             self._answer(self._poll_waiters, False)  # no poll will come
+
+    async def _pause(self, stop: asyncio.Event) -> None:
+        """Until the next poll. While the device is asked less often, its alerts are still
+        looked at once in every usual interval: silence is to be reported on time, and this
+        shows that the loop is not stuck."""
+        due = self._due_at = self._asked_at + self.interval_s
+        try:
+            while True:
+                left = max(0.0, due - self._rt.mono())
+                await wait_first(
+                    self._rt.sleep(min(left, self._rt.poll.interval_s)), stop, self.wake)
+                if (stop.is_set() or self.wake.is_set() or not self.backed_off
+                        or self._rt.mono() >= due):
+                    return
+                self._watch()
+                self.progress_at = self._rt.mono()
+        finally:
+            self._due_at = None
+
+    def _watch(self) -> None:
+        """What a poll without an answer does, apart from asking."""
+        self._run_alerts(self._silent_context)
+
+    def _run_alerts(self, context: Callable[[], Context]) -> None:
+        events: list[AlertEvent] = []
+        with self.stages.stage("alerts"):
+            events = self.engine.evaluate(context())
+        # queued before the alert state is saved: an alert recorded as active must
+        # not be lost because its event could not be stored
+        self._post(events)
+        with self.stages.stage("persist alerts"):
+            self._save_state(self._state_key("alerts"), json.dumps(self.engine.snapshot()))
 
     def age(self, mono: float) -> float | None:
         """Seconds since the last good reading; None if there was none."""
@@ -397,16 +510,22 @@ class DeviceMonitor(ABC):
         return mono - self._started if age is None else age
 
     async def _read(self) -> Any:
-        """A reading, kept as the last good one, or None."""
+        """A reading, kept as the last good one, or None. Holds the device's lock, so no
+        other session with its address is open."""
+        self._not_found = False
         try:
             r = await self._bounded(self.driver.read())  # type: ignore[attr-defined]
         except DriverError as exc:
             log.warning("%s read failed: %s", self.name, exc)
+            self.last_error, self._not_found = str(exc), isinstance(exc, DeviceNotFound)
+            if self._not_found:
+                await self._rt.release([self.device.config.address])  # for the next poll
             return None
-        except Exception:
+        except Exception as exc:
             log.exception("%s read failed", self.name)
+            self.last_error = repr(exc)
             return None
-        self.reading, self.reading_at = r, self._rt.mono()
+        self.reading, self.reading_at, self.last_error = r, self._rt.mono(), None
         self._good_reads += 1
         return r
 
@@ -575,14 +694,13 @@ class ChargerMonitor(DeviceMonitor):
         with self.stages.stage("store"):
             if new is not None:
                 self._rt.store.add_charger(self.name, new, self._rt.clock.observe())
-        events: list[AlertEvent] = []
-        with self.stages.stage("alerts"):
-            events = self.engine.evaluate(self._context(new))
-        self._post(events)  # before the settings read, which can take long
-        with self.stages.stage("persist alerts"):
-            self._save_state(self._state_key("alerts"), json.dumps(self.engine.snapshot()))
-        if self._settings_due():
+        self._run_alerts(lambda: self._context(new))
+        # last, as it can take long; not from a device that has just failed to answer
+        if new is not None and self._settings_due():
             self._post(await self._copy_settings())
+
+    def _silent_context(self) -> Context:
+        return self._context(None)
 
     def _new_battery_reading(self) -> BatteryReading | None:
         """The battery's reading if it was obtained since this charger's last
@@ -687,8 +805,15 @@ class BatteryMonitor(DeviceMonitor):
 
     @property
     def interval_s(self) -> float:
-        poll = self._rt.poll
-        return poll.verify_interval_s if self._awaiting is not None else poll.interval_s
+        if self._awaiting is not None:
+            return self._rt.poll.verify_interval_s
+        return super().interval_s
+
+    @property
+    def _may_back_off(self) -> bool:
+        """Not if it may be waiting to be charged: its charging is off, or that is not
+        known."""
+        return self.reading is not None and self.reading.charge_mos_on
 
     async def _poll(self) -> None:
         if not self.driver.controls_charge:
@@ -716,17 +841,21 @@ class BatteryMonitor(DeviceMonitor):
         self._save_cold_state()
         self._end_cold_seen()
 
-        events: list[AlertEvent] = []
-        with self.stages.stage("alerts"):
-            events = self.engine.evaluate(self._context(mono, wall, decision))
-        # queued before the alert state is saved: an alert recorded as active must
-        # not be lost because its event could not be stored
-        self._post(events)
-        with self.stages.stage("persist alerts"):
-            self._save_state(self._state_key("alerts"), json.dumps(self.engine.snapshot()))
-        # last, so that a slow or failing settings read delays neither
-        if self._settings_due():
+        self._run_alerts(lambda: self._context(mono, wall, decision))
+        # last, so that a slow or failing settings read delays neither; not from a device
+        # that has just failed to answer
+        if new is not None and self._settings_due():
             self._post(await self._copy_settings())
+
+    def _watch(self) -> None:
+        # these are tried again at every poll if they failed
+        if self.options_unsaved:
+            self.save_options()
+        self._save_cold_state()
+        super()._watch()
+
+    def _silent_context(self) -> Context:
+        return self._context(self._rt.mono(), self._rt.wall(), self._held_decision())
 
     async def _read_battery(self) -> BatteryReading | None:
         r = await self._read()

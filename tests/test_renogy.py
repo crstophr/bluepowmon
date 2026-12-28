@@ -1,4 +1,5 @@
 import asyncio
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -468,6 +469,34 @@ async def test_held_open_cancelled_read_drops_the_connection():
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(charger.read(), 0.05)
     assert not stubs[0].is_connected
+
+
+async def test_disconnects_also_when_cancelled_while_notifications_are_switched_off():
+    """Only disconnect() ends the connection to D-Bus, and the bus allows 256 of them."""
+    stopping = asyncio.Event()
+
+    class Hung(StubClient):
+        async def stop_notify(self, char):
+            stopping.set()
+            await asyncio.Event().wait()
+
+    stub = Hung(LIVE_REPLIES)
+    reading = asyncio.create_task(
+        RenogyCharger("AA:BB:CC:DD:EE:02", client_factory=lambda a: stub).read())
+    await stopping.wait()
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+    assert stub.disconnected
+
+
+async def test_each_connect_is_logged_with_the_name_of_the_device(caplog):
+    caplog.set_level("DEBUG", "bluepowmon")
+    charger, _ = held_charger()
+    charger.name = "roof"
+    await charger.read()
+    await charger.read()  # on the same connection
+    assert len(re.findall(r"roof: connected in \d+\.\d s", caplog.text)) == 1
 
 
 async def test_close_without_hold_open_is_harmless():

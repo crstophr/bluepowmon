@@ -83,7 +83,7 @@ class System:
                                 on_setting_write=takes_effect)
         for battery in (self.house, self.trailer):
             self._note(battery)
-        monkeypatch.setattr(cli, "build_drivers", lambda _cfg: {
+        monkeypatch.setattr(cli, "build_drivers", lambda _cfg, *_: {
             "house": self.house, "trailer": self.trailer, "dcdc": self.dcdc})
         monkeypatch.setattr(control_api, "OP_SETTLE_S", 0.0)
         # signals are not available to a loop on every platform

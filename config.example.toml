@@ -105,7 +105,8 @@ write_undelivered_s = 600
 allow_writes = false
 
 [poll]
-# Seconds between normal polls, 5 to 110 (the systemd watchdog limit).
+# Seconds between normal polls, 5 to 110 (the systemd watchdog limit). A device that has not
+# answered 5 times in a row is asked less often, at least every 15 minutes, until it answers.
 interval_s = 60
 # Seconds between polls while verifying a write.
 verify_interval_s = 15

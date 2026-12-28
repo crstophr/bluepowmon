@@ -12,9 +12,10 @@ import httpx
 import pytest
 
 from bluepowmon import notify, service
+from bluepowmon.adapter import NoAdapter
 from bluepowmon.alerts import Tier
 from bluepowmon.config import Config, ControlConfig, Device, NotifyConfig, PollConfig
-from bluepowmon.drivers import DeviceConfig, DriverError, normal_address
+from bluepowmon.drivers import DeviceConfig, DeviceNotFound, DriverError, normal_address
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.notify import Dispatcher
 from bluepowmon.readings import BatteryReading, ChargerReading
@@ -137,6 +138,7 @@ class Fleet:
         self.rec = notifier or Recorder()
         self.requests = []
         self.devices, self.drivers = [], {}
+        self.adapter = NoAdapter()
 
     def battery(self, name, script=None, control=STORAGE, address=None, seconds=5.0, **kw):
         return self._add("battery", SlowBattery, name, script or [bat()], address, seconds,
@@ -164,7 +166,8 @@ class Fleet:
             cfg, self.drivers, self.store,
             Dispatcher(self.store, [self.rec], wall=self.vt.wall, mono=self.vt.mono),
             mono=self.vt.mono, wall=self.vt.wall, sleep=self.vt.sleep,
-            http=httpx.AsyncClient(transport=httpx.MockTransport(answer)))
+            http=httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+            adapter=self.adapter)
         return self.svc
 
     async def run(self, seconds, shutdown=True):
@@ -600,3 +603,248 @@ async def test_hung_devices_are_not_mistaken_for_a_stuck_loop(store, notified):
         fleet.drivers[name] = hung
     await fleet.run(7200, shutdown=False)
     assert notified.count("WATCHDOG=1") >= 7200 / 30 - 1
+
+
+# --- a device that does not answer ---------------------------------------------------------
+
+AWAY = DeviceNotFound("device not found in 20 s")
+DAY = 86400
+
+
+class Scripted:
+    """Makes a fake answer or not as ``away`` says, and notes when it is asked."""
+
+    def __init__(self, fleet, driver, away=True, seconds=20.0, error=AWAY):
+        self.asked, self.good, self.away = [], [], away
+        read = driver.read
+
+        async def asked():
+            self.asked.append(fleet.vt.now)
+            driver.seconds = seconds if self.away else 5.0
+            if self.away:
+                await fleet.traffic.call(driver.address, seconds)
+                raise error
+            r = await read()
+            self.good.append(fleet.vt.now)
+            return r
+
+        driver.read = asked
+
+    def since(self, at):
+        return [t for t in self.asked if t >= at]
+
+
+async def test_back_off_does_not_look_like_a_stall(store, notified):
+    fleet = Fleet(store, deadman_url="https://deadman.example/ping")
+    fleet.battery("b")
+    charger = Scripted(fleet, fleet.charger("c"))
+    svc, stop, seen = fleet.build(), asyncio.Event(), []
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        for _ in range(DAY // 10):
+            await fleet.vt.sleep(10)
+            seen.append(svc._any_stalled())
+        assert not any(seen)
+        assert notified.count("WATCHDOG=1") >= DAY / 30 - 5
+        assert len(fleet.requests) >= DAY / 360  # due every 300 s, looked at once a minute
+        assert len(charger.asked) < 110  # once a minute would be 1440
+        # its loop gets stuck meanwhile: that is found as soon as at any other time
+        m = svc.devices["c"]
+        assert m.interval_s == 900 and svc.stall_after_s() < 900
+
+        async def stuck(_stop):
+            await asyncio.Event().wait()
+
+        m.poll = stuck
+        m.wake.set()
+        await fleet.vt.sleep(svc.stall_after_s() - 61)
+        assert not svc._any_stalled()
+        await fleet.vt.sleep(62)
+        assert svc._any_stalled()
+        svc._tasks["c"].cancel()
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY + 5000)
+
+
+async def test_silence_is_reported_on_time_though_the_device_is_asked_less_often(store):
+    fleet = Fleet(store, urgent_repeat_s=3600)
+    battery = Scripted(fleet, fleet.battery("b"), away=False)
+    charger = Scripted(fleet, fleet.charger("c"), away=False)
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(200)
+        battery.away = charger.away = True
+        await fleet.vt.sleep(4 * 3600)
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+    for key, silent, after, device in (
+            ("battery_silent", battery, 1800, "b"), ("charger_silent", charger, 1800, "c"),
+            ("battery_silent_urgent", battery, 7200, "b")):
+        [event] = fleet.raised(key)
+        late = event.wall - WALL0 - silent.good[-1] - after
+        assert event.device == device and 0 <= late <= 90, key  # looked at once a minute, as ever
+        assert event.message.endswith(f"data for {after // 60} min")
+    urgent = [e for e in fleet.rec.events if e.key == "battery_silent_urgent"]
+    assert [e.kind for e in urgent] == ["raised", "repeat"]
+    assert 3600 <= urgent[1].wall - urgent[0].wall <= 3690
+    assert len(battery.since(3600)) <= 13  # 3 hours of being asked every 15 minutes
+
+
+async def test_nothing_is_written_to_the_disk_while_a_device_is_not_asked(store, monkeypatch):
+    fleet = Fleet(store)
+    battery = Scripted(fleet, fleet.battery("b"), away=False)
+    written, set_state = [], store.set_state
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(100)
+        battery.away = True
+        await fleet.vt.sleep(3 * 3600)
+        monkeypatch.setattr(store, "set_state",
+                            lambda *a, **kw: written.append(a) or set_state(*a, **kw))
+        await fleet.vt.sleep(6 * 3600)
+        stop.set()
+        await task
+
+    svc, stop = fleet.build(), asyncio.Event()
+    await fleet.vt.drive(body(), DAY)
+    assert written == []
+
+
+async def test_a_request_asks_at_once_and_a_failure_of_it_counts(fleet):
+    fleet.battery("b")
+    charger = Scripted(fleet, fleet.charger("c"))
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(2 * 3600)
+        m = svc.devices["c"]
+        before, failures = len(charger.asked), m.failures
+        assert await m.request_poll() is False
+        assert len(charger.asked) == before + 1 and m.failures == failures + 1
+        await fleet.vt.sleep(800)
+        assert len(charger.asked) == before + 1  # and it does not end the back-off
+        charger.away = False
+        assert await m.request_poll() is True
+        assert m.failures == 0 and m.interval_s == 60
+        await fleet.vt.sleep(300)
+        assert len(charger.asked) >= before + 6
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+
+
+async def test_a_device_that_was_not_found_is_asked_as_soon_as_it_is_heard(fleet):
+    fleet.battery("b")
+    gone = Scripted(fleet, fleet.charger("gone", address="AA:BB:CC:DD:EE:02"))
+    hung = Scripted(fleet, fleet.charger("hung", address="AA:BB:CC:DD:EE:03"), seconds=32.0,
+                    error=DriverError("timed out waiting for reply"))
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(2 * 3600)
+        svc.heard("AA:BB:CC:DD:EE:99")  # somebody else's
+        asked = len(gone.asked), len(hung.asked)
+        for at in list(range(0, 600, 5)):  # both are heard all the time
+            svc.heard("aa-bb-cc-dd-ee-02")
+            svc.heard("AA:BB:CC:DD:EE:03")
+            await fleet.vt.sleep(5)
+            if at == 0:
+                assert len(gone.asked) == asked[0] + 1  # at once
+        # being heard is no news of one that was found and then did not answer
+        assert len(hung.asked) - asked[1] <= 1
+        # one that is heard but not found is not asked more often than any device
+        assert len(gone.asked) - asked[0] <= 11
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+
+
+async def test_a_device_that_answers_an_operation_is_polled_at_once(fleet):
+    fleet.battery("b")
+    charger = Scripted(fleet, fleet.charger("c"))
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(2 * 3600)
+        m = svc.devices["c"]
+        charger.away = False
+        async with m.operation():
+            await m.call(fleet.traffic.call("c", 1))
+        await fleet.vt.sleep(6)
+        assert m.failures == 0 and len(charger.good) == 1
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+
+
+async def test_a_battery_that_comes_back_is_controlled_in_the_same_poll(fleet):
+    b = fleet.battery("b", [bat(55)])
+    battery = Scripted(fleet, b, away=False)
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(100)
+        battery.away = True
+        await fleet.vt.sleep(2 * 3600)
+        assert svc.devices["b"].interval_s == 900 and b.writes == []
+        battery.away = False
+        b._script._items[:] = [bat(61)]
+        svc.heard("b")
+        await fleet.vt.sleep(8)
+        assert b.writes == [False]
+        assert svc.devices["b"].interval_s == 15  # to see what the command did
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+
+
+async def test_shutdown_asks_a_battery_that_was_asked_less_often(fleet):
+    b = fleet.battery("b", [bat(55)])
+    battery = Scripted(fleet, b, away=False)
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(100)
+        battery.away = True
+        await fleet.vt.sleep(2 * 3600)
+        battery.away = False
+        b._charge_on = False  # switched off by the phone app
+        stop.set()
+        await task
+        started = fleet.vt.now
+        await svc.shutdown()
+        assert fleet.vt.now - started <= 10
+
+    await fleet.vt.drive(body(), DAY)
+    assert b.writes == [True]
+
+
+@pytest.mark.parametrize("max_parallel", [1, 4])
+async def test_devices_that_do_not_answer_hardly_delay_one_that_does(store, max_parallel):
+    fleet = Fleet(store, max_parallel=max_parallel)
+    battery = Scripted(fleet, fleet.battery("b"), away=False)
+    for i in range(3):
+        Scripted(fleet, fleet.charger(f"away{i}"))
+    await fleet.run(6 * 3600)
+    late = [t for t in battery.asked if t > 3600 + 1000]
+    gaps = [b - a for a, b in itertools.pairwise(late)]
+    # with a single turn it can come behind the three, 20 s each
+    assert max(gaps) <= (60 if max_parallel == 4 else 60 + 3 * 20)
+    assert sum(g > 60 for g in gaps) <= 0.1 * len(gaps)

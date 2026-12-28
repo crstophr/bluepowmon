@@ -833,3 +833,11 @@ def test_charge_low_temp_stays_within_the_cold_limits_gap_of_its_recover():
     with pytest.raises(ValueError, match="more than 10 C below its recover value"):
         drv.check_setting("charge_low_temp", 3, current)
     drv.check_setting("discharge_low_temp", -20, {"discharge_low_temp_recover": 0})
+
+
+async def test_each_connect_is_logged_with_the_name_of_the_device(caplog):
+    caplog.set_level("DEBUG", "bluepowmon")
+    battery, _ = make(good_replies())
+    battery.name = "house"
+    await battery.read()
+    assert re.search(r"house: connected in \d+\.\d s", caplog.text)
