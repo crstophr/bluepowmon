@@ -3058,7 +3058,7 @@ async def test_pruning_that_keeps_failing_is_told(hourly, monkeypatch):
             s.svc._rt.stop.clear()
         await s.svc.deliver()
         [event] = s.rig.raised("internal_error")
-        assert "prune" in event.message and "full" in event.message
+        assert event.message == "Internal error in prune: OperationalError; see the service log"
     assert await s.keeper.prune() is True
     await s.svc.deliver()
     assert s.events("internal_error") == ["raised", "cleared"]
