@@ -124,7 +124,8 @@ max_parallel = 4
 # The alert is sent at the first step, as urgent at the second, and then once a day at most;
 # urgent_repeat_s does not count for it.
 # true = switch Bluetooth off and on after 15 minutes. If there is still no reading, again
-# 1, 2 and 4 hours later, then every 6 hours. That takes no special right. Bluetooth that is
+# 1, 2 and 4 hours later, then every 6 hours, also if the service is restarted meanwhile.
+# That takes no special right. Bluetooth that is
 # off is also switched on, at the start and then every minute until it works.
 # false = do nothing, also not the two commands below.
 recover = true

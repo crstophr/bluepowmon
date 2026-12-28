@@ -77,7 +77,7 @@ def test_an_absence_ends_the_round_but_not_the_waits():
 def test_a_reboot_that_is_not_allowed_is_not_counted():
     r = Recovery(False, True)
     assert r.next(900, UP) is P and r.next(2700, UP, may_reboot=False) is None
-    assert r.snapshot() == "0" and r.next(2700 + 3600, UP) is P
+    assert r.reboots == 0 and r.next(2700 + 3600, UP) is P
 
 
 @pytest.mark.parametrize(("seconds", "text"), [
@@ -101,8 +101,73 @@ def test_reboots_get_further_apart_also_in_the_next_run():
         t = next(t for t in range(0, 48 * HOUR, MIN) if r.next(t, t) is R)
         waits.append(t / HOUR)
         saved = r.snapshot()
+        assert r.reboots == len(waits)
     assert waits[0] >= 6 and waits[1] >= 12 and 24 <= waits[2] == waits[3] <= 31
-    assert saved == "4"
+
+
+def test_the_pauses_go_on_in_the_next_run():
+    """A run every 40 minutes: the steps come after 1, 2, 4, then every 6 hours all the same."""
+    saved, found = None, []
+    for began in range(0, 48 * HOUR, 40 * MIN):
+        r = Recovery(True, False, saved, UP + began)
+        found += [(began // MIN + t, s) for t, s in steps(r, 39 * MIN, UP + began)]
+        saved = r.snapshot()
+    power = [t for t, s in found if s is P]
+    assert power[0] == 15 and len(power) <= 10
+    assert all(b - a >= wait for a, b, wait in zip(
+        power, power[1:], [60, 120, 240, *[360] * 10], strict=False))
+    # the other step follows each time, if need be in the next run
+    assert [s for _, s in found] == [P, C] * (len(found) // 2) + [P] * (len(found) % 2)
+
+
+def test_a_reboot_does_not_come_sooner_after_a_restart():
+    """What was heard before it is not known any more, so 15 minutes would not be enough."""
+    r = Recovery(True, True)
+    assert r.next(900, UP) is P
+    run = Recovery(True, True, r.snapshot(), UP + 60)
+    assert steps(run, HOUR, UP + 60) == [(15, C), (45, R)]
+    assert r.next(1800, UP + 900) is C
+    run = Recovery(True, True, r.snapshot(), UP + 960)  # the reboot would be next
+    assert steps(run, 100 * MIN, UP + 960) == [(59, P), (74, C), (89, R)]
+
+
+def test_an_absence_after_a_restart_ends_the_round():
+    r = Recovery(True, False)
+    r.next(900, UP)
+    r = Recovery(True, False, r.snapshot(), UP + 60)
+    r.away()
+    assert not r.due(3539) and r.next(3540, UP + 3600) is P
+
+
+def test_a_step_that_was_taken_out_of_the_config_is_not_waited_for():
+    r = Recovery(True, True)
+    r.next(900, UP)
+    assert steps(Recovery(False, False, r.snapshot(), UP), 2 * HOUR, UP) == [(60, P)]
+
+
+def test_the_pause_does_not_outlive_a_boot_of_the_pi():
+    r = Recovery(True, True)
+    steps(r, HOUR)
+    after = Recovery(True, True, r.snapshot(), 30)
+    assert after.reboots == 1 and steps(after, HOUR, 30) == [(15, P), (30, C)]
+
+
+def test_a_reading_ends_the_pause_also_for_the_next_run():
+    r = Recovery(False, False)
+    steps(r, 10 * HOUR)
+    r = Recovery(False, False, r.snapshot(), UP + 10 * HOUR)
+    assert not r.due(900) and r.begun
+    r.good_reading()
+    assert r.due(900) and not r.begun and r.snapshot() == "0"
+
+
+@pytest.mark.parametrize("saved", [
+    '{"reboots": 1}', "[1]", "true", "1.5",
+    '{"reboots": 1, "rounds": 1, "index": 0, "stepped": NaN}',
+    '{"reboots": 1, "rounds": -1, "index": 0, "stepped": 5}', "-1", "{", ""])
+def test_a_state_that_makes_no_sense_counts_as_many_reboots_and_holds_nothing_up(saved):
+    r = Recovery(True, True, saved, UP)
+    assert r.reboots == 10 and r.next(900, UP) is P
 
 
 def test_a_count_that_cannot_be_read_counts_as_many():

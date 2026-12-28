@@ -5,6 +5,7 @@ Runs the real service loops on virtual time, so hours of polling take a moment.
 import asyncio
 import heapq
 import itertools
+import json
 import sqlite3
 from collections import defaultdict
 from dataclasses import replace
@@ -1332,6 +1333,53 @@ async def test_a_reading_counts_as_heard(tmp_path):
     assert at - 7 * 60 == pytest.approx(135, abs=6)
 
 
+async def test_what_counts_is_the_last_that_was_heard(tmp_path):
+    """The last reading is 2 hours old when the reboot is due, but others were heard lately."""
+    def heard(fleet, devices):
+        for_one_poll(fleet, devices[2], OUT_OF_REACH)
+
+    def gone(_fleet, devices):
+        change(devices, AWAY)
+
+    at = await first_reboot(tmp_path / "0.db", (7 * 3600, gone), away=False)
+    later = await first_reboot(
+        tmp_path / "1.db", (7 * 3600, gone), ((at - 20) * 60, heard), away=False)
+    assert later > at + 60
+
+
+async def test_a_reading_makes_the_next_problem_a_new_one(store):
+    """It is urgent at its second step, though the last urgent message is not a day old."""
+    fleet, devices = stuck_fleet(store, cured=False)
+    svc = fleet.build()
+    back, again = 3 * 3600, 11 * 3600
+    await run_for(fleet, svc, 24 * 3600, (back, lambda: change(devices, AWAY, False)),
+                  (again, lambda: change(devices, AWAY)))
+    alerts = [e for e in fleet.rec.events if e.key == "bluetooth_recovery"]
+    assert [(e.tier, e.kind) for e in alerts] == [
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised"), (Tier.URGENT, "cleared"),
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
+    assert alerts[4].wall - WALL0 - 1000 == pytest.approx(again + 75 * 60, abs=600)
+
+
+async def test_restarts_of_the_service_do_not_make_the_steps_more_frequent(tmp_path):
+    """It ends every 40 minutes while Bluetooth is stuck, for 2 days."""
+    store = file_store(tmp_path)
+    fleet, devices = stuck_fleet(store, cured=False)
+    for _ in range(2 * DAY // 2400):
+        await fleet.run(2400, shutdown=False)
+    began = [b for b, _ in fleet.adapter.cycles]
+    assert 8 <= len(began) <= 10 and began[1] - began[0] >= 3600
+    assert min(b - a for a, b in zip(began[3:], began[4:], strict=False)) >= 21600
+    change(devices, AWAY, away=False)  # one reading, and the next silence is a new one
+    await fleet.run(300, shutdown=False)
+    assert store.get_state("recovery") == "0"
+    change(devices, AWAY)
+    at = fleet.vt.now - 1000
+    await fleet.run(2400, shutdown=False)
+    assert fleet.adapter.cycles[-1][0] - at < 1200
+    store.close()
+
+
 async def polls(fleet, svc, *names):
     for name in names:
         await svc.devices[name].poll()
@@ -1474,6 +1522,9 @@ async def test_the_reboot_needs_its_count_on_the_disk(tmp_path, monkeypatch, fai
     fleet.bluetooth = BluetoothConfig(reboot_command=("reboot",))
     svc, set_state = fleet.build(), store.set_state
 
+    def reboots():
+        return [(json.loads(v)["reboots"], *rest) for v, *rest in saved if '"reboots": 1' in v]
+
     def save(key, value, *, durable=False):
         if key == "recovery":
             saved.append((value, durable, len(ran)))
@@ -1484,7 +1535,7 @@ async def test_the_reboot_needs_its_count_on_the_disk(tmp_path, monkeypatch, fai
     monkeypatch.setattr(store, "set_state", save)
     ran = commands(svc, fleet.vt, lambda: Process(0))
     await run_for(fleet, svc, 12 * 3600)
-    assert saved[0] == ("1", True, 0)
+    assert reboots()[0] == (1, True, 0)
     if fails:
         assert ran == []
     else:
@@ -1556,7 +1607,7 @@ async def test_reboots_are_counted_before_they_are_done(tmp_path):
         svc, seen = fleet.build(), []
 
         def make(store=store, fleet=fleet, seen=seen):
-            seen.append((fleet.vt.now / 3600, store.get_state("recovery")))
+            seen.append((fleet.vt.now / 3600, json.loads(store.get_state("recovery"))))
             return Process(0)
 
         commands(svc, fleet.vt, make)
@@ -1565,8 +1616,9 @@ async def test_reboots_are_counted_before_they_are_done(tmp_path):
         store.close()
         # as if the reboot had happened at once
         with Store(path)._db as db:
-            db.execute("UPDATE state SET value = ? WHERE key = 'recovery'", (seen[0][1],))
-    assert [n for _, n in waits] == ["1", "2", "3"]
+            db.execute("UPDATE state SET value = ? WHERE key = 'recovery'",
+                       (json.dumps(seen[0][1]),))
+    assert [saved["reboots"] for _, saved in waits] == [1, 2, 3]
     assert waits[0][0] >= 6 and waits[1][0] >= 12 and waits[2][0] >= 24
 
     store = Store(path)  # and now it helps
