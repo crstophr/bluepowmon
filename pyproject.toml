@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bluepowmon"
-version = "0.1.0"
+version = "1.0.0"
 description = "BLE monitor and charge controller for a camper battery and charger"
 readme = "README.md"
 license = { text = "MIT" }
