@@ -24,6 +24,7 @@ from collections.abc import (
     Mapping,
 )
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Any, TypeVar
 
 from bluepowmon.adapter import Adapter, NoAdapter
@@ -90,6 +91,9 @@ CHARGING_OFF_MIN_SOC = 20
 # interval doubles with each further failure, up to the maximum. A reading ends that.
 BACKOFF_AFTER = 5
 BACKOFF_MAX_S = 900
+# Whether a battery that has not been read since the start is to be charged is not known, so
+# it is asked as often as usual, but only for so long.
+UNREAD_BACKOFF_S = 6 * 3600
 # The "SOC 24 h ago" comparison only uses a reading within this long of the
 # 24 h mark, so a gap in the data (service off, battery unreachable) is not
 # read as a fall in charge.
@@ -148,6 +152,15 @@ def replaced_state(devices: Iterable[Device], known: Mapping[str, str], complete
     kept = {k: v for k, v in known.items() if k not in state or complete
             or k.replace("limits", "limits_refused", 1) in known}
     return {**state, **kept, **unknown}
+
+
+class Miss(Enum):
+    """Why a poll gave no reading."""
+
+    AWAY = "the device was not heard, but others were"
+    DEAF = "no Bluetooth device at all is heard"
+    NO_SCAN = "Bluetooth scans fail"
+    NO_READING = "a device is found but gives no reading"
 
 
 class DeviceBusy(Exception):
@@ -213,6 +226,8 @@ class Runtime:
     save_options: Callable[[], None] = lambda: None  # write all present overrides
     keep_safe: Callable[[], None] = lambda: None  # see Service.keep_safe
     adapter: Adapter = field(default_factory=NoAdapter)
+    # told after each poll of a device; must not raise
+    polled: Callable[[DeviceMonitor], None] = lambda _monitor: None
     # what earlier runs saved could not be read, or was lost, when this one started
     saved_state_lost: bool = False
     # set when the service is stopping: no operation starts any more
@@ -264,8 +279,7 @@ class DeviceMonitor(ABC):
         self.last_poll_ok: bool | None = None  # it gave a reading; None = not polled yet
         self.failures = 0  # polls in a row without a reading
         self.last_error: str | None = None  # why the last read failed; None: it did not
-        # it failed because the device was not heard, or because the scan could not run
-        self.not_found = False
+        self.miss: Miss | None = None  # likewise, for the adapter
         # monotonic; the last time it gave a reading or did what an operation asked
         self.answered_at: float | None = None
         self._backed_off_at: float | None = None  # asked less often since then
@@ -428,6 +442,7 @@ class DeviceMonitor(ABC):
                 self._answer(waiters, self.last_poll_ok)
         self.polled = True
         self.progress_at = self._rt.mono()
+        self._rt.polled(self)
 
     def _count(self, ok: bool) -> None:
         self.failures = 0 if ok else self.failures + 1
@@ -456,6 +471,11 @@ class DeviceMonitor(ABC):
     @property
     def backed_off(self) -> bool:
         return self.interval_s > self._rt.poll.interval_s
+
+    @property
+    def not_found(self) -> bool:
+        """The last poll failed because the device was not heard, or the scan could not run."""
+        return self.miss not in (None, Miss.NO_READING)
 
     def heard(self) -> None:
         """The device was heard in a scan for another one. If it could not be found before,
@@ -531,18 +551,22 @@ class DeviceMonitor(ABC):
             return None
         except Exception as exc:
             log.exception("%s read failed", self.name)
-            self.last_error, self.not_found = without_addresses(repr(exc)), False
+            self.last_error, self.miss = without_addresses(repr(exc)), Miss.NO_READING
             return None
         self.reading, self.reading_at, self.last_error = r, self._rt.mono(), None
-        self.answered_at, self.not_found = self.reading_at, False
+        self.answered_at, self.miss = self.reading_at, None
         self._good_reads += 1
         return r
 
     async def _no_answer(self, exc: DriverError) -> None:
         """Why there is no reading in this poll. Holds the device's lock, as _read does."""
         self.last_error = without_addresses(str(exc))
-        self.not_found = isinstance(exc, DeviceNotFound | ScanFailed)
-        if isinstance(exc, DeviceNotFound):
+        if isinstance(exc, ScanFailed):
+            self.miss = Miss.NO_SCAN
+        elif not isinstance(exc, DeviceNotFound):
+            self.miss = Miss.NO_READING
+        else:
+            self.miss = Miss.AWAY if exc.others_heard else Miss.DEAF
             await self._rt.release([self.device.config.address])  # for the next poll
 
     def _post(self, events: list[AlertEvent]) -> None:
@@ -834,8 +858,10 @@ class BatteryMonitor(DeviceMonitor):
     @property
     def _may_back_off(self) -> bool:
         """Not if it may be waiting to be charged: its charging is off, or that is not
-        known."""
-        return self.reading is not None and self.reading.charge_mos_on
+        known, but see UNREAD_BACKOFF_S."""
+        if self.reading is None:
+            return self._rt.mono() - self._started >= UNREAD_BACKOFF_S
+        return self.reading.charge_mos_on
 
     async def _poll(self) -> None:
         self._limits_missed = None

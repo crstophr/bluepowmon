@@ -153,43 +153,28 @@ async def test_a_fault_in_what_is_told_does_not_end_the_scan(caplog):
     assert "boom" in caplog.text
 
 
-async def test_scans_that_hear_nothing_at_all_are_a_sign_of_trouble():
+@pytest.mark.parametrize("heard", [False, True])
+async def test_a_device_not_found_tells_whether_others_were_heard(heard):
     radio = Radio()
-    scan = SharedScanner(scanner_factory=radio, timeout=0.02)
-
-    async def once(heard=None):
+    scan = SharedScanner(scanner_factory=radio, timeout=0.05)
+    for others in (heard, not heard):  # what an earlier scan heard does not count
         find = asyncio.create_task(scan.find(BAT))
         await asyncio.sleep(0.01)
-        if heard:
-            radio.advert(heard)
-        with pytest.raises(DeviceNotFound):
+        if others:
+            radio.advert("AA:BB:CC:DD:EE:09")
+        with pytest.raises(DeviceNotFound) as caught:
             await find
-
-    await once()
-    await once()
-    assert scan.trouble() is None
-    await once()
-    assert scan.trouble() == "no Bluetooth device at all is heard"
-    await once("AA:BB:CC:DD:EE:09")  # a foreign one: the adapter works
-    assert scan.trouble() is None
-    await once()
-    assert scan.trouble() is None
+        assert caught.value.others_heard is others
 
 
-@pytest.mark.parametrize("hangs", [False, True])
-async def test_scans_that_cannot_be_started_are_a_sign_of_trouble(hangs):
-    class Broken:
+async def test_a_scan_that_does_not_start_hears_nothing():
+    class Hangs:
         async def start(self):
-            if hangs:
-                await asyncio.Event().wait()
-            raise RuntimeError("No powered Bluetooth adapters found")
+            await asyncio.Event().wait()
 
         async def stop(self):
             pass
 
-    scan = SharedScanner(scanner_factory=lambda _seen: Broken(), timeout=0.01)
-    for _ in range(3):
-        assert scan.trouble() is None
-        with pytest.raises(DeviceNotFound if hangs else ScanFailed):
-            await scan.find(BAT)
-    assert scan.trouble() == "Bluetooth scans fail"
+    with pytest.raises(DeviceNotFound) as caught:
+        await SharedScanner(scanner_factory=lambda _seen: Hangs(), timeout=0.01).find(BAT)
+    assert caught.value.others_heard is False

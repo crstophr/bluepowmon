@@ -4,10 +4,11 @@
 whether the adapter can be to blame at all, and does the step while nothing else uses the
 radio. Not tried on hardware yet.
 
-What is taken as a sign that the adapter or BlueZ is stuck: the last scans failed or heard
-nothing at all, a device is found but gives no reading, or a connection that BlueZ kept
-cannot be ended. If the scans hear other devices and only our own are missing, those are out
-of range or switched off, and a restart could not bring them back.
+What is taken as a sign that the adapter or BlueZ is stuck: scans fail or hear nothing at
+all, a device is found but gives no reading, or a connection that BlueZ kept cannot be ended.
+If the scans hear other devices and only our own are missing, those are out of range or
+switched off, and a restart could not bring them back. One poll proves little: a device at
+the edge of the range is found and then lost. So the signs must last, see ``_Run``.
 """
 from __future__ import annotations
 
@@ -16,13 +17,14 @@ import contextlib
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from bluepowmon.adapter import Adapter
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import BluetoothConfig
-from bluepowmon.monitor import Runtime
+from bluepowmon.monitor import DeviceMonitor, Miss, Runtime
 
 if TYPE_CHECKING:
     from bluepowmon.service import Service
@@ -43,10 +45,25 @@ OUTPUT_CHARS = 500  # of a command's output, in the log
 # (monitor.DRIVER_TIMEOUT_S), and a command or switching off and on, with a margin.
 PAUSE_MAX_S = 300.0
 
+# Polls of a device in a row that must point at the adapter. If there was one that did not
+# since the last reading, they must also be spread over FIRST_S.
+SIGNS = 3
+ALERT_REPEAT_S = 24 * 3600
+
 STATE_KEY = "recovery"
 ALERT_KEY = "bluetooth_recovery"
 NOTE_KEY = "bluetooth_restart"
 TITLE = "Bluetooth not working"
+AWAY_TITLE = "No device in reach"
+
+
+def duration(seconds: float) -> str:
+    """Whole units, rounded down from hours on."""
+    if seconds < 2 * 3600:
+        return f"{seconds / 60:.0f} min"
+    if seconds < 48 * 3600:
+        return f"{seconds // 3600:.0f} hours"
+    return f"{seconds // 86400:.0f} days"
 
 
 class Step(Enum):
@@ -77,33 +94,44 @@ class Recovery:
 
     def _start_over(self) -> None:
         self._index = self._rounds = 0
-        self._began = 0.0
+        self._began = self._stepped = 0.0
         self._due: float = FIRST_S
 
     def due(self, silent_s: float) -> bool:
         return silent_s >= self._due
 
-    def next(self, silent_s: float, since_boot_s: float) -> Step | None:
+    def next(self, silent_s: float, since_boot_s: float,
+             may_reboot: bool = True) -> Step | None:
         """The step to do now, if any; it then counts as done."""
         if not self.due(silent_s):
             return None
         _, step = self._steps[self._index]
         if self._index == 0:
             self._began = silent_s
+        self._stepped = silent_s
         self._index += 1
         if self._index < len(self._steps):
             # a step can be late, and the next one needs time to show whether it helped
             self._due = max(self._began + self._steps[self._index][0], silent_s + STEP_S)
         else:
-            self._due = silent_s + ROUND_PAUSES_S[min(self._rounds, len(ROUND_PAUSES_S) - 1)]
-            self._index = 0
-            self._rounds += 1
+            self._end_round()
         if step is Step.REBOOT:
-            if since_boot_s < min(REBOOT_UPTIME_S * 2**min(self.reboots, 10),
-                                  REBOOT_UPTIME_MAX_S):
+            if not may_reboot or since_boot_s < min(REBOOT_UPTIME_S * 2**min(self.reboots, 10),
+                                                    REBOOT_UPTIME_MAX_S):
                 return None  # its turn comes again in the next round
             self.reboots += 1
         return step
+
+    def _end_round(self) -> None:
+        self._due = self._stepped + ROUND_PAUSES_S[min(self._rounds, len(ROUND_PAUSES_S) - 1)]
+        self._index = 0
+        self._rounds += 1
+
+    def away(self) -> None:
+        """The devices are out of range, so there is nothing to cure. A round that has begun
+        ends; the next one keeps its distance, as this can come and go."""
+        if self._index > 0:
+            self._end_round()
 
     def good_reading(self) -> None:
         self.reboots = 0
@@ -153,21 +181,34 @@ def _refused(output: str) -> bool:
     return "authentication" in text or "access denied" in text or "not authorized" in text
 
 
+@dataclass
+class _Run:
+    """Polls of a device in a row that point at the adapter."""
+
+    reason: str  # of the last one
+    first: float  # monotonic; when the first and the last one ended
+    last: float
+    whole: bool  # so did all since the last reading of any device
+    count: int = 1
+
+    @property
+    def lasts(self) -> bool:
+        return self.count >= SIGNS and (self.whole or self.last - self.first >= FIRST_S)
+
+
 class Restarter:
     """Does the steps for the service."""
 
     def __init__(
         self, service: Service, rt: Runtime, cfg: BluetoothConfig, adapter: Adapter,
-        scan_trouble: Callable[[], str | None], saved: str | None,
+        saved: str | None,
         start_process: Callable[..., Awaitable[Any]] = asyncio.create_subprocess_exec,
     ) -> None:
-        """scan_trouble: what is wrong with the scans, None if they hear anything.
-        saved: the state of an earlier run."""
+        """saved: the state of an earlier run."""
         self._service = service
         self._rt = rt
         self._cfg = cfg
         self._adapter = adapter
-        self._scan_trouble = scan_trouble
         self._start_process = start_process
         self._recovery = Recovery(bool(cfg.recovery_command), bool(cfg.reboot_command), saved)
         # an earlier run rebooted the Pi, and there has been no reading since
@@ -177,6 +218,10 @@ class Restarter:
         self._steps = 0  # done since the last reading
         self._tried: Counter[str] = Counter()  # what they were
         self._stepped_at = self._started  # when the last one ended
+        self._runs: dict[str, _Run] = {}  # by device
+        self._innocent: set[str] = set()  # had a poll that did not point at the adapter...
+        self._judged_from: float | None = None  # ...since this answer of any device
+        self._off = False  # Bluetooth may be off, and is to be switched on
         self._last: dict[str, Any] | None = None  # see status
         self._count = 0
 
@@ -190,27 +235,56 @@ class Restarter:
         at = self._answered_at()
         return self._rt.mono() - (self._started if at is None else at)
 
+    def polled(self, monitor: DeviceMonitor) -> None:
+        """For Runtime.polled: judge what this poll gave."""
+        answered = self._answered_at()
+        if answered != self._judged_from:  # one that reads means that the adapter works
+            self._judged_from = answered
+            self._runs.clear()
+            self._innocent.clear()
+        if monitor.miss is None:
+            return
+        name, now = monitor.name, self._rt.mono()
+        reason = monitor.miss.value
+        if monitor.miss is Miss.AWAY:
+            if not self._adapter.release_failed:
+                self._runs.pop(name, None)
+                self._innocent.add(name)
+                return
+            reason = "a connection left over cannot be ended"
+        run = self._runs.get(name)
+        if run is None:
+            self._runs[name] = _Run(reason, now, now, name not in self._innocent)
+        else:
+            run.reason, run.last = reason, now
+            run.count += 1
+
     def _suspicion(self) -> str | None:
-        """Why the adapter may be to blame for the silence. None: the devices are away."""
-        trouble = self._scan_trouble()
-        if trouble is not None:
-            return trouble
-        if not all(m.not_found for m in self._service.devices.values()):
-            return "a device is found but gives no reading"
-        if self._adapter.release_failed:
-            return "a connection left over cannot be ended"
-        return None
+        """Why the adapter is probably to blame for the silence; None if it is not, or that
+        is not certain yet."""
+        return next((r.reason for r in self._runs.values() if r.lasts), None)
+
+    @property
+    def _away(self) -> bool:
+        """The last poll of each device says that it is out of range or off."""
+        return bool(self._innocent) and not self._runs
+
+    def _hears(self) -> bool:
+        """The last scans did hear a device, ours or another."""
+        return any(m.miss in (Miss.AWAY, Miss.NO_READING)
+                   for m in self._service.devices.values())
 
     def status(self) -> dict[str, Any]:
         """``state``: "ok", "silent" (no device gives a reading, and Bluetooth may be to
-        blame: ``reason``) or "away" (they do not, but other devices are heard). ``steps``:
+        blame: ``reason``, though it can take a while until that is certain enough to do
+        something) or "away" (they do not, but other devices are heard). ``steps``:
         what can be tried. ``last``: the last step of this run, None if there was none; its
         ``readings_back`` is whether a reading has come since. ``count``: steps in this run."""
         silent, reason = self._silent_s(), None
         state = "ok"
         if silent >= FIRST_S:
-            reason = self._suspicion()
-            state = "away" if reason is None else "silent"
+            state = "away" if self._away else "silent"
+            reason = self._suspicion() or next((r.reason for r in self._runs.values()), None)
         steps = [Step.POWER, *([Step.COMMAND] if self._cfg.recovery_command else []),
                  *([Step.REBOOT] if self._cfg.reboot_command else [])]
         return {
@@ -219,6 +293,21 @@ class Restarter:
             "last": None if self._last is None else dict(self._last)}
 
     # --- once a minute -------------------------------------------------------------
+
+    async def begin(self) -> None:
+        """Before the first poll: an earlier run can have been killed after it switched
+        Bluetooth off."""
+        if self._cfg.recover:
+            await self._switch_on()
+
+    async def _switch_on(self) -> bool:
+        """Whether it is on; if not, it is tried again at each check. Never raises."""
+        try:
+            self._off = not await self._adapter.switch_on()
+        except Exception:
+            log.warning("Bluetooth could not be switched on", exc_info=True)
+            self._off = True
+        return not self._off
 
     async def run(self) -> None:
         """Until cancelled. That is safe at any time: Bluetooth is then switched on again,
@@ -236,6 +325,11 @@ class Restarter:
         answered = self._answered_at()
         if answered is not None and answered >= self._stepped_at:
             self._came_back(answered)
+        if self._off and await self._switch_on():
+            for m in self._service.devices.values():
+                m.ask_afresh()
+        if self._away:
+            self._recovery.away()
         if self._steps:
             self._show()
         if self._recovery.due(self._silent_s()) and self._suspicion() is not None:
@@ -248,7 +342,7 @@ class Restarter:
         if self._steps:
             assert self._last is not None
             self._last["readings_back"] = True
-            self._note(f"Readings are back {(answered - self._stepped_at) / 60:.0f} min after "
+            self._note(f"Readings are back {duration(answered - self._stepped_at)} after "
                        "the last step")
             self._service.alerts.set(ALERT_KEY, Tier.WARNING, TITLE, None)
         elif self._rebooted:  # the alert was raised by that run
@@ -263,13 +357,20 @@ class Restarter:
 
     def _show(self) -> None:
         """Raise the alert, or bring it up to date."""
-        heard = self._scan_trouble() is None
         tried = ", ".join(what if n == 1 else f"{what} ({n} times)"
                           for what, n in self._tried.items())
+        silent = duration(self._silent_s())
+        if self._away:
+            self._service.alerts.set(
+                ALERT_KEY, Tier.WARNING, AWAY_TITLE,
+                f"No reading from any device for {silent}. They seem to be out of range or off: "
+                f"other Bluetooth devices are heard. Tried before: {tried}")
+            return
+        first = self._steps == 1 and not self._rebooted  # that run has told about it
         self._service.alerts.set(
-            ALERT_KEY, Tier.WARNING if self._steps == 1 else Tier.URGENT, TITLE,
-            f"No device has {'answered' if heard else 'been heard'} for "
-            f"{self._silent_s() / 60:.0f} min. Tried: {tried}")
+            ALERT_KEY, Tier.WARNING if first else Tier.URGENT, TITLE,
+            f"No device has {'answered' if self._hears() else 'been heard'} for {silent}. "
+            f"Tried: {tried}", repeat_s=ALERT_REPEAT_S)
 
     def _note(self, message: str) -> None:
         self._service.post(AlertEvent(self._rt.wall(), NOTE_KEY, Tier.INFO, "note", message))
@@ -304,7 +405,8 @@ class Restarter:
                 silent, reason = self._silent_s(), self._suspicion()
                 if reason is None or self._service.stopping:
                     return
-                step = self._recovery.next(silent, self._rt.mono())  # counts from the boot
+                # the clock counts from the boot; a reboot cannot help where scans work
+                step = self._recovery.next(silent, self._rt.mono(), not self._hears())
                 if step is None:
                     return
                 await asyncio.gather(*(m.close() for m in monitors))
@@ -320,7 +422,7 @@ class Restarter:
                 m.ask_afresh()
 
     async def _do(self, step: Step, silent_s: float, reason: str) -> None:
-        why = f"No reading from any device for {silent_s / 60:.0f} min ({reason})"
+        why = f"No reading from any device for {duration(silent_s)} ({reason})"
         self._last = {"at": self._rt.wall(), "step": step.value, "reason": reason,
                       "error": None, "readings_back": False}
         self._count += 1
@@ -331,6 +433,7 @@ class Restarter:
             what = "Bluetooth switched off and on"
             if not await self._adapter.cycle_power():
                 what, error = "Bluetooth could not be switched off and on", "see the log"
+                self._off = True  # perhaps
         elif step is Step.COMMAND:
             log.warning("%s: running recovery_command", why)
             error = await self._run(self._cfg.recovery_command)

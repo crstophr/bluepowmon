@@ -117,11 +117,15 @@ max_parallel = 4
 # What to do when no device has given a reading for 15 minutes. All of this acts on the Pi
 # itself, never on a battery or charger, so allow_writes does not matter here. It is done only
 # if Bluetooth may be to blame: scans fail or hear no device at all, not even a foreign one, a
-# device is found but gives no reading, or a connection left over cannot be ended. If other
+# device is found but gives no reading, or a connection left over cannot be ended. That must
+# be so in 3 polls in a row, over 15 minutes if the device was just missing before. If other
 # devices are heard, yours are out of range or off, and nothing is done.
+# The alert is sent at the first step, as urgent at the second, and then once a day at most;
+# urgent_repeat_s does not count for it.
 # true = switch Bluetooth off and on after 15 minutes. If there is still no reading, again
-# 1, 2 and 4 hours later, then every 6 hours. That takes no special right. false = do nothing,
-# also not the two commands below.
+# 1, 2 and 4 hours later, then every 6 hours. That takes no special right. Bluetooth that is
+# off is also switched on, at the start and then every minute until it works.
+# false = do nothing, also not the two commands below.
 recover = true
 # A command 15 minutes after that, in the same rhythm, for example
 #   ["systemctl", "restart", "bluetooth"]
@@ -130,6 +134,7 @@ recover = true
 recovery_command = []
 # And 15 minutes later this one, to restart the Pi, for example ["systemctl", "reboot"]
 # Only when the Pi has been up for 6 hours; 12, then 24 hours after reboots that did not help.
+# Never while any Bluetooth device is heard, also if none of yours can be connected to.
 reboot_command = []
 
 [notify]

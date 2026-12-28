@@ -145,6 +145,7 @@ class Rig:
     async def fake_sleep(self, s):
         self.sleeps.append(s)
         self.clock.advance(s)
+        await asyncio.sleep(0)  # a loop that only sleeps must let the others run
 
     async def polls(self, n, every=60.0):
         for i in range(n):
@@ -668,6 +669,9 @@ class Releases:
         if self.fails:
             raise RuntimeError("boom")
         return []
+
+    async def switch_on(self):
+        return True
 
 
 async def test_a_device_that_is_not_found_is_released(clock, store):
@@ -3933,3 +3937,11 @@ async def test_shutdown_sends_no_off(clock, store):
     await rig.svc.poll_once()
     await rig.svc.shutdown()
     assert b.writes == []
+
+
+@pytest.mark.parametrize("opened", [True, False])
+async def test_without_the_database_the_number_of_reboots_is_taken_as_high(
+        clock, store, opened):
+    rig = Rig(clock, store, config(), FakeBattery([bat()]), adapter=Releases([]),
+              database_error=None if opened else "no such disk")
+    assert rig.svc._restarter._recovery.snapshot() == ("0" if opened else "10")

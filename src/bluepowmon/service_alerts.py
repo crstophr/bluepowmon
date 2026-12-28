@@ -18,7 +18,7 @@ class _Active:
     title: str
     message: str
     since: float  # wall clock
-    sent_at: float  # monotonic
+    urgent_at: float | None = None  # monotonic; when it was last sent as urgent
 
 
 class ServiceAlerts:
@@ -33,10 +33,12 @@ class ServiceAlerts:
         self._repeat_s = repeat_s
         self._active: dict[str, _Active] = {}
 
-    def set(self, key: str, tier: Tier, title: str, message: str | None) -> None:
-        """A message raises the alert, also again if the tier is worse now, or repeats an
-        urgent one once repeat_s has passed; None clears it. Without an event, the message
-        still replaces the last one."""
+    def set(self, key: str, tier: Tier, title: str, message: str | None,
+            repeat_s: float | None = None) -> None:
+        """A message raises the alert, also again if it becomes urgent, or repeats an urgent
+        one once repeat_s has passed; None clears it. One that is urgent on and off is sent
+        as such only once in that time. Without an event, the message still replaces the last
+        one. repeat_s: instead of the common one."""
         mono, wall = self._mono(), self._wall()
         alert = self._active.get(key)
         if message is None:
@@ -45,18 +47,19 @@ class ServiceAlerts:
                 self._post(AlertEvent(wall, key, alert.tier, "cleared", f"Cleared: {alert.title}"))
             return
         if alert is None:
-            self._active[key] = _Active(tier, title, message, wall, mono)
+            self._active[key] = _Active(tier, title, message, wall,
+                                        mono if tier is Tier.URGENT else None)
             self._post(AlertEvent(wall, key, tier, "raised", message))
             return
-        worse = list(Tier).index(tier) < list(Tier).index(alert.tier)
+        rises = alert.tier is not tier
         alert.tier, alert.title, alert.message = tier, title, message
-        if worse:
-            alert.sent_at = mono
-            self._post(AlertEvent(wall, key, tier, "raised", message))
+        if tier is not Tier.URGENT:
             return
-        if tier is Tier.URGENT and mono - alert.sent_at >= self._repeat_s():
-            alert.sent_at = mono
-            self._post(AlertEvent(wall, key, tier, "repeat", message))
+        repeat_s = self._repeat_s() if repeat_s is None else repeat_s
+        if alert.urgent_at is None or mono - alert.urgent_at >= repeat_s:
+            alert.urgent_at = mono
+            self._post(AlertEvent(
+                wall, key, tier, "raised" if rises else "repeat", message))
 
     def active(self) -> list[dict[str, str]]:
         """Those active now, the oldest first."""

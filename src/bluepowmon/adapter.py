@@ -41,6 +41,9 @@ class Adapter(Protocol):
     async def cycle_power(self) -> bool:
         """Switch Bluetooth off and on again. Ends all connections. Whether it worked."""
 
+    async def switch_on(self) -> bool:
+        """Switch on what is off. False if that did not work or there is no adapter."""
+
 
 class NoAdapter:
     """Where there is no BlueZ, and for tests and the demonstration."""
@@ -51,6 +54,9 @@ class NoAdapter:
         return []
 
     async def cycle_power(self) -> bool:
+        return False
+
+    async def switch_on(self) -> bool:
         return False
 
 
@@ -170,13 +176,19 @@ class BluezAdapter:
         await self._sleep(POWER_ON_S)
         return off and on
 
-    async def _power(self, on: bool) -> bool:
+    async def switch_on(self) -> bool:
+        return await self._power(True, only_if_off=True)
+
+    async def _power(self, on: bool, only_if_off: bool = False) -> bool:
         """Whether there is an adapter, and all took it."""
         results: list[bool] = []
 
         async def work(bus: Any) -> None:
             for path, interfaces in (await bus.managed()).items():
                 if _ADAPTER not in interfaces:
+                    continue
+                if only_if_off and interfaces[_ADAPTER].get("Powered"):
+                    results.append(True)
                     continue
                 try:
                     await bus.power(path, on)

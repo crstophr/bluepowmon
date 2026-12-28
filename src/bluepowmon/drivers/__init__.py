@@ -59,6 +59,11 @@ class DriverError(Exception):
 class DeviceNotFound(DriverError):
     """The device was not heard, so no connection was tried."""
 
+    def __init__(self, message: str = "device not found", others_heard: bool = False) -> None:
+        """others_heard: the scan did hear another device, so the adapter works."""
+        super().__init__(message)
+        self.others_heard = others_heard
+
 
 class ScanFailed(DriverError):
     """The scan could not run, so whether the device is there is not known."""

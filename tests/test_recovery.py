@@ -53,6 +53,40 @@ def test_steps_that_come_late_are_still_apart():
         (300, P), (315, C), (330, R), (390, P), (405, C), (420, R)]
 
 
+def test_a_step_that_comes_late_moves_the_next_one():
+    r = Recovery(True, True)
+    assert r.next(900, UP) is P and r.next(2600, UP) is C
+    assert r.next(3499, UP) is None
+    assert r.next(3500, UP) is R
+
+
+def test_an_absence_ends_the_round_but_not_the_waits():
+    r = Recovery(True, True)
+    r.away()  # before any step: nothing to end
+    assert r.next(900, UP) is P
+    r.away()
+    r.away()
+    assert not r.due(900 + 3599) and r.next(4500, UP) is P  # not the command
+    assert r.next(5400, UP) is C
+    r.away()
+    assert not r.due(5400 + 7199) and r.next(5400 + 7200, UP) is P
+    r.good_reading()
+    assert r.next(900, UP) is P and r.next(1800, UP) is C
+
+
+def test_a_reboot_that_is_not_allowed_is_not_counted():
+    r = Recovery(False, True)
+    assert r.next(900, UP) is P and r.next(2700, UP, may_reboot=False) is None
+    assert r.snapshot() == "0" and r.next(2700 + 3600, UP) is P
+
+
+@pytest.mark.parametrize(("seconds", "text"), [
+    (900, "15 min"), (7140, "119 min"), (7200, "2 hours"), (47.9 * HOUR, "47 hours"),
+    (48 * HOUR, "2 days"), (432480, "5 days")])
+def test_how_a_long_time_is_written(seconds, text):
+    assert recovery.duration(seconds) == text
+
+
 def test_no_reboot_within_6_hours_of_a_boot():
     found = steps(Recovery(False, True), 24 * HOUR, boot_s=0)
     # its turns: 0:45, 2:15, 4:45, 9:15, ...

@@ -304,3 +304,33 @@ async def test_a_bus_that_did_not_connect_is_closed_too(dbus):
     dbus.connect_error = OSError("refused")
     assert await BluezAdapter().release([ONE]) == []
     assert dbus.sent == [] and dbus.closed == 1
+
+
+def switched(on):
+    return {"org.bluez.Adapter1": {"Powered": on}}
+
+
+async def test_only_what_is_off_is_switched_on():
+    hci0, hci1 = "/org/bluez/hci0", "/org/bluez/hci1"
+    bus = Bus(adapters=(hci0, hci1))
+    assert await made(bus).switch_on() is True and bus.done == []
+    bus.objects[hci1] = switched(False)
+    assert await made(bus).switch_on() is True and bus.done == [(hci1, True)]
+    bus.fail.add((hci1, True))
+    assert await made(bus).switch_on() is False
+
+
+@pytest.mark.parametrize("bus", [Bus(adapters=()), Bus(fail=[("/", "managed")])])
+async def test_an_adapter_that_is_not_there_is_not_on(bus):
+    assert await made(bus).switch_on() is False
+
+
+async def test_what_is_sent_to_switch_on_an_adapter_that_is_off(dbus):
+    dbus.replies["GetManagedObjects"][0]["/org/bluez/hci0"]["org.bluez.Adapter1"][
+        "Powered"] = dbus.Variant("b", False)
+    assert await BluezAdapter().switch_on() is True
+    assert dbus.sent == [MANAGED, set_power(True)]
+
+
+async def test_no_adapter_is_never_on():
+    assert await NoAdapter().switch_on() is False

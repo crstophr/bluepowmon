@@ -143,7 +143,6 @@ class Service:
         being_replaced: bool = False,
         changed: Collection[tuple[str, str]] = (),
         adapter: Adapter | None = None,
-        scan_trouble: Callable[[], str | None] = lambda: "no device is heard",
     ) -> None:
         """drivers: one per enabled device, by device name.
         database_error: why the database could not be opened. ``store`` is then one in
@@ -152,8 +151,7 @@ class Service:
         the alert only if that fails.
         changed: (target, key) of the options in ``store`` that an earlier run changed; the
         others were not known to it.
-        adapter: None does nothing.
-        scan_trouble: see Restarter."""
+        adapter: None does nothing."""
         self.database_error = database_error
         # the options in the database have not been seen in this run
         self.saved_options_due = (
@@ -235,7 +233,8 @@ class Service:
         self._restarter: Restarter | None = None
         if adapter is not None and not isinstance(adapter, NoAdapter):
             self._restarter = Restarter(
-                self, self._rt, cfg.bluetooth, adapter, scan_trouble, self._saved_recovery())
+                self, self._rt, cfg.bluetooth, adapter, self._saved_recovery())
+            self._rt.polled = self._restarter.polled
         if self.saved_options_due:
             log.warning("the saved mode and options could not be read, the config file applies: "
                         "the database cannot be opened: %s", database_error)
@@ -808,6 +807,8 @@ class Service:
         self._report_cut_off()  # before anything is awaited, so no new change has begun
         # no session is open yet, so what is connected is left over from a run that was killed
         await self._rt.release([m.device.config.address for m in self.devices.values()])
+        if self._restarter is not None:
+            await self._restarter.begin()
         now = self._delivered_at = self._mono()
         for name, monitor in self.devices.items():
             monitor.progress_at = now

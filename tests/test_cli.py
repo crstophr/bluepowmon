@@ -741,7 +741,6 @@ def test_run_passes_the_adapter_on_and_what_the_scan_hears(tmp_path, monkeypatch
         monkeypatch.setattr(self.devices["charger"], "heard", lambda: heard.append(1))
         scanners[0].on_heard("AA:BB:CC:DD:EE:02")
         await self._rt.release(["x"])
-        assert self._restarter._scan_trouble == scanners[0].trouble
         assert self.bluetooth["state"] == "ok"
         checked.append(1)
 

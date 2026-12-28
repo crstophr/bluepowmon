@@ -92,3 +92,18 @@ def test_a_worse_tier_is_told_at_once(rig):
     rig.set("four", Tier.WARNING)  # not when it gets better
     assert [(e.tier, e.kind, e.message) for e in rig.events] == [
         (Tier.WARNING, "raised", "one"), (Tier.URGENT, "raised", "two")]
+
+
+def test_an_alert_can_have_a_repeat_time_of_its_own(rig):
+    rig.repeat_s = 60
+    for rig.t in range(0, 7200, 60):
+        rig.alerts.set("k", Tier.URGENT, "the title", "m", repeat_s=3600)
+    assert [e.kind for e in rig.events] == ["raised", "repeat"]
+
+
+def test_a_level_that_goes_up_and_down_is_not_told_each_time(rig):
+    for rig.t in range(0, 7200, 600):
+        rig.set("away", Tier.WARNING)
+        rig.set("bad", Tier.URGENT)
+    assert [(e.tier, e.kind) for e in rig.events] == [
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised"), (Tier.URGENT, "raised")]
