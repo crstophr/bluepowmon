@@ -2112,11 +2112,11 @@ async def test_a_replaced_database_is_a_fault_for_a_week(rig):
     assert found["since"] == service_of(rig)["database"]["repaired"]
     restored["options"] = True
     assert fault(rig, "database_repaired")["message"].endswith(
-        "may be missing. The saved mode and options were those of that backup")
+        "may be missing. The saved mode and options were those of a backup")
     restored["backup"] = None  # the name of the file did not tell
     assert fault(rig, "database_repaired")["message"] == (
         "The database was replaced by a backup of unknown date, so readings may be missing. "
-        "The saved mode and options were those of that backup")
+        "The saved mode and options were those of a backup")
     restored |= {"from_backup": False, "options": False}
     assert fault(rig, "database_repaired")["message"] == (
         "The database was damaged and there was no good backup, so the history starts again "

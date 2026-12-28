@@ -25,7 +25,15 @@ from bluepowmon.control_api import PROPOSAL_S, ControlApi
 from bluepowmon.drivers import Driver, DriverError
 from bluepowmon.drivers.registry import load_driver
 from bluepowmon.drivers.scan import SharedScanner
-from bluepowmon.keeper import Keeper, backup_folder, date_of, fill_restored
+from bluepowmon.keeper import (
+    Keeper,
+    backup_folder,
+    date_of,
+    fill_restored,
+    mode_text,
+    modes_of,
+    saved_options,
+)
 from bluepowmon.listener import serve, unless_stopped
 from bluepowmon.monitor import cold_unknown, replaced_state
 from bluepowmon.notify import HTTP_TIMEOUT_S
@@ -366,18 +374,37 @@ async def _run(cfg: Config) -> int:
         store.close()
 
 
-def _tell_choice(found: list[backup.Found], source: Path) -> None:
+def _tell_choice(cfg: Config, found: list[backup.Found], choice: backup.Choice,
+                 stop: Callable[[], bool]) -> None:
     """Why this one, and which others there are."""
-    if backup.passed_over(found, source):
-        print("It is not the newest: a newer one has far fewer readings, so it is probably of a "
-              "new database that was made after this one")
+    if choice.newer:
+        print("It is not the newest: a newer one has less than a tenth of the readings of "
+              "another, so it is probably of a new database that was made after that one")
     else:
         print("It is the newest one that is good")
-    for f in sorted(found, key=lambda f: f.path.name, reverse=True):
-        count = "cannot be read" if f.readings is None else f"{f.readings} readings"
-        print(f"  {'taken' if f.path == source else 'other'}: {f.path.name}, {count}")
+    for f in found:
+        text = "cannot be counted" if f.readings is None else f"{f.readings} readings"
+        if f.path in choice.damaged:
+            text = "damaged"
+        elif f in choice.newer:
+            try:
+                saved = backup.saved_state(f.path, OPTIONS_KEY, stop)
+                text += f", {mode_text(cfg.devices, saved)}"
+            except (sqlite3.Error, OSError):
+                text += ", its mode cannot be read"
+        print(f"  {'taken' if f.path == choice.source else 'other'}: {f.path.name}, {text}")
     if len(found) > 1:
         print("To take another one, stop the service and use --from FILE")
+
+
+def _tell_options(cfg: Config, options: str | None) -> None:
+    """Those that the backup has brought back."""
+    for name, mode in modes_of(cfg.devices, options).items():
+        print(f"The mode of {name} is now {mode}")
+    others = [f"{target} {key} = {value}" for target, saved in saved_options(options).items()
+              for key, value in saved.items() if key != "mode"]
+    if others:
+        print(f"The other options that it brings back: {', '.join(others)}")
 
 
 def _restore(cfg: Config, chosen: str | None) -> int:
@@ -389,20 +416,23 @@ def _restore(cfg: Config, chosen: str | None) -> int:
     sidecar = Sidecar(cfg.db_path)
     kept = sidecar.read()
     found: list[backup.Found] = []
+    choice: backup.Choice | None = None
     try:
         if chosen is None:
-            found = backup.ranked(folder, never)
-            source = backup.first_good(found, never)
-            if source is None:
+            found = backup.listed(folder, never)
+            choice = backup.choose(found, never)
+            if choice is None:
                 print(f"error: there is no good backup in {folder}; nothing was changed",
                       file=sys.stderr)
                 return 1
+            source = choice.source
         else:
             source = Path(chosen).absolute()
             if source.exists() and Path(cfg.db_path).exists() and source.samefile(cfg.db_path):
                 raise OSError("that is the database itself")
             if (wrong := backup.check_backup(source, never)) is not None:
                 raise OSError(f"{source} is damaged: {wrong}")
+        options = backup.saved_state(source, OPTIONS_KEY, never)
         aside = backup.restore(
             cfg.db_path, source, never, now=now, label="before-restore",
             fill=lambda store, aside: fill_restored(
@@ -412,8 +442,9 @@ def _restore(cfg: Config, chosen: str | None) -> int:
         print(f"error: the backup was not restored: {exc}", file=sys.stderr)
         return 1
     print(f"The database is now the backup of {date_of(source)}: {source}")
-    if found:
-        _tell_choice(found, source)
+    if choice is not None:
+        _tell_choice(cfg, found, choice, never)
+    _tell_options(cfg, options)
     if aside.exists():
         print(f"The one from before is kept as {aside}")
     print("Charging is not switched on until each battery has been seen warm enough")

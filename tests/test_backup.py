@@ -323,6 +323,11 @@ def test_put_aside_again_after_it_was_cut_off(tmp_path):
     assert names(tmp_path) == ["x.db.corrupt-5", "x.db.corrupt-5-wal"]
 
 
+def newest_good(folder, stop):
+    choice = backup.choose(backup.listed(folder, stop), stop)
+    return choice and choice.source
+
+
 def test_the_newest_by_name_that_is_good_is_chosen(tmp_path):
     folder = tmp_path / "backups"
     old, newer, newest = touch(folder, 7, 0, -400)
@@ -330,12 +335,12 @@ def test_the_newest_by_name_that_is_good_is_chosen(tmp_path):
     shutil.copy(tmp_path / "y.db", old)
     shutil.copy(tmp_path / "y.db", newest)  # its name is in the future; the clock may be old
     newer.write_bytes(b"no database " * 1000)
-    assert backup.newest_good(folder, never) == newest
+    assert newest_good(folder, never) == newest
     newest.write_bytes(b"")  # SQLite calls that a sound database
-    assert backup.newest_good(folder, never) == old
+    assert newest_good(folder, never) == old
     old.unlink()
-    assert backup.newest_good(folder, never) is None
-    assert backup.newest_good(tmp_path / "away", never) is None
+    assert newest_good(folder, never) is None
+    assert newest_good(tmp_path / "away", never) is None
 
 
 def test_a_backup_that_cannot_be_read_is_tried_twice_and_skipped(tmp_path, monkeypatch):
@@ -348,10 +353,10 @@ def test_a_backup_that_cannot_be_read_is_tried_twice_and_skipped(tmp_path, monke
             raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(backup, "check_backup", check)
-    assert backup.newest_good(tmp_path / "backups", never) == older
+    assert newest_good(tmp_path / "backups", never) == older
     assert asked == [newer, newer, older]
     with pytest.raises(sqlite3.OperationalError):  # stopped, not unreadable
-        backup.newest_good(tmp_path / "backups", lambda: True)
+        newest_good(tmp_path / "backups", lambda: True)
 
 
 def holding(path, readings, pruned=0):
@@ -367,21 +372,35 @@ def holding(path, readings, pruned=0):
     store.close()
 
 
+def choice_of(folder, own=()):
+    """Which, how many readings the newer ones have that were passed over, and the damaged."""
+    choice = backup.choose(backup.listed(folder, never), never, own)
+    return choice.source, [f.readings for f in choice.newer], choice.damaged
+
+
 def test_one_as_good_as_empty_is_the_last_choice(tmp_path):
     folder = tmp_path / "backups"
     oldest, old, small, empty = made = touch(folder, 21, 14, 7, 0)
     for path, readings in zip(made, (300, 290, 20, 0), strict=True):
         holding(path, readings)
-    found = backup.ranked(folder, never)
-    assert [(f.path, f.readings) for f in found] == [
-        (old, 290), (oldest, 300), (empty, 0), (small, 20)]
-    assert backup.newest_good(folder, never) == old
-    assert [f.path for f in backup.passed_over(found, old)] == [empty, small]
+    assert [f.path for f in backup.listed(folder, never)] == [empty, small, old, oldest]
+    assert choice_of(folder) == (old, [0, 20], set())
     for path in (old, oldest):  # better than nothing
         path.write_bytes(b"no database " * 1000)
-    found = backup.ranked(folder, never)
-    assert backup.first_good(found, never) == small
-    assert [f.path for f in backup.passed_over(found, small)] == [empty]
+    assert choice_of(folder) == (small, [0], set())
+
+
+def test_its_own_come_first_whatever_they_have(tmp_path):
+    folder = tmp_path / "backups"
+    long, own, newer, other = made = touch(folder, 21, 14, 7, 0)
+    for path, readings in zip(made, (300, 20, 1, 5), strict=True):
+        holding(path, readings)
+    names = [own.name, newer.name]
+    assert choice_of(folder, names) == (newer, [5], set())
+    newer.write_bytes(b"no database " * 1000)
+    assert choice_of(folder, names) == (own, [5], {newer})
+    own.write_bytes(b"")
+    assert choice_of(folder, names) == (long, [5], {newer, own})
 
 
 def test_readings_that_were_removed_still_count(tmp_path):
@@ -389,8 +408,8 @@ def test_readings_that_were_removed_still_count(tmp_path):
     old, new = touch(folder, 7, 0)
     holding(old, 300)
     holding(new, 310, pruned=310)
-    assert backup.newest_good(folder, never) == new
-    assert backup.ranked(folder, never)[0].readings == 310
+    assert newest_good(folder, never) == new
+    assert backup.listed(folder, never)[0].readings == 310
 
 
 def test_a_shorter_history_that_is_not_far_shorter_is_no_reason(tmp_path):
@@ -398,7 +417,7 @@ def test_a_shorter_history_that_is_not_far_shorter_is_no_reason(tmp_path):
     old, new = touch(folder, 7, 0)
     holding(old, 300)
     holding(new, 30)
-    assert backup.newest_good(folder, never) == new
+    assert newest_good(folder, never) == new
 
 
 def restored(tmp_path):

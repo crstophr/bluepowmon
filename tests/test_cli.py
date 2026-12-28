@@ -568,20 +568,82 @@ def test_restore_takes_the_newest_good_backup(tmp_path, backups, capsys, monkeyp
     assert len(list(new.parent.iterdir())) == 3
 
 
-def test_restore_says_why_it_does_not_take_the_newest(tmp_path, backups, capsys):
-    old, new = backups
-    old.unlink()
-    store = Store(str(tmp_path / "old.db"))
-    for n in range(20):
-        store.add_battery("house", dataclasses.replace(demo_data.battery(NOW), ts=float(n)))
+def history(tmp_path, days, readings, **options):
+    """A backup of a database of its own, made so many days ago."""
+    path = tmp_path / f"{days}.db"
+    store = Store(str(path))
+    for n in range(readings):
+        store.add_battery("house", dataclasses.replace(
+            demo_data.battery(NOW), ts=float(n), details={"x": f"READING-{n}-"}))
+    store.set_state("mark", str(days))
+    if options:
+        store.set_state("options", json.dumps(options))
     store.close()
-    backup.make(str(tmp_path / "old.db"), old.parent, NOW - 7 * 86400, lambda: False)
+    return backup.make(str(path), tmp_path / "backups", NOW - days * 86400, lambda: False)
+
+
+def lose_a_page(path):
+    data = path.read_bytes()
+    at = data.index(b"READING-") // 4096 * 4096
+    path.write_bytes(data[:at] + b"\xa5" * 4096 + data[at + 4096:])
+
+
+TENTH = "a newer one has less than a tenth of the readings"
+
+
+def test_restore_says_why_it_does_not_take_the_newest(tmp_path, capsys):
+    old = history(tmp_path, 7, 20, battery={"mode": "storage", "low_soc": 41},
+                  service={"poll_interval_s": 30})
+    new = history(tmp_path, 1, 0, battery={"mode": "travel"})
+    newest = tmp_path / "backups" / backup.file_name(NOW)
+    newest.write_bytes(b"no database " * 999)
     assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
-    assert mark_of(tmp_path) == ["old"]
+    assert mark_of(tmp_path) == ["7"]
     out = capsys.readouterr().out
-    assert "not the newest: a newer one has far fewer readings" in out and "--from" in out
-    assert f"taken: {old.name}, 20 readings" in out and f"other: {new.name}, 0 readings" in out
-    assert f"other: {backup.file_name(NOW)}, cannot be read" in out
+    assert "It is not the newest: " + TENTH in out and "--from" in out
+    assert "The mode of battery is now storage\n" in out
+    assert "battery low_soc = 41, service poll_interval_s = 30" in out
+    assert f"taken: {old.name}, 20 readings\n" in out
+    assert f"other: {new.name}, 0 readings, mode of battery: travel\n" in out
+    assert f"other: {newest.name}, damaged" in out
+
+
+def test_restore_tells_the_mode_of_the_config_file_and_of_a_chosen_file(tmp_path, capsys):
+    old = history(tmp_path, 7, 5, battery={"mode": "storage"})
+    history(tmp_path, 1, 5)
+    assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "It is the newest one that is good" in out and "storage" not in out
+    assert "The mode of battery is now travel (config file)\n" in out
+    assert "other options" not in out
+    assert cli.main(["restore", "--config", write_config(tmp_path), "--from", str(old)]) == 0
+    assert "The mode of battery is now storage\n" in capsys.readouterr().out
+
+
+def test_one_that_cannot_be_counted_keeps_its_place(tmp_path, capsys, monkeypatch):
+    history(tmp_path, 8, 30)
+    new = history(tmp_path, 1, 33)
+    real = backup._readings
+    monkeypatch.setattr(
+        backup, "_readings", lambda path, stop: None if path == new else real(path, stop))
+    assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert mark_of(tmp_path) == ["1"] and "It is the newest one that is good" in out
+    assert f"taken: {new.name}, cannot be counted" in out
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_a_damaged_backup_does_not_put_others_last(tmp_path, capsys, damaged):
+    large, middle, newest = (
+        history(tmp_path, days, n) for days, n in ((15, 400), (8, 44), (1, 36)))
+    if damaged:
+        lose_a_page(large)
+    assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert mark_of(tmp_path) == (["1"] if damaged else ["8"])
+    assert ("It is the newest one that is good" in out) == damaged
+    assert (TENTH in out) != damaged
+    assert (f"other: {large.name}, damaged" in out) == damaged
 
 
 def test_restore_from_a_file(tmp_path, backups, capsys):

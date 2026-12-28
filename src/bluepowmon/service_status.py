@@ -188,7 +188,7 @@ def service_status(
         at, source = datetime.fromisoformat(restored["at"]).timestamp(), restored["backup"]
         if abs(service.now() - at) >= REPAIRED_S:  # abs: the clock may have been wrong then
             return None
-        options = (". The saved mode and options were those of that backup"
+        options = (". The saved mode and options were those of a backup"
                    if restored["saved_options"] else "")
         if source is not None:
             text = (f"The database was replaced by the backup of {source[:10]} {source[11:16]} "

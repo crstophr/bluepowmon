@@ -22,7 +22,7 @@ from bluepowmon.control_api import ApiError, ControlApi
 from bluepowmon.drivers import Field
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.keeper import MEMORY_KEEP_S, ROUND_S, Keeper
-from bluepowmon.monitor import ENDED
+from bluepowmon.monitor import ENDED, replaced_state
 from bluepowmon.readings import ColdLimits
 from bluepowmon.safety import Sidecar
 from bluepowmon.store import Store
@@ -1638,6 +1638,10 @@ class OnNewCard(Backups):
         self.file = file
         lost = tmp_path / "lost.db"
         demo_data.make(str(lost), 3, interval_s=600, end=self.clock.wall() - 9 * DAY_S)
+        store = Store(str(lost))
+        store.set_state("options", json.dumps({"battery": {"mode": "storage", "low_soc": 44}}))
+        store._db.execute("PRAGMA journal_mode = DELETE").fetchall()  # as backup.make does
+        store.close()
         self.dir.mkdir(parents=True)
         self.lost = [self.dir / backup.file_name(self.clock.wall() - days * DAY_S)
                      for days in (15, 8)]
@@ -1653,26 +1657,146 @@ class OnNewCard(Backups):
             store.close()
             shutil.copy(self.prepared, self.path)
 
+    async def weeks(self, n):
+        """Of use, each with a backup."""
+        for _ in range(n):
+            await self.polls(3)
+            assert MADE in await self.round()
+            self.passes(7 * DAY_S)
+
+    def start_damaged(self):
+        """Another run, as cli.py makes it if the database is found damaged at the start."""
+        self.store.close()
+        found, self.store = backup.salvage(self.path), Store(":memory:")
+        self.store.put(replaced_state(self.svc.config.devices, found.state, found.state_complete),
+                       found.changes, found.outbox)
+        self.rig = Rig(self.clock, self.store, self.svc.config, self.battery,
+                       database_error="damaged", being_replaced=True)
+        self.svc, self.bat = self.rig.svc, self.rig.bat
+        self.keeper = Keeper(self.svc, self.store, self.svc.config, mono=self.clock.mono,
+                             damage="damaged", rescued=found)
+        self.passes(3600)
+
+    def repaired(self):
+        [event] = [e for e in self.store.events(0) if e["key"] == "database_repaired"]
+        return event["message"]
+
 
 async def test_a_new_database_keeps_its_hands_off_older_backups(tmp_path):
     s = await OnNewCard(tmp_path, None, keep=1).start()  # made by open_store
     try:
         assert s.keeper._own == [] and s.store.latest_battery("battery") is None
-        for _ in range(3):
-            await s.polls(3)
-            assert MADE in await s.round()
-            s.passes(7 * DAY_S)
+        await s.weeks(3)
         assert all(p.exists() for p in s.lost) and len(s.files()) == 3
-        assert backup.newest_good(s.dir, lambda: False) == s.lost[1]
         damage_live(s)
         notice(s)
-        assert await s.round() == [REPAIRED]
-        assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.lost[1])
-        [event] = [e for e in s.store.events(0) if e["key"] == "database_repaired"]
-        assert "The newer backup of 2027-01-" in event["message"]
-        assert "has far fewer readings (" in event["message"]
+        assert REPAIRED in await s.round()
+        # the older ones were not in use before the damage either
+        assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.dir / s.files()[-1])
+        assert "was not used" not in s.repaired() and s.bat.mode.value == "travel"
+        await s.weeks(3)
+        assert all(p.exists() for p in s.lost) and len(s.files()) == 3
     finally:
         s.store.close()
+
+
+@pytest.mark.parametrize("newest_good", [True, False])
+async def test_a_longer_history_comes_back_without_its_old_mode(tmp_path, newest_good):
+    """The list of its own backups cannot be read, nor can the options."""
+    s = await OnNewCard(tmp_path, None, keep=9).start()
+    try:
+        await s.weeks(1)
+        s.svc.set_option("battery", "low_soc", 41)
+        await s.weeks(2)
+        made = s.files()[2:]
+        if not newest_good:
+            (s.dir / made[-1]).write_bytes(b"no database " * 1000)
+        with open(s.path, "wb") as f:
+            f.write(b"not a database\n" * 200)
+        s.start_damaged()
+        s.svc.config = replace(s.svc.config, backup=BackupConfig(keep=1))
+        s.keeper._backups = s.svc.config.backup
+        assert REPAIRED in await s.round()
+        assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.lost[1])
+        assert s.bat.mode.value == "travel" and s.bat.control.low_soc == 41
+        assert json.loads(s.saved("options")) == {"battery": {"low_soc": 41}}
+        told = s.repaired()
+        assert "was not used, because it has only " in told
+        assert "less than a tenth of those of another" in told
+        assert "it is still there" in told and "(mode of battery: travel (config file))" in told
+        date = keeper_module.date_of(s.dir / made[-1 if newest_good else -2])
+        assert f"those of the backup of {date}" in told
+        await s.weeks(3)
+        assert set(made) <= set(s.files()) and s.lost[0].exists()
+        assert len(s.files()) == 1 + 3 + 1  # the restored one was its own, and has gone
+    finally:
+        s.store.close()
+
+
+async def test_a_damaged_file_that_was_away_at_the_start_still_tells_its_own(tmp_path):
+    s = await OnNewCard(tmp_path, None, keep=9).start()
+    try:
+        await s.weeks(1)
+        damage_live(s)
+        s.store.close()
+        s.store = Store(":memory:")
+        s.rig = Rig(s.clock, s.store, s.svc.config, s.battery, database_error="card gone")
+        s.svc, s.bat = s.rig.svc, s.rig.bat
+        s.keeper = Keeper(s.svc, s.store, s.svc.config, mono=s.clock.mono)
+        s.passes(3600)
+        s.keeper._damage = "damaged"
+        assert REPAIRED in await s.round()
+        assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.dir / s.files()[-1])
+    finally:
+        s.store.close()
+
+
+async def test_the_message_names_the_mode_that_a_backup_brings_back(tmp_path):
+    s = await OnNewCard(tmp_path, "empty").start()
+    try:
+        assert "(mode of battery: storage)" in s.repaired() and s.bat.mode.value == "storage"
+    finally:
+        s.store.close()
+
+
+async def test_options_that_were_never_changed_are_not_replaced_by_old_ones(tmp_path):
+    """All of its state can be read, and there are no options in it."""
+    s = await OnNewCard(tmp_path, "{}").start()
+    try:
+        await s.polls(3)
+        s.store.put({"options": None, "backup": None})
+        damage_live(s)
+        s.start_damaged()
+        assert s.keeper._rescued.state_complete
+        assert REPAIRED in await s.round()
+        assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.lost[1])
+        assert s.bat.mode.value == "travel" and "storage" not in s.saved("options")
+    finally:
+        s.store.close()
+
+
+async def test_one_that_is_newer_than_the_restored_one_is_not_its_own(broken):
+    """It has readings that the database does not have."""
+    s = await broken(keep=1)
+    [good] = s.files()
+    newer = s.earlier(days=1)
+    assert s.keeper._own == [good, newer]
+    notice(s)
+    assert await s.round() == [REPAIRED]
+    assert s.keeper._own == [good]
+    s.passes(7 * DAY_S)
+    for _ in range(3):
+        assert await s.round() == [MADE]
+        s.passes(7 * DAY_S)
+    assert newer in s.files() and len(s.files()) == 2
+
+
+async def test_nor_after_the_command(tmp_path):
+    source, newer, older = (tmp_path / backup.file_name(WALL0 + n * DAY_S) for n in (0, 1, -1))
+    with contextlib.closing(Store(":memory:")) as store:
+        store.set_state("backup", json.dumps({"own": [older.name, newer.name]}))
+        keeper_module.fill_restored(store, source, tmp_path / "aside", WALL0, ())
+        assert json.loads(store.get_state("backup"))["own"] == [older.name, source.name]
 
 
 @pytest.mark.parametrize("state", ["{}", '{"own": null, "last_good": 1799000000.0}',
@@ -2853,6 +2977,22 @@ async def test_the_wal_is_emptied_before_each_device_is_pruned(hourly, monkeypat
         pass
     did.clear()
     assert await s.keeper.prune() is False and did == []  # no needless writes
+
+
+async def test_a_day_of_pruning_ends_where_the_last_days_begin(hourly):
+    """The oldest reading is not from midnight, so a day from there on reaches into them."""
+    s = hourly
+    s.svc.config = replace(s.svc.config, keep_days=3)
+    for hour in range(6, 4 * 24, 6):
+        s.at(hour)
+    s.goto(4 * 24)
+    await all_done(s)
+    s.passes(400 * DAY_S)
+    while await s.keeper.prune():
+        pass
+    with contextlib.closing(sqlite3.connect(s.path)) as db:
+        first, count = db.execute("SELECT MIN(ts), COUNT(*) FROM battery").fetchone()
+    assert (first - 7 - FIRST) / HOUR == 24 and count == 3 * 4
 
 
 async def test_a_clock_far_ahead_does_not_cost_all_readings(hourly):

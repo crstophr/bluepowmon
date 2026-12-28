@@ -1533,7 +1533,7 @@ def test_the_mode_after_a_damaged_database(tmp_path, monkeypatch, caplog, readab
     finally:
         db.close()
     assert ("low_soc" in options) == readable
-    from_backup = "The saved mode and options are those of that backup"
+    from_backup = "The mode and the other options are those of the backup of "
     assert (from_backup in told) == (not readable)
     assert (from_backup in caplog.text) == (not readable)
     assert ("mode travel (saved option)" in caplog.text) == readable

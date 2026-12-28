@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -312,7 +312,18 @@ class Found:
     def as_good_as_empty(self, others: Collection[Found]) -> bool:
         """Beside one of ``others``: probably of a new database, made after that one was
         lost."""
-        return any((self.readings or 0) * FAR_FEWER < (o.readings or 0) for o in others)
+        return self.readings is not None and any(
+            self.readings * FAR_FEWER < (o.readings or 0) for o in others)
+
+
+@dataclass(frozen=True)
+class Choice:
+    """Which backup is to take the place of the database."""
+
+    source: Path
+    newer: list[Found]  # than that one, and not used, though nothing is known against them
+    ours: bool  # the source is of the same database
+    damaged: set[Path]  # of those that were looked at
 
 
 def _readings(path: Path, stop: Callable[[], bool]) -> int | None:
@@ -332,41 +343,71 @@ def _readings(path: Path, stop: Callable[[], bool]) -> int | None:
     return int(sum(counts))
 
 
-def ranked(folder: Path, stop: Callable[[], bool]) -> list[Found]:
-    """The backups in the order in which to try them: the newest first by their names, but
-    last those that are as good as empty beside another. The clock is not asked: it may be
-    old at the start."""
-    found = [Found(path, _readings(path, stop)) for path in candidates(folder)]
-    return sorted(found, key=lambda f: f.as_good_as_empty(found))
+def listed(folder: Path, stop: Callable[[], bool]) -> list[Found]:
+    """All backups, the newest first by their names. The clock is not asked: it may be old at
+    the start."""
+    return [Found(path, _readings(path, stop)) for path in candidates(folder)]
 
 
-def passed_over(found: Collection[Found], source: Path) -> list[Found]:
-    """Those newer than the chosen one that are as good as empty beside it."""
-    chosen = [f for f in found if f.path == source]
-    return [f for f in found if f.path.name > source.name and f.readings is not None
-            and f.as_good_as_empty(chosen)]
+def _in_turn(found: list[Found], own: Collection[str]) -> list[Found]:
+    """The order in which to try them: the newest first, but before all others those of the
+    same database, and last those that are as good as empty beside another."""
+    ours = [f for f in found if f.path.name in own]
+    return [*ours, *sorted((f for f in found if f not in ours),
+                           key=lambda f: f.as_good_as_empty(found))]
 
 
-def first_good(found: Iterable[Found], stop: Callable[[], bool]) -> Path | None:
-    """The first that passes the check."""
-    for path in (f.path for f in found):
-        for _ in range(2):  # an error in reading can pass
-            try:
-                wrong = check_backup(path, stop)
-            except (sqlite3.Error, OSError) as exc:
-                if stop():
-                    raise
-                wrong = f"it cannot be read: {exc}"
-            else:
-                break
-        if wrong is None:
-            return path
-        log.warning("the backup %s cannot be used: %s", path, wrong)
+def likely(found: list[Found], own: Collection[str] = ()) -> Path | None:
+    """What choose() takes if that is good."""
+    return next((f.path for f in _in_turn(found, own)), None)
+
+
+def choose(found: list[Found], stop: Callable[[], bool],
+           own: Collection[str] = ()) -> Choice | None:
+    """The newest good one of the same database, if any is known to be: ``own`` has their
+    names. What is in older ones of another was not in use before either. Otherwise the
+    newest good one that is not as good as empty beside another good one. found: listed()."""
+    good: dict[Path, bool] = {}
+
+    def passes(f: Found) -> bool:
+        if f.path not in good:
+            good[f.path] = is_good(f.path, stop)
+        return good[f.path]
+
+    while left := [f for f in found if good.get(f.path, True)]:
+        first = _in_turn(left, own)[0]
+        if not passes(first):
+            continue
+        ours = first.path.name in own
+        newer = [f for f in left if f.path.name > first.path.name]
+        # one that is damaged itself is no reason to pass over others
+        if newer and not ours and not passes(max(left, key=lambda f: f.readings or 0)):
+            continue
+        return Choice(first.path, newer, ours, {path for path, ok in good.items() if not ok})
     return None
 
 
-def newest_good(folder: Path, stop: Callable[[], bool]) -> Path | None:
-    return first_good(ranked(folder, stop), stop)
+def is_good(path: Path, stop: Callable[[], bool]) -> bool:
+    """Whether it passes the check. If not, the log says why."""
+    for _ in range(2):  # an error in reading can pass
+        try:
+            wrong = check_backup(path, stop)
+        except (sqlite3.Error, OSError) as exc:
+            if stop():
+                raise
+            wrong = f"it cannot be read: {exc}"
+        else:
+            break
+    if wrong is not None:
+        log.warning("the backup %s cannot be used: %s", path, wrong)
+    return wrong is None
+
+
+def saved_state(path: Path, key: str, stop: Callable[[], bool]) -> str | None:
+    """What a backup has under this key; None if it has nothing there."""
+    with closing(_open(path, stop)) as db:
+        row = db.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+    return None if row is None else str(row[0])
 
 
 def restore(db_path: str, source: Path | None, stop: Callable[[], bool], *, now: float,

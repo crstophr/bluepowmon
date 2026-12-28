@@ -82,7 +82,7 @@ def date_of(source: Path) -> str:
 
 
 def _restored(now: float, source: Path | None, aside: Path, options: bool) -> dict[str, object]:
-    """options: the saved options, such as the mode, are those of the backup."""
+    """options: the saved options, such as the mode, are those of a backup."""
     return {"at": now, "backup": source and backup.taken_at(source), "kept": str(aside),
             "options": options and source is not None,
             # "backup" is None too if the name of the source does not tell its time
@@ -103,21 +103,54 @@ def _in_own(own: list[str], source: Path) -> list[str]:
     return [*own, *({source.name} - set(own))]
 
 
+def _own_after(own: list[str], source: Path) -> list[str]:
+    """Those of a database that has been replaced by ``source``. Newer ones can hold readings
+    that it does not have."""
+    if backup.taken_at(source) is not None:
+        own = [n for n in own if n < source.name]
+    return _in_own(own, source)
+
+
+def saved_options(text: str | None) -> dict[str, dict]:
+    """Of the state OPTIONS_KEY; what makes no sense is left out."""
+    try:
+        saved = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return {t: o for t, o in saved.items() if isinstance(o, dict)} if isinstance(
+        saved, dict) else {}
+
+
+def modes_of(devices: Iterable[Device], options: str | None) -> dict[str, str]:
+    """The mode of each battery with these saved options, by its name."""
+    saved = saved_options(options)
+    found = {d.name: saved.get(d.name, {}).get("mode")
+             for d in devices if d.kind == "battery" and d.config.enabled}
+    file = {d.name: f"{d.control.mode} (config file)" for d in devices}
+    return {name: mode if mode in ("storage", "travel") else file[name]
+            for name, mode in found.items()}
+
+
+def mode_text(devices: Iterable[Device], options: str | None) -> str:
+    return ", ".join(f"mode of {name}: {mode}"
+                     for name, mode in modes_of(devices, options).items())
+
+
 def fill_restored(store: Store, source: Path, aside: Path, now: float,
                   devices: Iterable[Device], kept: Kept | None = None) -> None:
     """For the command `restore`: what a backup must not bring back, and does not know.
     kept: what a run without the database left beside it, which is not to be used now."""
     store.clear_outbox()  # sent long ago
-    own = _in_own(_own_of(_saved_backup_state(store)), source)
+    own = _own_after(_own_of(_saved_backup_state(store.get_state(BACKUP_KEY))), source)
     saved = [*store.states(), *(() if kept is None else kept.batteries)]
     store.put({**replaced_state(devices, {}, False, saved), BACKUP_KEY: _backup_text(
         source, own, _restored(now, source, aside, options=True)),
         **({} if kept is None or kept.id is None else {DONE_KEY: kept.id})})
 
 
-def _saved_backup_state(store: Store) -> dict:
+def _saved_backup_state(text: str | None) -> dict:
     try:
-        saved = json.loads(store.get_state(BACKUP_KEY) or "{}")
+        saved = json.loads(text or "{}")
     except ValueError:
         return {}
     return saved if isinstance(saved, dict) else {}
@@ -141,8 +174,7 @@ class _Kept:
     state_complete: bool
     options_lost: bool
     rescued: backup.Salvaged
-    own: list[str]
-    own_known: bool
+    own: list[str]  # none if it is not known
 
 
 def _failed_text(error: str) -> str:
@@ -481,7 +513,9 @@ class Keeper:
             now=self._service.now(), state=state, rescued=found,
             state_complete=self._newer is None or found.state_complete,
             options_lost=OPTIONS_KEY not in state and not found.state_complete,
-            own=self._own, own_known=self._newer is None or BACKUP_KEY in found.state)
+            # the file may have been away until now, and then only it knows
+            own=self._own if self._newer is None else _own_of(
+                _saved_backup_state(found.state.get(BACKUP_KEY))))
 
     def _replace(self, keep: _Kept) -> bool:
         """In a thread. False: a second look found no damage, and nothing was changed."""
@@ -490,61 +524,83 @@ class Keeper:
 
         partial = Path(self._path + ".partial")
         try:
-            found = backup.ranked(self._folder, stop)
-            newest = [f.path for f in found[:1]]
-            backup.tidy(self._path, *newest)
+            found = backup.listed(self._folder, stop)
+            likely = backup.likely(found, keep.own)
+            backup.tidy(self._path, likely)
             partial.touch()  # the mark that _cut_off looks for; fails if nothing can be written
             if not self._confirmed and not is_missing(self._path):
                 if backup.second_look(self._path, stop) is None:
                     return False
                 self._confirmed = True
-            for path in newest:  # before the long check
-                backup.check_space(path, partial.parent)
-            source = backup.first_good(found, stop)
+            if likely is not None:  # before the long check
+                backup.check_space(likely, partial.parent)
+            choice = backup.choose(found, stop, keep.own)
+            options = self._options_for(choice, keep, stop)
             self._repairs.append(self._mono())
-            backup.restore(self._path, source, stop, now=keep.now,
+            backup.restore(self._path, choice and choice.source, stop, now=keep.now,
                            fill=lambda store, aside: self._fill(
-                               store, aside, source, keep, found))
+                               store, aside, choice, keep, options))
         finally:
             partial.unlink(missing_ok=True)
         return True
 
-    def _fill(self, store: Store, aside: Path, source: Path | None, keep: _Kept,
-              found: list[backup.Found]) -> None:
+    def _options_for(self, choice: backup.Choice | None, keep: _Kept,
+                     stop: Callable[[], bool]) -> tuple[Path | None, str | None]:
+        """If the saved options, such as the mode, are lost: the backup to take them from, and
+        what it has. The newest good one, also if its readings are not used, because the mode
+        is to stay as it was. None there means that those of the config file were in force."""
+        if choice is None or not keep.options_lost:
+            return None, None
+        for path in () if choice.ours else (f.path for f in choice.newer):
+            if backup.is_good(path, stop):
+                with contextlib.suppress(sqlite3.Error, OSError):
+                    return path, backup.saved_state(path, OPTIONS_KEY, stop)
+        return choice.source, backup.saved_state(choice.source, OPTIONS_KEY, stop)
+
+    def _fill(self, store: Store, aside: Path, choice: backup.Choice | None, keep: _Kept,
+              options: tuple[Path | None, str | None]) -> None:
         """All that must be in the new database from its first moment on: whatever happens
         next, the cold rule holds and the owner is told."""
-        own = keep.own if keep.own_known else _own_of(_saved_backup_state(store))
-        own = [] if source is None else _in_own(own, source)
+        source = choice and choice.source
+        in_backup = _own_of(_saved_backup_state(store.get_state(BACKUP_KEY)))
+        own = [] if choice is None else _own_after(
+            keep.own if choice.ours else in_backup, choice.source)
         restored = _restored(keep.now, source, aside, options=keep.options_lost)
         store.clear_outbox()  # what was waiting when the backup was made
         saved = [*store.states(), *(() if self._carried is None else self._carried.batteries)]
-        store.put({**replaced_state(self._devices, keep.state, keep.state_complete, saved),
+        # without any in keep.state there were none, or they are lost
+        store.put({OPTIONS_KEY: options[1],
+                   **replaced_state(self._devices, keep.state, keep.state_complete, saved),
                    BACKUP_KEY: _backup_text(source, own, restored)},
                   keep.rescued.changes, keep.rescued.outbox)
-        event = self._repaired_event(keep, source, aside, bool(restored["options"]), found)
+        event = self._repaired_event(keep, choice, aside, *options)
         Dispatcher(store, []).enqueue([event])
         store.add_event(event.wall, event.device, event.key, event.tier.value, event.kind,
                         event.message)
         log.warning("%s", event.message)
 
-    def _repaired_event(self, keep: _Kept, source: Path | None, aside: Path,
-                        old_options: bool, found: list[backup.Found]) -> AlertEvent:
-        if source is None:
+    def _repaired_event(self, keep: _Kept, choice: backup.Choice | None, aside: Path,
+                        options_from: Path | None, options: str | None) -> AlertEvent:
+        if choice is None:
             text = ("The database was damaged. There was no good backup, so the history starts "
                     f"again. Files in {self._folder} from before are not removed")
         else:
+            source, newer = choice.source, choice.newer
             taken, newest = backup.taken_at(source), keep.rescued.newest
             missing = "" if taken is None or newest is None or newest <= taken else (
                 f" ({(newest - taken) / backup.DAY_S:.1f} days)")
             text = (f"The database was damaged. It was replaced by the backup of "
                     f"{date_of(source)}; readings since then are missing{missing}")
-            newer = backup.passed_over(found, source)
             if newer:
+                why = ("it is not one that the damaged database had made" if choice.ours else
+                       f"it has only {newer[0].readings} readings, less than a tenth of those "
+                       "of another")
                 text += (f". The newer backup of {date_of(newer[0].path)} was not used, because "
-                         f"it has far fewer readings ({newer[0].readings}); it is still there")
-            if old_options:
-                text += (". The saved mode and options are those of that backup, except what "
-                         "was changed since the start")
+                         f"{why}; it is still there")
+            if options_from is not None:
+                text += (". The mode and the other options are those of the backup of "
+                         f"{date_of(options_from)} ({mode_text(self._devices, options)}), except "
+                         "what was changed since the start")
         return AlertEvent(wall=keep.now, key="database_repaired", tier=Tier.URGENT, kind="note",
                           message=f"{text}. The damaged file is kept as {aside}")
 
@@ -869,7 +925,7 @@ class Keeper:
         """Take over from earlier runs, also a failure and the wait after it."""
         self._retry_at = self._failed_at = None
         self._told = {}
-        saved = _saved_backup_state(self._store)
+        saved = _saved_backup_state(self._store.get_state(BACKUP_KEY))
         self._own, restored = _own_of(saved), saved.get("restored")
         self._restored = restored if isinstance(restored, dict) and restored.keys() >= {
             "at", "backup", "kept", "options"} else None
