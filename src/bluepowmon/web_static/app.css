@@ -1,16 +1,16 @@
 :root {
   color-scheme: light dark;
-  --page: #eef1ef; --card: #fff; --edge: #d3dad6; --text: #17211d; --dim: #53615b;
-  --in: #0b7a55; --out: #a35a00; --track: #dfe5e2; --accent: #0b6b7a; --on-accent: #fff;
+  --page: #edf1f6; --card: #fff; --edge: #d1d9e3; --text: #16202c; --dim: #51606f;
+  --in: #0b68b8; --out: #a35a00; --track: #dde4ec; --accent: #1a5fc0; --on-accent: #fff;
   --urgent: #a3161a; --urgent-back: #fde8e7; --warning: #754c00; --warning-back: #fdf0d2;
-  --info: #234f86; --info-back: #e6eefa;
+  --info: #234f86; --info-back: #e6eefa; --low: #6f48c9;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --page: #0f1513; --card: #19211e; --edge: #2f3a36; --text: #e8eeeb; --dim: #a2b0aa;
-    --in: #4fcf9b; --out: #eeb054; --track: #2b3632; --accent: #67c7d6; --on-accent: #06242a;
+    --page: #0d131b; --card: #161f2b; --edge: #2b3848; --text: #e7edf4; --dim: #9fb0c2;
+    --in: #4dabf7; --out: #eeb054; --track: #273444; --accent: #6cb6ff; --on-accent: #06203a;
     --urgent: #ffb3ae; --urgent-back: #4c1819; --warning: #f7cd7c; --warning-back: #3b2c0d;
-    --info: #b0ccf5; --info-back: #1b2b42;
+    --info: #b0ccf5; --info-back: #1b2b42; --low: #bda4ff;
   }
 }
 * { box-sizing: border-box; }
@@ -135,9 +135,9 @@ h4 span { font-weight: 400; color: var(--dim); }
 .column { position: relative; width: 100%; height: 56px; margin-bottom: 2px; background: var(--track); border-radius: 6px; overflow: hidden; }
 .column i { position: absolute; inset: auto 0 0; background: var(--accent); }
 .highest .column i { background: var(--out); }
-.lowest .column i { background: var(--info); }
+.lowest .column i { background: var(--low); }
 .highest .mark { color: var(--out); }
-.lowest .mark { color: var(--info); }
+.lowest .mark { color: var(--low); }
 .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .tile { display: flex; flex-direction: column; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 10px; color: inherit; text-decoration: none; }
 .tile:hover, .bars a:hover .column { border-color: var(--accent); }
