@@ -36,13 +36,13 @@ sudo nmcli connection modify <name> 802-11-wireless.powersave 2
 sudo reboot
 ```
 
-6. Switch the memory controller on. The unit limits the service to 250 MB (`MemoryMax`), so that a leak restarts the service instead of freezing the Pi. The Raspberry Pi kernel starts with the memory controller off, and then systemd ignores the limit without a word. Look first:
+6. Switch the memory controller on. The unit limits the service to 250 MB (`MemoryMax`) and keeps its memory out of swap (`MemorySwapMax=0`; `MemoryMax` alone does not count swap, which Raspberry Pi OS has on by default), so that a leak ends and restarts the service at the limit instead of freezing the Pi or wearing the card. The Raspberry Pi kernel starts with the memory controller off, and then systemd ignores both without a word. Look first:
 
 ```
 cat /sys/fs/cgroup/cgroup.controllers
 ```
 
-If `memory` is not listed, add `cgroup_enable=memory` at the end of the one line in `/boot/firmware/cmdline.txt` (`/boot/cmdline.txt` on older releases). The file must stay a single line. Reboot and look again. This has not been tried on a Pi with this service.
+If `memory` is not listed, add `cgroup_enable=memory` at the end of the one line in `/boot/firmware/cmdline.txt` (`/boot/cmdline.txt` on older releases). The file must stay a single line. Reboot and look again. Neither limit has been tried on a Pi with this service.
 
 ## 3. Install the software
 
@@ -240,20 +240,47 @@ The card holds the database, the config and the backups that are made by default
   ```
 
   Restart the service. The "-" lets the service start when the path is missing.
+- Keep a note, off the card, of the line in `/etc/fstab` that mounts the backup disk. Give it the option `nofail`, so that the Pi also starts without the disk.
 - Keep a copy of `/etc/bluepowmon/config.toml` somewhere else. It holds tokens, so keep it safe.
 
 On a new card:
 
-1. Go through sections 2 to 7, with your copy of the config in section 5, then section 8, and section 9 if you had set up its commands. Mount the backup disk as before and add the drop-in again.
-2. Restore the newest backup, or another one, with the service stopped. `<file>` is the full path of a `bluepowmon-YYYYMMDD-HHMMSS.db`, readable by the user `bluepowmon`:
+**Do not start the service before the backup is restored.** Started on an empty database, it can, within minutes, back that up and delete your good backups to make room, and until the restore it controls charging by the config file instead of your saved mode and options.
+
+1. Go through sections 2 to 6, with your copy of the config in section 5.
+2. Do only the first part of section 7: copy the unit, then reload. Leave out `enable --now`. Add the drop-in again.
 
    ```
-   sudo systemctl stop bluepowmon
+   sudo cp /opt/bluepowmon/deploy/bluepowmon.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl edit bluepowmon
+   ```
+
+3. Put your `fstab` line back and mount the backup disk. Check that it is mounted, or later copies go to the card, and that the new user `bluepowmon`, which may have another user number than the old one, can read and write the folder:
+
+   ```
+   findmnt /mnt/usb
+   sudo -u bluepowmon sh -c 'ls -l /mnt/usb && test -w /mnt/usb && echo writable'
+   ```
+
+   If it cannot, on a Linux file system such as ext4 use `sudo chown -R bluepowmon:bluepowmon <folder>`; on FAT set the owner in the mount options.
+4. Make the database directory, which systemd would only make at the first start of the service, and restore the newest backup, or another one. `<file>` is the full path of a `bluepowmon-YYYYMMDD-HHMMSS.db`:
+
+   ```
+   sudo install -d -o bluepowmon -g bluepowmon -m 755 /var/lib/bluepowmon
    sudo -u bluepowmon /opt/bluepowmon/.venv/bin/bluepowmon restore --config /etc/bluepowmon/config.toml --from <file>
-   sudo systemctl start bluepowmon
    ```
 
-3. Check the mode and the other options of each battery on the web page: they are those of the backup. Charging is not switched on until each battery has been seen warm enough.
+   Go on only when it says that the database is now that backup.
+5. Start the service:
+
+   ```
+   sudo systemctl enable --now bluepowmon
+   journalctl -u bluepowmon -f
+   ```
+
+6. Do section 8, and section 9 if you had set up its commands.
+7. Check the mode and the other options of each battery on the web page: they are those of the backup. Charging is not switched on until each battery has been seen warm enough.
 
 None of this has been tried on a Pi.
 

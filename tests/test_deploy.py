@@ -73,4 +73,5 @@ def test_the_polkit_rule_allows_only_what_the_docs_say():
 def test_unit_limits_memory():
     sec = service_section()
     assert sec["MemoryMax"] == "250M"
+    assert sec["MemorySwapMax"] == "0"  # MemoryMax does not count swap
     assert sec["OOMScoreAdjust"] == "-500"

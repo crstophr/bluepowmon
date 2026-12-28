@@ -26,10 +26,13 @@ RestartSec=10
 # progress end, alerts are sent and connections closed. The service asks for more
 # time here in the same way.
 TimeoutStopSec=600
-# A leak restarts this service instead of freezing the Pi. Raspberry Pi OS has the
-# memory controller off by default, and systemd then ignores this line without a
-# word: see section 2 of docs/bench-setup.md.
+# A leak ends and restarts this service at this limit instead of freezing the Pi.
+# MemoryMax does not count swap, which Raspberry Pi OS has on by default, so the
+# service's memory may not go to swap: else a leak would first wear the card.
+# Raspberry Pi OS has the memory controller off by default, and systemd then
+# ignores both lines without a word: see section 2 of docs/bench-setup.md.
 MemoryMax=250M
+MemorySwapMax=0
 # When memory is short, something else goes first.
 OOMScoreAdjust=-500
 StateDirectory=bluepowmon

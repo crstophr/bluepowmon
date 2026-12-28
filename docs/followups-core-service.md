@@ -33,6 +33,6 @@ Nothing in the hardening plan (docs/superpowers/plans/2026-12-27-hardening.md) h
 - The SQLite version of the Pi's system.
 - Backup and restore times on the SD card, and the worst time of a synced write while a 1 GB backup runs.
 - How long the hourly catch-up, the removal of old readings and the long charts take on the Pi.
-- The clock the Pi has at boot (no real-time clock): whether the last saved time is restored.
+- The clock the Pi has at boot (no real-time clock): whether the system restores a saved time at boot (fake-hwclock).
 - The page: what gzip costs on the Pi, and how it behaves over a slow real radio link.
 - The memory limit: that the memory controller can be switched on, and what the service uses on the Pi, also during a backup.

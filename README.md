@@ -64,6 +64,8 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
    journalctl -u bluepowmon -f
    ```
 
+An install from before these steps were written does not have them yet: see the memory controller and Wi-Fi power saving in [section 2](docs/bench-setup.md#2-operating-system) of the bench setup, and `hold_open` in [section 5](docs/bench-setup.md#5-config).
+
 To go back, stop the service, restore the backup and the old code, run `uv sync` again and start the service. Delete the backup when you no longer need it.
 
 ## Configuration
