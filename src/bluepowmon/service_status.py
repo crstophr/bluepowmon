@@ -26,6 +26,18 @@ REPAIRED_S = 7 * 86400  # for so long, a database that was replaced is a fault
 
 T = TypeVar("T")
 
+# What a part is about, for the owner, by the first word of its name. One that is not here
+# is called by its name
+_LABELS = {
+    "alerts_as_faults": "alerts", "backup": "backups", "bluetooth": "Bluetooth",
+    "bluetooth_summary": "Bluetooth", "delivery": "sending of alerts",
+    "alerts_waiting": "sending of alerts", "alerts_dropped": "sending of alerts",
+    "dead_man": "dead-man pings", "dead_man_fault": "dead-man pings",
+    "database_note": "database", "database_replacing": "database",
+    "database_repaired": "database", "clock_trusted": "clock",
+    "internal_error": "errors in the service", "summaries_failing": "hourly summaries",
+    "options_unread": "saved options"}
+
 
 def iso(ts: float | None) -> str | None:
     if ts is None:
@@ -223,7 +235,7 @@ def service_status(
         if fault is not None:
             faults.append(fault)
     if parts.failed:
-        names = ", ".join(dict.fromkeys(n.replace("_", " ") for n in parts.failed))
+        names = ", ".join(dict.fromkeys(_LABELS.get(n.split()[0], n) for n in parts.failed))
         faults.append(_fault(
             "status_incomplete", Tier.WARNING,
             f"The status is incomplete, because a part of it could not be made: {names}; see "

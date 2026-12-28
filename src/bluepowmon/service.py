@@ -848,11 +848,6 @@ class Service:
         task.add_done_callback(self._operations.discard)
         return task
 
-    def snapshot(self) -> dict[str, object]:
-        """The state of every enabled device by name, as DeviceMonitor.status gives
-        it. Readings are complete: raw data in their details is not for outside."""
-        return {name: m.status() for name, m in self.devices.items()}
-
     @property
     def bluetooth(self) -> dict[str, Any] | None:
         """See Restarter.status; None if there is no adapter to look after."""

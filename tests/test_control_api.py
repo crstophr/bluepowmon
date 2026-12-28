@@ -2317,7 +2317,9 @@ async def test_one_broken_part_does_not_lose_the_rest(rig, monkeypatch, name):
     status = rig.api.status()
     found = fault(rig, "status_incomplete")
     assert found["tier"] == "warning" and found["since"] is None
-    assert name.replace("_", " ") in found["message"]
+    label = {"delivery": "sending of alerts", "dead_man": "dead-man pings", "alerts": "alerts",
+             "backup": "backups", "bluetooth": "Bluetooth"}[name]
+    assert f"could not be made: {label}; see" in found["message"]  # once, whatever failed of it
     assert_clean(status)
     assert status["devices"]["house"]["values"]["soc"] == 55
     assert ("k" in faults(rig)) is (name != "alerts")
@@ -2325,6 +2327,54 @@ async def test_one_broken_part_does_not_lose_the_rest(rig, monkeypatch, name):
         "faults", "delivery", "dead_man", "database", "bluetooth", "clock_trusted"}
     if name in ("delivery", "dead_man"):
         assert status["service"][name] is None
+
+
+@pytest.mark.parametrize("name", ["database_note", "summaries", "device"])
+async def test_a_status_without_one_of_the_parts_beside_the_service(rig, monkeypatch, name):
+    def broken(*args):
+        raise RuntimeError(LEAK)
+
+    rig.svc.database_error = "gone"
+    if name == "database_note":
+        monkeypatch.setattr(Service, "database_note", property(broken))
+    elif name == "summaries":
+        rig.svc.summaries_failing["house"] = {"error": "x"}
+    else:
+        monkeypatch.setattr(rig.svc.devices["house"], "status", broken)
+    status = rig.api.status()
+    assert_clean(status)
+    [found] = [f for f in status["service"]["faults"] if f["key"] == "status_incomplete"]
+    about = {"database_note": "database", "device": "device house",
+             "summaries": "hourly summaries"}[name]
+    assert f"could not be made: {about}; see" in found["message"]
+    assert (status["database"] is None) is (name == "database_note")
+    assert status["devices"].keys() == {"house", "second", "dcdc"} - (
+        {"house"} if name == "device" else set())
+    if name == "summaries":
+        assert status["devices"]["house"]["summaries_failing"] is None
+        assert status["devices"]["house"]["values"]["soc"] == 55
+
+
+async def test_settings_that_cannot_be_read_are_logged_once(rig, monkeypatch, caplog):
+    def broken(name):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def logged():
+        found = [r.args[0] for r in caplog.records
+                 if "private settings not read" in r.getMessage()]
+        caplog.clear()
+        return found
+
+    for _ in range(2):  # and again when it fails again
+        with monkeypatch.context() as patch:
+            patch.setattr(rig.store, "settings_time", broken)
+            rig.api.status()
+            first = logged()
+            assert first and len(set(first)) == len(first)
+            for _ in range(5):
+                rig.api.status()
+            assert logged() == []
+        rig.api.status()
 
 
 def broken_parts(rig):

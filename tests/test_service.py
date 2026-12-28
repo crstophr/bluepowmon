@@ -597,7 +597,7 @@ async def test_the_last_error_has_no_address_in_it(clock, store, caplog, text, k
 
     b.read = read
     await rig.polls(1)
-    shown = rig.svc.snapshot()["battery"]["last_error"]
+    shown = rig.svc.devices["battery"].status()["last_error"]
     assert "(address)" in shown and not re.search("bb.cc", shown, re.I)
     assert text in caplog.text  # the log has all of it
 
@@ -608,11 +608,11 @@ async def test_status_says_that_a_device_is_asked_less_often_and_why(clock, stor
     m, seen = rig.svc.devices["charger"], []
 
     async def sleep(s):
-        seen.append(rig.svc.snapshot()["charger"])
+        seen.append(rig.svc.devices["charger"].status())
         await rig.fake_sleep(s)
 
     m._rt.sleep = sleep
-    first = rig.svc.snapshot()["charger"]
+    first = rig.svc.devices["charger"].status()
     keys = ("failures", "interval_s", "asked_less_for_s", "next_poll_s", "last_error")
     assert [first[k] for k in keys] == [0, 60, None, None, None]
     await gaps(rig, "charger", 8)
@@ -622,7 +622,7 @@ async def test_status_says_that_a_device_is_asked_less_often_and_why(clock, stor
     assert after[4:6] == [(5, 120, 0, 120, text), (5, 120, 60, 60, text)]
     assert after[6] == (6, 240, 120, 240, text)
     assert after[10] == (7, 480, 360, 480, "cell voltage 1.2 V refused")
-    last = rig.svc.snapshot()["charger"]
+    last = rig.svc.devices["charger"].status()
     assert [last[k] for k in keys] == [0, 60, None, None, None]
 
 

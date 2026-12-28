@@ -714,7 +714,7 @@ async def test_waiting_for_changed_limits_is_reported_as_what_it_is(fleet, store
                     "write_failed", "no_charge_current"} & found.keys()
         [note] = events(store, "cold_limit_unread")
         assert note["device"] == "b" and "10 C" in note["message"]
-        assert svc.snapshot()["b"]["decision"].cold_blocked
+        assert svc.devices["b"].status()["decision"].cold_blocked
 
         # it answers again: "on" goes out in the first poll that can judge it
         b._limit_failures = 0
@@ -895,10 +895,10 @@ async def test_snapshot(store):
     fleet.charger("c", [DriverError("away")])
 
     async def body(svc, stop):
-        first = svc.snapshot()
+        first = {name: m.status() for name, m in svc.devices.items()}
         assert first["b"]["last_poll_ok"] is first["b"]["age_s"] is first["b"]["decision"] is None
         await fleet.vt.sleep(100)
-        now = svc.snapshot()
+        now = {name: m.status() for name, m in svc.devices.items()}
         assert list(now) == ["b", "dry", "c"]
         b = now["b"]
         assert b["reading"].soc == 10 and 0 <= b["age_s"] <= 60

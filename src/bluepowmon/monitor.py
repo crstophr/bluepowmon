@@ -331,7 +331,8 @@ class DeviceMonitor(ABC):
     def status(self) -> dict[str, object]:
         """``asked_less_for_s``: for how long the device has been asked less often than the
         others, because it does not answer; None if it is not. ``next_poll_s``: None while a
-        poll is going on. ``last_error`` is the text of the driver or of a library, without
+        poll is going on. The reading is complete: raw data in its details is not for outside.
+        ``last_error`` is the text of the driver or of a library, without
         Bluetooth addresses."""
         mono = self._rt.mono()
         return {

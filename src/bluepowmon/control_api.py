@@ -19,6 +19,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -347,6 +348,7 @@ class ControlApi:
         # by device name and private setting, as far as known; old ones stay, as old
         # texts can hold them
         self._identities: dict[str, dict[int, set[_Secret]]] = {}
+        self._unlearned: set[str] = set()  # devices whose copy could not be read last time
         self._learned_at: dict[str, float] = {}  # time of the settings copy last looked at
         self._known: set[_Secret] = set()  # what _redactor was made from
         self._redactor = _Redactor(())
@@ -373,8 +375,12 @@ class ControlApi:
                     self._learn_private(name, self._stored_settings(name))
                     self._learned_at[name] = stored_at
             except Exception:
-                log.warning("%s: private settings not read from the database", name,
-                            exc_info=True)
+                if name not in self._unlearned:  # this is asked for with every status
+                    log.warning("%s: private settings not read from the database", name,
+                                exc_info=True)
+                self._unlearned.add(name)
+            else:
+                self._unlearned.discard(name)
 
     def _identity_known(self, m: DeviceMonitor) -> bool:
         return m.driver.private_settings <= self._identities.get(m.name, {}).keys()
@@ -509,15 +515,21 @@ class ControlApi:
             alerts = parts.get("alerts", service.alerts.active, [])
             backup = parts.get("backup", self._backup_status, None)
             bluetooth = parts.get("bluetooth", self._bluetooth_status, None)
+            database = parts.get("database_note", lambda: service.database_note, None)
+            devices = {}
+            for name, m in service.devices.items():
+                found = parts.get(f"device {name}", partial(self._device_status, m, parts), None)
+                if found is not None:
+                    devices[name] = found
+            # last, as it tells which parts could not be made
             return self._without_private({
                 "time": _iso(self._wall()), "run_id": self._run_id,
                 "stale_after_s": READING_MAX_AGE_S,
                 "service": service_status(
                     service, parts, alerts, backup, bluetooth, self._internal_error),
                 "alerts": alerts,
-                "database": service.database_note, "backup": backup, "bluetooth": bluetooth,
-                "devices": {name: self._device_status(self._monitor(name), state)
-                            for name, state in service.snapshot().items()}})
+                "database": database, "backup": backup, "bluetooth": bluetooth,
+                "devices": devices})
 
     def _backup_status(self) -> dict[str, Any] | None:
         """The last good backup, the last try if it failed, and the last time that a backup
@@ -540,7 +552,12 @@ class ControlApi:
         return {**found, "silent_s": round(found["silent_s"], 1),
                 "last": last and {**last, "at": _iso(last["at"])}}
 
-    def _device_status(self, m: DeviceMonitor, state: dict[str, Any]) -> dict[str, Any]:
+    def _summaries_failing(self, m: DeviceMonitor) -> dict[str, Any] | None:
+        failing = self._service.summaries_failing.get(m.name)
+        return failing and {"since": _iso(failing["since"]), "error": failing["error"]}
+
+    def _device_status(self, m: DeviceMonitor, parts: Parts) -> dict[str, Any]:
+        state: dict[str, Any] = m.status()
         reading = state["reading"]
         values: dict[str, Any] = {}
         if reading is not None:
@@ -556,7 +573,6 @@ class ControlApi:
         if isinstance(m, BatteryMonitor) and not stale:
             found = estimate(m.recent_currents(), m.reading.remaining_ah, m.reading.full_ah,
                              self._wall())
-        failing = self._service.summaries_failing.get(m.name)
         out = {
             "kind": state["kind"], "reading": reading,
             "values": values, "estimate": found, "stale": stale,
@@ -564,8 +580,8 @@ class ControlApi:
             "last_poll_ok": state["last_poll_ok"], "allow_writes": state["allow_writes"],
             "failures": state["failures"], "poll_interval_s": state["interval_s"],
             "first_reading": _iso(self._begins(m)),
-            "alerts": state["alerts"], "summaries_failing": failing and {
-                "since": _iso(failing["since"]), "error": failing["error"]}}
+            "alerts": state["alerts"], "summaries_failing": parts.get(
+                f"summaries_failing {m.name}", partial(self._summaries_failing, m), None)}
         if isinstance(m, ChargerMonitor):
             out["charges_battery"] = m.device.battery or None
         if isinstance(m, BatteryMonitor):

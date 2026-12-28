@@ -244,7 +244,7 @@ If you edit the config file so that an override no longer fits, the service igno
 | `database_replacing` | The database is damaged and is being replaced, so what is recorded is only in memory. If that fails or takes more than an hour, the alert `database_unavailable` takes the place of this |
 | `database_repaired` | In the last 7 days the database was replaced by a backup, also by `bluepowmon restore`, or by an empty one. Readings may be missing |
 | `options_unread` | The saved options could not be read, so the mode and options in force may not be the saved ones. It ends when they have been read, when each saved option that is not in force has been set, also to the value in force, or removed, or after a restart that can read them |
-| `status_incomplete` | A part of the status could not be made. The message names it, and it is null or empty below |
+| `status_incomplete` | A part of the status could not be made. The message says what it is about, and it is null or empty below. A device whose state could not be made is missing from `devices` |
 
 The other fields of `service`:
 
