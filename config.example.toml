@@ -6,6 +6,7 @@ db_path = "/var/lib/bluepowmon/bluepowmon.db"
 # Days to keep every reading in full. Of older readings the hourly summaries of every value
 # remain (average, lowest, highest). They are kept in any case and for good: about 20 MB a
 # year for each device. Long charts are made from them, so they are quick with any value here.
+# At least the last keep_days days that have readings stay, whatever the clock says.
 # 0 keeps everything (about 1 GB a year at one poll a minute).
 # After a lower value the readings go a day at a time, one every 5 minutes. The file does not
 # get smaller, but the space is used again.

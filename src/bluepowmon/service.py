@@ -799,6 +799,11 @@ class Service:
         return self._rt.clock.untrusted_s
 
     @property
+    def clock_jumped_s(self) -> float | None:
+        """How far the clock jumped ahead lately, if that was far; see ClockWatch."""
+        return self._rt.clock.jumped_s
+
+    @property
     def in_memory(self) -> bool:
         """The database cannot be used: what is recorded is only in memory."""
         return self._store.in_memory

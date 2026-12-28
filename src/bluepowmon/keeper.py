@@ -63,6 +63,7 @@ CHECKPOINT_PIECES = 4  # that many add about 750 pages to the WAL; see store.che
 # database, the only ones that it removes, "restored": the last
 # time that a backup took the place of the database, see _restored}
 FAILED_KEY = "backup_failed"
+CLOCK_KEY = "clock_jumped"
 _ALERTS = {FAILED_KEY: (Tier.WARNING, "backup failed")}
 _ERROR_MAX = 300  # characters of an error in an alert
 
@@ -242,6 +243,7 @@ class Keeper:
     async def round(self) -> None:
         """One look at the database."""
         self._service.keep_safe(again=True)
+        self._tell_jump()
         if self._service.database_error is None:
             self._service.retry_saved_options()
             if self._store.damaged is None:
@@ -703,20 +705,43 @@ class Keeper:
         oldest reading tells it.
 
         A clock that is wrong but steady cannot be told. While it is ahead this removes a day
-        of readings every 5 minutes at most, and their hourly summaries stay. After a jump
-        nothing is removed until the clock is trusted again.
+        of readings every 5 minutes at most, and never the last ``keep_days`` days that have
+        readings; the hourly summaries stay. After a jump nothing is removed until the clock is
+        trusted again, and the owner is told of one that is far ahead.
 
         The pages that become free are used again, so the file does not shrink. No VACUUM: it
         needs the space of the database twice and blocks everything meanwhile."""
+        if not self._can_work():
+            return False  # outside the stage: this does not show that it works
+        self._tell_jump()
         with self._service.stages.stage("prune"):  # so that failing again and again is told
+            return await self._prune()
+        return False
+
+    async def _prune(self) -> bool:
+        """Each device in a transaction of its own, and what is in the WAL is taken into the
+        database in a thread before each. Otherwise one of the commits here does that."""
+        keep_days, more = self._service.config.keep_days, False
+        due = self._store.prune_due(self._service.now(), keep_days, least_days=keep_days)
+        for table, device in due:
+            await asyncio.to_thread(checkpoint, self._path)
             if not self._can_work():
                 return False
-            more = self._store.prune(
-                self._service.now(), self._service.config.keep_days, max_days=1)
-            if more:  # else SQLite does it some time, as with all that is written
-                await asyncio.to_thread(checkpoint, self._path)
-            return more
-        return False
+            more |= self._store.prune_one(table, device, self._service.now(), keep_days,
+                                          max_days=1, least_days=keep_days)
+        if more:  # else SQLite does it some time, as with all that is written
+            await asyncio.to_thread(checkpoint, self._path)
+        return more
+
+    def _tell_jump(self) -> None:
+        """Of the clock, far ahead. Before readings are removed by it."""
+        ahead, text = self._service.clock_jumped_s, None
+        if ahead is not None:
+            now = datetime.fromtimestamp(self._service.now(), UTC).strftime("%Y-%m-%d %H:%M UTC")
+            text = (f"The clock of the Pi has jumped ahead by {ahead / backup.DAY_S:.1f} days and "
+                    f"says {now}. If that is wrong, set it: old readings are removed by it, and "
+                    "new ones get a wrong time")
+        self._service.alerts.set(CLOCK_KEY, Tier.WARNING, "clock jumped ahead", text)
 
     # --- backups -----------------------------------------------------------------------
 

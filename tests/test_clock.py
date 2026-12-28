@@ -71,3 +71,42 @@ def test_for_how_long_it_has_not_been_trusted():
     assert c.watch.untrusted_s == 0  # from that look on
     c.look(30)
     assert c.watch.untrusted_s == 30
+
+
+def test_a_jump_far_ahead_is_told_for_a_day():
+    c = Clocks()
+    c.looks(300)
+    assert c.watch.jumped_s is None
+    c.look(30, jump=3 * 86400)
+    assert c.watch.jumped_s is None  # it is not trusted yet
+    c.looks(300)
+    assert c.watch.jumped_s == 3 * 86400
+    c.looks(86400 - 60)
+    assert c.watch.jumped_s == 3 * 86400
+    c.looks(60)
+    assert c.watch.jumped_s is None
+
+
+@pytest.mark.parametrize("jump", [86000, -3 * 86400])
+def test_a_small_jump_or_one_back_is_not_told(jump):
+    c = Clocks()
+    c.looks(300)
+    c.look(30, jump)
+    c.looks(300)
+    assert c.watch.jumped_s is None
+
+
+def test_a_jump_ahead_that_is_taken_back_is_not_told_any_more():
+    c = Clocks()
+    c.looks(300)
+    for jump in (3 * 86400, -3 * 86400):
+        c.look(30, jump)
+        c.looks(300)
+    assert c.watch.jumped_s is None
+
+
+def test_the_first_time_after_a_start_is_no_jump():
+    c = Clocks()
+    c.look(30, jump=40 * 86400)  # network time
+    c.looks(300)
+    assert c.watch.jumped_s is None

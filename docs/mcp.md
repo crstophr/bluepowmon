@@ -234,6 +234,7 @@ If you edit the config file so that an override no longer fits, the service igno
 | `key` | Means |
 |---|---|
 | any key in `alerts` beside the devices, such as `database_unavailable` or `backup_failed` | That alert about the service is active. It is in both places, and is one problem, not two |
+| `clock_jumped` | An alert as above: in the last 24 hours the clock of the Pi has jumped ahead by more than a day. If it is wrong now, readings get a wrong time, and old ones are removed too early |
 | `internal_error` | A step of the service has failed three times in a row. The message names the step and the last error. Until the serial number of every device is known, it only refers to the service log, because an error can contain one |
 | `alerts_waiting` | An alert has waited for more than 10 minutes to be sent |
 | `alerts_dropped` | In the last 24 hours the server for alerts refused one for good, for example because the token is wrong |

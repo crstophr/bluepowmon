@@ -583,7 +583,7 @@ def test_prune_waits_for_the_summaries(store):
     assert store.next_reading("battery", "battery", 0) == 30 * HOUR
 
 
-def test_a_day_goes_as_a_whole_or_not_at_all(tmp_path):
+def test_a_day_of_a_device_goes_as_a_whole_or_not_at_all(tmp_path):
     s = Store(str(tmp_path / "x.db"))
     try:
         for day in range(3):
@@ -596,13 +596,49 @@ def test_a_day_goes_as_a_whole_or_not_at_all(tmp_path):
             s.prune(100 * DAY, max_days=1)
         s.close()
         s = Store(str(tmp_path / "x.db"))
-        assert kept(s)[:2] == [[1, 2]] * 2 and s.intact_from("battery") == HOUR
+        assert kept(s)[:2] == [[2], [1, 2]]  # the battery had its own transaction
+        assert s.intact_from("battery") == DAY + HOUR and s.intact_from("charger") == HOUR
         s._db.execute("DROP TRIGGER fails")
         assert s.prune(100 * DAY, max_days=1) is True  # goes on where it was
+        assert kept(s)[:2] == [[], [2]]
         assert s.prune(100 * DAY, max_days=1) is False
         assert kept(s)[:2] == [[], []] and in_all(s, "battery") == in_all(s, "charger") == 3
     finally:
         s.close()
+
+
+def test_the_last_days_with_readings_stay_whatever_the_clock_says(store):
+    for day in (1, 2, 5, 6, 9):
+        for hour in (0, 23):
+            store.add_battery("a", bat(float(day * DAY + hour * HOUR)))
+    for day in (0, 1, 2, 3):
+        store.add_battery("b", bat(float(day * DAY)))
+    store.add_charger("few", chg(5.0))
+    for day in range(10):
+        store.add_event(float(day * DAY), "", "a", "info", "note", "x")
+    while store.prune(1000 * DAY, keep_days=3, max_days=1, least_days=3):
+        pass
+    assert [int(ts // DAY) for ts, in store._db.execute(
+        "SELECT ts FROM battery ORDER BY device, ts")] == [5, 5, 6, 6, 9, 9, 1, 2, 3]
+    assert kept(store)[1:] == [[0], [5, 6, 7, 8, 9]]  # events as long as those of "a"
+    store.prune(8 * DAY, keep_days=2, least_days=2)  # with a clock that is right: no change
+    assert store.next_reading("battery", "a", 0) == 6 * DAY
+
+
+def test_a_floor_later_than_the_cutoff_protects_what_came_after_it(store):
+    """The clock was ahead, so more was pruned than there should be; it is right again."""
+    store.keep_until_summarised = {"battery": "sig"}
+    for day in range(10):
+        store.add_battery("battery", bat(float(day * DAY)))
+    store.add_hourly("battery", [], 10 * DAY, "sig", replaces=(0, 10 * DAY))
+    store.prune(20 * DAY, keep_days=12)
+    assert store.next_reading("battery", "battery", 0) == 8 * DAY
+    store.add_battery("battery", bat(2.5 * DAY), clock_ok=False)  # in no summary
+    assert store.prune_due(10 * DAY, 5) == []
+    store.prune(10 * DAY, keep_days=5)
+    assert store.next_reading("battery", "battery", 0) == 2.5 * DAY
+    store.prune(14 * DAY, keep_days=5)  # the cutoff has reached the floor
+    assert store.next_reading("battery", "battery", 0) == 9 * DAY
 
 
 def test_prune_keep_days_zero_keeps_every_reading(store):

@@ -1024,7 +1024,7 @@ async def test_no_backup_while_the_clock_is_not_trusted(filed):
     s.passes(0)
     assert await s.round() == [] and s.files() == []
     s.passes(300)
-    assert await s.round() == [MADE]
+    assert await s.round() == [("clock_jumped", "raised"), MADE]
 
 
 async def test_a_name_from_the_future_does_not_count(filed):
@@ -2697,9 +2697,12 @@ async def test_pruning_that_keeps_failing_is_told(hourly, monkeypatch):
         raise sqlite3.OperationalError("database or disk is full")
 
     with monkeypatch.context() as patch:
-        patch.setattr(Store, "prune", fails)
+        patch.setattr(Store, "prune_one", fails)
         for _ in range(3):
             assert await s.keeper.prune() is False
+            s.svc._rt.stop.set()
+            assert await s.keeper.prune() is False  # one that is left out is no success
+            s.svc._rt.stop.clear()
         await s.svc.deliver()
         [event] = s.rig.raised("internal_error")
         assert "prune" in event.message and "full" in event.message
@@ -2711,6 +2714,8 @@ async def test_pruning_that_keeps_failing_is_told(hourly, monkeypatch):
 async def test_the_wal_is_emptied_in_the_thread_while_pruning(hourly, monkeypatch):
     s = hourly
     await old_readings(s)
+    s.store._db.execute("DELETE FROM events")
+    s.store._db.commit()
     real, threads = keeper_module.checkpoint, []
 
     def checkpoint(path):
@@ -2722,5 +2727,52 @@ async def test_the_wal_is_emptied_in_the_thread_while_pruning(hourly, monkeypatc
     monkeypatch.setattr(keeper_module, "checkpoint", checkpoint)
     while await s.keeper.prune():
         pass
-    # what is left is in the file itself each time; a small rest is left to SQLite
-    assert threads == [x for day in range(1, 7) for x in (False, FIRST + day * DAY_S + 7.0)]
+    # what is left is in the file itself each time, and the WAL is emptied before it grows by
+    # the next day; a small rest is left to SQLite
+    assert threads == [False, FIRST + 7.0, *(
+        x for day in range(1, 7) for x in (False, FIRST + day * DAY_S + 7.0) * 2)]
+
+
+async def test_the_wal_is_emptied_before_each_device_is_pruned(hourly, monkeypatch):
+    s, did = hourly, []
+    s.svc.config = replace(s.svc.config, keep_days=2)
+    for day in range(5):
+        for device in ("a", "b", "c"):
+            s.store.add_battery(device, replace(bat(), ts=float(FIRST + day * DAY_S)))
+    s.goto(6 * 24)
+    s.store._db.execute("DELETE FROM events")
+    s.store._db.commit()
+    real = Store.prune_one
+    monkeypatch.setattr(keeper_module, "checkpoint", lambda path: did.append("checkpoint"))
+
+    def prune_one(store, table, device, *args, **kwargs):
+        did.append(device)
+        return real(store, table, device, *args, **kwargs)
+
+    monkeypatch.setattr(Store, "prune_one", prune_one)
+    assert await s.keeper.prune() is True
+    assert did == ["checkpoint", "a", "checkpoint", "b", "checkpoint", "c", "checkpoint"]
+    while await s.keeper.prune():
+        pass
+    did.clear()
+    assert await s.keeper.prune() is False and did == []  # no needless writes
+
+
+async def test_a_clock_far_ahead_does_not_cost_all_readings(hourly):
+    s = hourly
+    await old_readings(s)
+    s.clock.wall_t += 400 * DAY_S
+    assert await s.keeper.prune() is False
+    s.passes(1)
+    s.passes(300)
+    while await s.keeper.prune():
+        pass
+    assert days_left(s) == [7, 8, 9]  # as many as keep_days
+    [alert] = s.svc.alerts.active()
+    assert alert["key"] == "clock_jumped" and alert["tier"] == "warning"
+    assert "jumped ahead by 400.0 days" in alert["message"]
+    [event] = [e for e in s.store.events(0) if e["key"] == "clock_jumped"]
+    assert event["kind"] == "raised"
+    s.passes(DAY_S)
+    await s.round()
+    assert s.svc.alerts.active() == []

@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 MIN_PLAUSIBLE_WALL = 1_700_000_000.0  # earlier than this, the clock is not set
 STEADY_S = 300  # without a jump for this long, the clock is trusted
+FAR_S = 86400  # a jump ahead by more than this is told, for as long
 JUMP_S = 30  # a larger change against the monotonic clock between two looks is a jump
 
 
@@ -24,6 +25,8 @@ class ClockWatch:
         self._steady_since = mono()  # starting up counts as a jump
         self._trusted = False
         self._untrusted_since: float | None = mono()
+        self._trusted_offset: float | None = None  # at the last look that trusted it
+        self._far_jump: tuple[float, float] | None = None  # seconds ahead, monotonic time
 
     def observe(self) -> bool:
         """Look at both clocks now; whether the wall clock is trusted."""
@@ -35,6 +38,10 @@ class ClockWatch:
         self._trusted = wall >= MIN_PLAUSIBLE_WALL and mono - self._steady_since >= STEADY_S
         if self._trusted:
             self._untrusted_since = None
+            ahead = 0.0 if self._trusted_offset is None else offset - self._trusted_offset
+            if abs(ahead) > FAR_S:
+                self._far_jump = (ahead, mono) if ahead > 0 else None
+            self._trusted_offset = offset
         elif self._untrusted_since is None:
             self._untrusted_since = mono
         return self._trusted
@@ -43,6 +50,14 @@ class ClockWatch:
     def trusted(self) -> bool:
         """The answer of the last look."""
         return self._trusted
+
+    @property
+    def jumped_s(self) -> float | None:
+        """How far it jumped ahead, if that was more than FAR_S, less than FAR_S ago, and it
+        was trusted before and after."""
+        if self._far_jump is None or self._mono() - self._far_jump[1] >= FAR_S:
+            return None
+        return self._far_jump[0]
 
     @property
     def untrusted_s(self) -> float | None:

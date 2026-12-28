@@ -109,15 +109,17 @@ def _piece_end(oldest: float, limit: float, max_days: int | None) -> float:
     return limit if max_days is None else min(limit, hour_of(oldest) + max_days * DAY_S)
 
 
-def intact_from(db: sqlite3.Connection, device: str) -> int:
+def intact_from(db: sqlite3.Connection, device: str, before: int | None = None) -> int:
     """The hour after the last one of which readings have been pruned. What is summarised
     before it cannot be made again, so it is never replaced or removed. Pruning always
     leaves its own summary of an hour, so this is known for good, whatever the clock and
-    the oldest reading say."""
+    the oldest reading say. before: not looking at later hours, which a clock that was
+    ahead has left."""
+    until = 2**62 if before is None else before
     last = db.execute(
         "SELECT MAX(h) FROM (SELECT MAX(hour) AS h FROM battery_hourly WHERE device = ? "
-        "UNION ALL SELECT MAX(hour) FROM charger_hourly WHERE device = ?)",
-        (device, device)).fetchone()[0]
+        "AND hour < ? UNION ALL SELECT MAX(hour) FROM charger_hourly WHERE device = ? "
+        "AND hour < ?)", (device, until, device, until)).fetchone()[0]
     return 0 if last is None else last + HOUR_S
 
 
@@ -508,8 +510,8 @@ class Store:
         return [hour for hour, in self._db.execute(
             "SELECT hour FROM hourly_redo WHERE device = ? ORDER BY hour", (device,))]
 
-    def intact_from(self, device: str) -> int:
-        return intact_from(self._db, device)
+    def intact_from(self, device: str, before: int | None = None) -> int:
+        return intact_from(self._db, device, before)
 
     def next_reading(self, table: str, device: str, ts: float) -> float | None:
         """The time of the first one at or after ``ts``."""
@@ -798,45 +800,88 @@ class Store:
 
     # --- retention --------------------------------------------------------
 
-    def prune(self, now: float, keep_days: int = 90, *, max_days: int | None = None) -> bool:
-        """Roll readings from before the cutoff, a whole hour, into the summaries of
-        pruning, and drop events that old: all in one transaction.
+    def prune(self, now: float, keep_days: int = 90, *, max_days: int | None = None,
+              least_days: int = 0) -> bool:
+        """prune_one for everything that prune_due names. True if there is more that could be
+        removed at once."""
+        return any([self.prune_one(table, device, now, keep_days, max_days=max_days,
+                                   least_days=least_days)
+                    for table, device in self.prune_due(now, keep_days, least_days=least_days)])
 
-        With ``max_days`` each device loses only that many days, from its oldest reading on,
-        and so do the events. True if there is more that could be removed at once.
-        ``keep_days`` 0 keeps every reading and event. See also keep_until_summarised.
-        """
+    def prune_due(self, now: float, keep_days: int, *,
+                  least_days: int = 0) -> list[tuple[str, str]]:
+        """What prune_one has something to remove of now: tables and devices, and "events"
+        for no device in particular. ``keep_days`` 0 keeps every reading and event."""
         if keep_days == 0:
-            return False
-        cutoff = hour_of(now - keep_days * DAY_S)
-        more = False
+            return []
+        found = [(table, device) for table in ("battery", "charger")
+                 for device in self.devices_in(table)]
+        return [(table, device) for table, device in [*found, ("events", "")]
+                if self._to_prune(table, device, now, keep_days, least_days) is not None]
+
+    def prune_one(self, table: str, device: str, now: float, keep_days: int, *,
+                  max_days: int | None = None, least_days: int = 0) -> bool:
+        """Roll the readings of a device from before the cutoff, a whole hour, into the
+        summaries of pruning, or drop events that old: in one transaction.
+
+        With ``max_days`` only that many days go, from the oldest on. True if there is more
+        that could be removed at once. With ``least_days`` each device keeps its readings of
+        the last so many days that have any, whatever ``now`` says: a clock that is far ahead
+        must not cost them all. See also keep_until_summarised."""
         with self._db:
-            for table, roll_up in (("battery", self._prune_battery),
-                                   ("charger", self._prune_charger)):
-                for device in self.devices_in(table):
-                    limit = self._prune_to(device, cutoff)
-                    oldest = self.next_reading(table, device, 0)
-                    if oldest is not None and oldest < limit:
-                        roll_up(device, _piece_end(oldest, limit, max_days))
-                        oldest = self.next_reading(table, device, 0)
-                        more |= oldest is not None and oldest < limit
-            oldest = self._oldest_event()
-            if oldest is not None and oldest < cutoff:
-                self._db.execute("DELETE FROM events WHERE ts < ?",
-                                 (_piece_end(oldest, cutoff, max_days),))
-                oldest = self._oldest_event()
-                more |= oldest is not None and oldest < cutoff
-        return more
+            due = self._to_prune(table, device, now, keep_days, least_days)
+            if due is None:
+                return False
+            oldest, limit = due
+            end = _piece_end(oldest, limit, max_days)
+            if table == "events":
+                self._db.execute("DELETE FROM events WHERE ts < ?", (end,))
+            else:
+                (self._prune_battery if table == "battery" else self._prune_charger)(device, end)
+            return self._to_prune(table, device, now, keep_days, least_days) is not None
 
-    def _oldest_event(self) -> float | None:
-        return self._db.execute("SELECT MIN(ts) FROM events").fetchone()[0]
+    def _to_prune(self, table: str, device: str, now: float, keep_days: int,
+                  least_days: int) -> tuple[float, float] | None:
+        """The time of the oldest, and before which they can go; None if none can."""
+        limit: float = hour_of(now - keep_days * DAY_S)
+        if table == "events":
+            oldest = self._db.execute("SELECT MIN(ts) FROM events").fetchone()[0]
+        else:
+            oldest = self.next_reading(table, device, 0)
+            limit = self._prune_to(device, limit, now)
+        if least_days and oldest is not None and oldest < limit:
+            if table == "events":  # as long as the readings of the device that has the newest
+                limit = min(limit, max((self._last_days(t, d, least_days)
+                                        for t in ("battery", "charger")
+                                        for d in self.devices_in(t)), default=limit))
+            else:
+                limit = min(limit, self._last_days(table, device, least_days))
+        return (oldest, limit) if oldest is not None and oldest < limit else None
 
-    def _prune_to(self, device: str, cutoff: float) -> float:
+    def _last_days(self, table: str, device: str, days: int) -> int:
+        """Where the last ``days`` days that have readings begin, 0 if there are fewer: one
+        step in the index for each."""
+        start: int | None = None
+        for _ in range(days):
+            last = self._db.execute(
+                f"SELECT MAX(ts) FROM {table} WHERE device = ?"
+                + ("" if start is None else " AND ts < ?"),
+                (device,) if start is None else (device, start)).fetchone()[0]
+            if last is None:
+                return 0
+            start = int(last // DAY_S) * DAY_S
+        return start or 0
+
+    def _prune_to(self, device: str, cutoff: float, now: float) -> float:
         """What is not summarised yet stays: afterwards only a few of the values are left."""
         if device not in self.keep_until_summarised:
             return cutoff
         done = self.hourly_done(device)
         if done is None or done[1] != self.keep_until_summarised[device]:
+            return 0
+        # Pruning has gone further before, by a clock that was ahead. Readings that came
+        # since then, of hours before that, are in no summary.
+        if self.intact_from(device, hour_of(now)) > cutoff:
             return 0
         return min(cutoff, done[0], *self.hours_to_redo(device)[:1])
 
