@@ -3,9 +3,13 @@ without any hardware. Nothing here can reach Bluetooth.
 """
 from __future__ import annotations
 
+import contextlib
+import re
+import stat
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 
 from bluepowmon import demo_data
 from bluepowmon.alerts import Tier
@@ -25,6 +29,10 @@ from bluepowmon.settings import Value
 
 HOST = "127.0.0.1"
 HISTORY_DAYS = 7
+DB_NAME = "demo.db"
+FOLDER_PREFIX = "bluepowmon-demo-"  # of the temporary folder that it is in
+_FOLDER = re.compile(re.escape(FOLDER_PREFIX) + "[a-z0-9_]{8}")  # as tempfile completes it
+LEFTOVER_S = 86400
 OFFLINE_AFTER_S = 30  # when the device named with --offline stops answering
 POLL_S = 5
 # Hour of the day each device is in when the demonstration starts: late morning, so
@@ -55,6 +63,33 @@ def config(db_path: str, port: int, read_only: str | None = None) -> Config:
                                                                   verify_interval_s=POLL_S),
         db_path=db_path, server=ServerConfig(host=HOST, port=port),
         backup=BackupConfig(every_days=0))
+
+
+def remove_leftovers(temp: Path, now: float) -> None:
+    """The folders of demonstrations that were killed: with the name that they get, nothing in
+    them but the files of the database, and no change for LEFTOVER_S, as another demonstration
+    can be running. Never raises; what cannot be removed stays."""
+    with contextlib.suppress(OSError):
+        for folder in list(temp.iterdir()):
+            if _FOLDER.fullmatch(folder.name):
+                with contextlib.suppress(OSError):
+                    _remove_leftover(folder, now)
+
+
+def _remove_leftover(folder: Path, now: float) -> None:
+    about = folder.lstat()
+    if not stat.S_ISDIR(about.st_mode):  # also not a link
+        return
+    files = list(folder.iterdir())
+    found = [f.lstat() for f in files]
+    if not all(f.name.startswith(DB_NAME) and stat.S_ISREG(s.st_mode)
+               for f, s in zip(files, found, strict=True)):
+        return
+    if now - max(s.st_mtime for s in [about, *found]) < LEFTOVER_S:
+        return
+    for f in files:
+        f.unlink()
+    folder.rmdir()
 
 
 def show_faults(alerts: ServiceAlerts) -> None:

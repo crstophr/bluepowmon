@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import signal
 import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
@@ -346,8 +347,10 @@ async def _run(cfg: Config) -> int:
         saved = service.option_overrides()
         for d in service.config.enabled("battery"):  # with the saved options, unlike cfg
             source = "saved option" if "mode" in saved.get(d.name, {}) else "config file"
-            if service.saved_options_due:
+            if service.saved_options_due or service.options_unread_s is not None:
                 source += ", the saved mode could not be read"
+            elif d.name in service.mode_unsure:  # the file beside the database
+                source += ", a later change of the mode could not be read"
             log.info("battery %s (%s): mode %s (%s), allow_writes %s", d.name,
                      d.config.driver, d.control.mode, source, d.control.allow_writes)
         for d in cfg.enabled("charger"):
@@ -435,14 +438,31 @@ def _run_demo(port: int, offline: str | None, proposal_s: float,
               read_only: str | None, fault: bool) -> int:
     log.info("demonstration: all devices and readings are made up")
     log.info("writes are allowed: changes reach the made-up devices only")
-    # removed last, when no thread uses the database any more
-    with tempfile.TemporaryDirectory(prefix="bluepowmon-demo-") as folder:
-        cfg = demo.config(str(Path(folder) / "demo.db"), port, read_only)
+    demo.remove_leftovers(Path(tempfile.gettempdir()), time.time())
+    with _signals_interrupt():
         try:
-            asyncio.run(_demo(cfg, offline, proposal_s, fault))
+            # removed last, when no thread uses the database any more
+            with tempfile.TemporaryDirectory(prefix=demo.FOLDER_PREFIX) as folder:
+                cfg = demo.config(str(Path(folder) / demo.DB_NAME), port, read_only)
+                asyncio.run(_demo(cfg, offline, proposal_s, fault))
         except KeyboardInterrupt:
-            pass  # Ctrl+C where signal handlers are not supported; all has been closed
+            pass  # a signal that the event loop does not handle; all has been closed
     return 0
+
+
+@contextlib.contextmanager
+def _signals_interrupt() -> Iterator[None]:
+    """What would end the program at once ends it like Ctrl+C, so that it can clean up. While
+    the service runs, the event loop handles some of them where it can."""
+    before = {}
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):  # the last on Windows, the second not there
+        if (sig := getattr(signal, name, None)) is not None:
+            before[sig] = signal.signal(sig, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
 
 
 def _whole(lo: int, hi: int) -> Callable[[str], int]:
@@ -526,8 +546,13 @@ def main(argv: list[str] | None = None) -> int:
                 return _restore(cfg, args.source)
             return asyncio.run(_run(cfg))
     except lockfile.InUse:
-        print(f"error: bluepowmon is already running with this database ({cfg.db_path}). "
-              "Stop it first: sudo systemctl stop bluepowmon", file=sys.stderr)
+        if args.command == "run":
+            print(f"error: another bluepowmon is using this database ({cfg.db_path}): a snapshot, "
+                  "a restore, or the service if this is not it. This one ends; systemd starts "
+                  "the service again until the other has ended", file=sys.stderr)
+        else:
+            print(f"error: bluepowmon is already running with this database ({cfg.db_path}). "
+                  "Stop it first: sudo systemctl stop bluepowmon", file=sys.stderr)
         return EXIT_IN_USE
     except ConfigError as exc:  # no battery, or a driver could not be set up
         print(f"error: {exc}", file=sys.stderr)

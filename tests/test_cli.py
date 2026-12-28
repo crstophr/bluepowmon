@@ -3,6 +3,8 @@ import contextlib
 import dataclasses
 import json
 import logging
+import os
+import signal
 import sqlite3
 import struct
 import sys
@@ -123,7 +125,9 @@ def test_a_database_in_use_is_refused(tmp_path, monkeypatch, capsys, command):
     monkeypatch.setattr(cli, "build_drivers", lambda cfg, *_: built.append(cfg) or {})
     assert cli.main([command, "--config", write_config(tmp_path)]) == cli.EXIT_IN_USE == 75
     err = capsys.readouterr().err
-    assert "already running" in err and db in err
+    # the service is refused by a snapshot, and stopping the service would be wrong advice
+    assert db in err and ("systemctl stop" in err) is (command != "run")
+    assert ("snapshot" in err) is (command == "run")
     assert not built and not Path(db).exists()
 
 
@@ -730,6 +734,70 @@ def test_demo_runs_on_made_up_devices_and_leaves_nothing(tmp_path, monkeypatch, 
     assert len(history["points"]) >= 24
     assert proposal["new"] == "travel"
     assert len(folders) == 1 and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGBREAK"])
+def test_demo_leaves_nothing_when_it_is_ended_by_a_signal(tmp_path, monkeypatch, name):
+    if (sig := getattr(signal, name, None)) is None:
+        pytest.skip("not on this platform")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    before, seen = signal.getsignal(sig), []
+
+    def prepare(db_path, *_args):
+        Path(db_path).write_bytes(b"")
+        seen.append(len(list(tmp_path.iterdir())))
+        signal.raise_signal(sig)
+
+    monkeypatch.setattr(demo, "prepare", prepare)
+    assert cli.main(["demo"]) == 0
+    assert seen == [1] and list(tmp_path.iterdir()) == []
+    assert signal.getsignal(sig) == before
+
+
+def test_demo_removes_what_earlier_ones_left_and_nothing_else(tmp_path):
+    now = 1_800_000_000.0
+
+    def folder(name, *files, age=90000, newest=None):
+        made = tmp_path / name
+        made.mkdir()
+        for f in files:
+            (made / f).write_bytes(b"x")
+            os.utime(made / f, (now - age, now - age))
+        if newest is not None:
+            os.utime(made / files[-1], (now - newest, now - newest))
+        os.utime(made, (now - age, now - age))
+
+    folder("bluepowmon-demo-ab12_xyz", "demo.db", "demo.db-wal")
+    folder("bluepowmon-demo-empty000")
+    folder("bluepowmon-demo-young000", "demo.db", age=80000)
+    folder("bluepowmon-demo-running0", "demo.db", "demo.db-wal", newest=5)  # for days
+    folder("bluepowmon-demo-notours0", "demo.db", "notes.txt")
+    folder("bluepowmon-demo-mine", "demo.db")  # not a name that tempfile gives
+    folder("bluepowmon-demo-folder00")
+    (tmp_path / "bluepowmon-demo-folder00" / "demo.db").mkdir()
+    os.utime(tmp_path / "bluepowmon-demo-folder00", (now - 90000, now - 90000))
+    folder("other-demo-ab12_xyz", "demo.db")
+    (tmp_path / "bluepowmon-demo-file0000").write_bytes(b"x")
+    os.utime(tmp_path / "bluepowmon-demo-file0000", (now - 90000, now - 90000))
+    demo.remove_leftovers(tmp_path, now)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "bluepowmon-demo-file0000", "bluepowmon-demo-folder00", "bluepowmon-demo-mine",
+        "bluepowmon-demo-notours0", "bluepowmon-demo-running0", "bluepowmon-demo-young000",
+        "other-demo-ab12_xyz"]
+    assert len(list((tmp_path / "bluepowmon-demo-notours0").iterdir())) == 2
+
+
+def test_demo_removes_leftovers_of_the_name_it_gives(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    left = Path(tempfile.mkdtemp(prefix=demo.FOLDER_PREFIX))
+    os.utime(left, (1e9, 1e9))
+
+    def stopped(*_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(demo, "prepare", stopped)
+    assert cli.main(["demo"]) == 0
+    assert not left.exists()
 
 
 async def test_demo_devices_change_and_one_can_go_offline(tmp_path):

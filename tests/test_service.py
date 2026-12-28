@@ -1669,6 +1669,32 @@ enabled = false
         "battery house (wattcycle): mode travel (saved option), allow_writes False",
         "battery trailer (wattcycle): mode storage (config file), allow_writes False"]
 
+    # the database opens, but what was saved in it cannot be read
+    caplog.clear()
+    get_state = Store.get_state
+
+    def broken(self, key):
+        if key == "options":
+            raise sqlite3.OperationalError("disk I/O error")
+        return get_state(self, key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "get_state", broken)
+        assert cli.main(["run", "--config", str(path)]) == 0
+    unread = "config file, the saved mode could not be read"
+    assert [m for r in caplog.records if (m := r.getMessage()).startswith("battery ")] == [
+        f"battery house (wattcycle): mode storage ({unread}), allow_writes False",
+        f"battery trailer (wattcycle): mode storage ({unread}), allow_writes False"]
+
+    # nor can the file with what was changed while there was no database
+    caplog.clear()
+    (tmp_path / "x.db.safety").write_bytes(b"")
+    assert cli.main(["run", "--config", str(path)]) == 0
+    lost = "a later change of the mode could not be read"
+    assert [m for r in caplog.records if (m := r.getMessage()).startswith("battery ")] == [
+        f"battery house (wattcycle): mode travel (saved option, {lost}), allow_writes False",
+        f"battery trailer (wattcycle): mode storage (config file, {lost}), allow_writes False"]
+
 
 def test_cli_run_with_corrupt_database_starts_and_alerts(tmp_path, monkeypatch, caplog):
     # I4: a garbage database must not cause a restart loop
