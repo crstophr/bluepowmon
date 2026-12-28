@@ -2089,7 +2089,7 @@ async def test_hours_done_with_a_clock_that_was_ahead_are_done_again(hourly):
     s.at(5)
     s.goto(7)
     await s.summarise()
-    assert s.hours() == {0: 55, 5: 55, 48: 1} and s.done() == 7
+    assert s.hours() == {0: 55, 5: 55, 48: 1} and s.done() == 60
     s.at(48.5, soc=3)
     s.goto(60)
     await s.summarise()
@@ -2105,7 +2105,7 @@ async def test_a_late_reading_is_included(hourly, monkeypatch):
     s.at(20.5, soc=65)
     s.watch(monkeypatch)
     await s.summarise()
-    assert s.slices == [(20, 10)] and s.hours()[20] == 60 and s.done() == 30
+    assert s.slices == [(20, 1)] and s.hours()[20] == 60 and s.done() == 30
 
 
 async def test_a_late_reading_during_a_slice_is_included(hourly, monkeypatch):
@@ -2224,10 +2224,18 @@ async def test_a_database_that_is_busy_or_full_is_tried_again(hourly, monkeypatc
 
     with monkeypatch.context() as patch:
         patch.setattr(Store, "add_hourly", fails)
-        assert await s.summarise() is False
-    assert "database is locked" in caplog.text and s.store.hourly_done("battery") is None
+        since = s.clock.wall()
+        for _ in range(3):
+            assert await s.summarise() is False
+            s.passes(ROUND_S)
+        api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
+        failing = api.status()["devices"]["battery"]["summaries_failing"]
+        assert failing == {"since": control_api._iso(since), "error": "database is locked"}
+    assert caplog.text.count("database is locked") == 1  # not in every round
+    assert s.store.hourly_done("battery") is None
     await s.summarise()
     assert s.hours().keys() == {0}
+    assert api.status()["devices"]["battery"]["summaries_failing"] is None
 
 
 async def test_damage_met_by_the_summaries_is_noticed(hourly):
@@ -2316,3 +2324,136 @@ async def test_the_wal_is_emptied_in_the_thread_while_catching_up(hourly, monkey
     s.goto(24 * 7)
     await s.summarise()
     assert threads == [(False, True)] * 2 and len(s.hours()) == 24 * 7
+
+
+# --- hourly summaries: what must never be lost ---
+
+def rows(s):
+    with contextlib.closing(sqlite3.connect(s.path)) as db:
+        return {(field, (hour - FIRST) // HOUR): values for field, hour, *values in db.execute(
+            "SELECT field, hour, n, avg, min, max FROM hourly WHERE device = 'battery'")}
+
+
+async def all_done(s):
+    while await s.summarise():
+        pass
+
+
+async def pruned(s, days=20, keep_days=5):
+    """Days of readings, summarised, and only the last few of them still there."""
+    for hour in range(days * 24):
+        for half in (0, 0.5):
+            s.at(hour + half, soc=hour % 90, cell_temp_c=10.0 + hour % 7)
+    s.goto(days * 24)
+    await all_done(s)
+    s.store.prune(s.clock.wall(), keep_days=keep_days)
+    return rows(s)
+
+
+async def with_old_clock(s, starts, minutes, every=60, prune_every=60):
+    """Starts of the program with a clock from before all that is kept. The readings count
+    as if that clock were trusted: after 5 minutes it is."""
+    real = s.clock.wall_t
+    for start in range(starts):
+        s.clock.wall_t = FIRST + 3 * DAY_S + start * 600
+        s.restart()
+        s.store._forget_hourly()  # as another process
+        s.store.prune(s.clock.wall(), keep_days=5)  # as at each start
+        for minute in range(0, minutes, every):
+            s.passes(every * 60)
+            s.store.add_battery("battery", replace(bat(), ts=s.clock.wall(), soc=1))
+            if minute % prune_every == 0:
+                s.store.prune(s.clock.wall(), keep_days=5)
+                await s.summarise()
+        s.clock.wall_t = real + 1000 * (start + 1)
+        s.passes(1)
+        s.passes(900)
+        s.store.prune(s.clock.wall(), keep_days=5)
+        await all_done(s)
+
+
+@pytest.mark.parametrize(("starts", "minutes", "every"), [(2, 6, 1), (1, 26 * 60, 10)])
+async def test_readings_from_an_old_clock_destroy_no_summary(hourly, starts, minutes, every):
+    s = hourly
+    before = await pruned(s)
+    await with_old_clock(s, starts, minutes, every)
+    after = rows(s)
+    assert len(before) > 5000 and {k: after.get(k) for k in before} == before
+
+
+async def test_the_hour_where_pruning_stopped_keeps_its_summary(hourly):
+    s = hourly
+    for hour in range(48):
+        for quarter in range(4):
+            s.at(hour + quarter / 4, soc=quarter * 10)
+    s.goto(48)
+    await s.summarise()
+    s.store.prune(FIRST + 10.6 * HOUR + DAY_S, keep_days=1)
+    before = rows(s)
+    s.at(10.9, soc=30)
+    s.at(11.9, soc=65)
+    await s.summarise()
+    after = rows(s)
+    assert {k for k in before if before[k] != after[k]} >= {("soc", 11)}
+    assert {hour for (_, hour) in before if before[_, hour] != after[_, hour]} == {11}
+    assert after["soc", 10][1] == 15 and after["soc", 11][1] == 25
+
+
+async def test_a_reading_with_a_clock_not_trusted_yet_opens_nothing(hourly, monkeypatch):
+    s = hourly
+    for hour in range(72):
+        s.at(hour)
+    s.goto(72)
+    await s.summarise()
+    before = rows(s)
+    s.restart()
+    for script, hour in ((s.battery._script, 10.25), (s.battery._script, 11.25)):
+        script._items = [replace(bat(5), ts=FIRST + hour * HOUR)]
+        await s.svc.poll_once()
+        assert not s.svc.clock_trusted
+    s.passes(300)
+    s.watch(monkeypatch)
+    await s.summarise()
+    assert s.slices == [] and rows(s) == before
+    assert s.store.soc_at_or_before("battery", FIRST + 10.25 * HOUR) == 5  # but it is stored
+    s.battery._script._items = [replace(bat(65), ts=FIRST + 12.25 * HOUR)]
+    await s.svc.poll_once()
+    await s.summarise()
+    assert s.slices == [(12, 1)]  # not all that came after it
+    assert s.hours()[12] == 60 and s.done() == 72
+
+
+async def test_nothing_is_pruned_before_changed_fields_are_summarised(hourly, monkeypatch):
+    s = hourly
+    for hour in range(48):
+        s.at(hour)
+    s.goto(48)
+    await s.summarise()
+    [monitor] = s.svc.devices.values()
+    monkeypatch.setattr(type(monitor.driver), "fields",
+                        (*monitor.driver.fields, Field("new", "N", "", "G", ("column", "cycles"))))
+    s.restart()
+    s.store.prune(FIRST + 30 * DAY_S, keep_days=7)
+    assert s.store.next_reading("battery", "battery", 0) == FIRST + 7
+    s.passes(300)
+    await s.summarise()
+    s.store.prune(FIRST + 30 * DAY_S, keep_days=7)
+    assert s.store.next_reading("battery", "battery", 0) is None
+    assert s.hours("new").keys() == set(range(48))
+
+
+async def test_a_takeover_that_was_broken_off_goes_on_past_a_stray_reading(hourly, monkeypatch):
+    s = hourly
+    monkeypatch.setattr(rollup, "OLD_HOURS", 4)
+    for hour in range(12):
+        s.at(hour, soc=20)
+    s.store.keep_until_summarised = {}
+    s.store.prune(FIRST + 10.5 * HOUR + DAY_S, keep_days=1)
+    s.at(6.5, soc=90)
+    s.goto(12)
+    s.on_wait = s.keeper._wake.set
+    await s.summarise()
+    s.keeper._wake.clear()
+    s.on_wait = lambda: None
+    await s.summarise()
+    assert s.hours() == dict.fromkeys(range(12), 20)

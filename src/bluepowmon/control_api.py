@@ -482,7 +482,9 @@ class ControlApi:
         ``stale_after_s``, for a client that shows a status for some time. ``run_id`` is
         a random text, another one after each start of the service. ``alerts`` are those
         about the service itself. ``database`` is None, or what it means for the options
-        that the database cannot be opened."""
+        that the database cannot be opened. ``summaries_failing`` of a device is None, or
+        since when and why its hourly summaries cannot be made: until that works none of its
+        readings is removed, whatever ``keep_days`` says."""
         with self._errors():
             return self._clean({
                 "time": _iso(self._wall()), "run_id": self._run_id,
@@ -521,12 +523,14 @@ class ControlApi:
         if isinstance(m, BatteryMonitor) and not stale:
             found = estimate(m.recent_currents(), m.reading.remaining_ah, m.reading.full_ah,
                              self._wall())
+        failing = self._service.summaries_failing.get(m.name)
         out = {
             "kind": state["kind"], "reading": reading,
             "values": values, "estimate": found, "stale": stale,
             "age_s": None if age is None else round(age, 1),
             "last_poll_ok": state["last_poll_ok"], "allow_writes": state["allow_writes"],
-            "alerts": state["alerts"]}
+            "alerts": state["alerts"], "summaries_failing": failing and {
+                "since": _iso(failing["since"]), "error": failing["error"]}}
         if isinstance(m, ChargerMonitor):
             out["charges_battery"] = m.device.battery or None
         if isinstance(m, BatteryMonitor):

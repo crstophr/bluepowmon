@@ -2,7 +2,9 @@
 
 They let a chart of a year read some thousand rows instead of every reading. The table
 ``hourly`` has one row per device, field and hour: the number of values, their average,
-lowest and highest. The values are those that history shows, so scales and products are
+lowest and highest. In rows taken over from the summaries of pruning (old_summaries) the
+number is that of the readings, with or without a value, and the average or an extreme can
+be missing. The values are those that history shows, so scales and products are
 applied. For a stepped field the average is the last value of the hour.
 
 The functions here only read, each with a connection of its own, so that they can run in a

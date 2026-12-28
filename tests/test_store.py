@@ -1056,12 +1056,14 @@ def summary(hour, value=1.0, key="soc"):
 
 
 @pytest.fixture
-def summarised(store):
+def summarised(tmp_path):
     """Readings of the hours 10 to 14, all summarised."""
+    store = Store(str(tmp_path / "summarised.db"))
     for hour in range(10, 15):
         store.add_battery("battery", bat(hour * HOUR + 1))
     store.add_hourly("battery", [summary(h) for h in range(10, 15)], 15 * HOUR, "sig")
-    return store
+    yield store
+    store.close()
 
 
 def test_a_database_of_the_version_before_gets_the_summary_tables(tmp_path):
@@ -1091,7 +1093,8 @@ def test_summaries_and_their_progress_are_one_transaction(store):
         store.add_hourly("battery", [summary(3), ("soc", None, 1, 1, 1, 1)], 9 * HOUR, "new")
     assert store.hourly_done("battery") == (3 * HOUR, "sig")
     assert [r[1] for r in hourly(store)] == [HOUR, 2 * HOUR]
-    store.add_hourly("battery", [summary(2, 5.0)], 4 * HOUR, "new")
+    store.add_hourly("battery", [summary(1, 5.0), summary(2, 5.0)], 4 * HOUR, "new",
+                     replaces=(2 * HOUR, 3 * HOUR), keys=("soc",))  # the first one stays
     assert hourly(store) == [("soc", HOUR, 60, 1, 1, 1), ("soc", 2 * HOUR, 60, 5, 5, 5)]
     assert store.hourly_done("battery") == (4 * HOUR, "new")
     assert store.hourly_done("other") is None
@@ -1100,8 +1103,8 @@ def test_summaries_and_their_progress_are_one_transaction(store):
 def test_what_the_same_hours_had_before_is_removed(store):
     store.add_hourly("battery", [summary(h, key=k) for h in (1, 2, 3) for k in ("a", "b")],
                      4 * HOUR, "sig")
-    store.add_hourly("battery", [summary(2, 7.0, "a")], 3 * HOUR, "sig", start=2 * HOUR,
-                     keys=("a", "b"))
+    store.add_hourly("battery", [summary(2, 7.0, "a")], 3 * HOUR, "sig",
+                     replaces=(2 * HOUR, 3 * HOUR), keys=("a", "b"))
     assert [(r[0], r[1] // HOUR, r[3]) for r in hourly(store)] == [
         ("a", 1, 1), ("b", 1, 1), ("a", 2, 7), ("a", 3, 1), ("b", 3, 1)]
 
@@ -1110,44 +1113,57 @@ def test_a_late_reading_opens_its_hour_again(summarised):
     s = summarised
     s.add_battery("battery", bat(15 * HOUR))  # not late
     s.add_battery("other", bat(11 * HOUR))
-    assert s.hourly_done("battery") == (15 * HOUR, "sig")
-    s.add_battery("battery", bat(12 * HOUR + 99))
-    assert s.hourly_done("battery") == (12 * HOUR, "sig")
-    s.add_battery("battery", bat(13 * HOUR + 99))
-    assert s.hourly_done("battery") == (12 * HOUR, "sig")
-    s.reopen_hourly("battery", 14 * HOUR)  # never forward
-    assert s.hourly_done("battery") == (12 * HOUR, "sig")
+    s.add_battery("battery", bat(13 * HOUR + 5), clock_ok=False)
+    assert s.hours_to_redo("battery") == []
+    for ts in (14 * HOUR + 9, 12 * HOUR + 99, 12 * HOUR + 100):
+        s.add_battery("battery", bat(ts))
+    assert s.hours_to_redo("battery") == [12 * HOUR, 14 * HOUR]
+    assert s.hours_to_redo("other") == []
+    assert s.hourly_done("battery") == (15 * HOUR, "sig")  # nothing else is done again
+    s.add_hourly("battery", [], 15 * HOUR, "sig", replaces=(12 * HOUR, 13 * HOUR))
+    assert s.hours_to_redo("battery") == [14 * HOUR]
 
 
 def test_a_late_charger_reading_opens_its_hour_again(store):
-    store.add_charger("charger", chg(HOUR))
     store.add_hourly("charger", [], 9 * HOUR, "sig")
+    store.add_charger("charger", chg(4 * HOUR + 1), clock_ok=False)
     store.add_charger("charger", chg(5 * HOUR + 1))
-    assert store.hourly_done("charger") == (5 * HOUR, "sig")
+    assert store.hours_to_redo("charger") == [5 * HOUR]
 
 
-def test_hours_whose_readings_are_gone_are_not_opened_again(summarised):
-    summarised.prune(12 * HOUR + DAY, keep_days=1)
-    for ts in (3 * HOUR, 11 * HOUR, 3 * HOUR + 1):  # the first is then the oldest reading
-        summarised.add_battery("battery", bat(ts))
-        assert summarised.hourly_done("battery") == (15 * HOUR, "sig")
-    summarised.add_battery("battery", bat(13 * HOUR + 9))
-    assert summarised.hourly_done("battery") == (13 * HOUR, "sig")
+def test_summaries_of_pruned_readings_are_for_good(tmp_path):
+    p = str(tmp_path / "x.db")
+    s = Store(p)
+    try:
+        for hour in range(10, 15):
+            s.add_battery("battery", bat(hour * HOUR + 1))
+        s.add_hourly("battery", [summary(h) for h in range(10, 15)], 15 * HOUR, "sig")
+        assert s.intact_from("battery") == 0
+        s.prune(12 * HOUR + 60 + DAY, keep_days=1)  # in the hour 12
+        for _ in range(2):
+            for ts in (3 * HOUR, 11 * HOUR, 12 * HOUR + 99):
+                s.add_battery("battery", bat(ts))
+            assert s.intact_from("battery") == 13 * HOUR and s.hours_to_redo("battery") == []
+            s.prune(12 * HOUR + 60 + DAY, keep_days=1)
+            s.close()
+            s = Store(p)
+        s.add_hourly("battery", [summary(h, 9.0) for h in range(10, 15)], 15 * HOUR, "sig",
+                     replaces=(10 * HOUR, 15 * HOUR), keys=("soc",))
+        assert [(r[1] // HOUR, r[3]) for r in hourly(s)] == [
+            (10, 1), (11, 1), (12, 1), (13, 9), (14, 9)]
+    finally:
+        s.close()
 
 
 def test_a_reading_that_comes_during_the_work_is_not_lost(summarised):
     s = summarised
     s.watch_hourly("battery")
     s.add_battery("battery", bat(16 * HOUR + 5))
-    s.add_hourly("battery", [], 20 * HOUR, "sig")
-    assert s.hourly_done("battery") == (16 * HOUR, "sig")
-    s.watch_hourly("battery")
-    s.add_battery("battery", bat(12 * HOUR + 5))  # opened again, and it stays so
-    s.add_hourly("battery", [], 20 * HOUR, "sig")
-    assert s.hourly_done("battery") == (12 * HOUR, "sig")
-    s.watch_hourly("battery")
-    s.add_hourly("battery", [], 20 * HOUR, "sig")
+    s.add_battery("battery", bat(30 * HOUR))  # not summarised yet
+    s.add_battery("battery", bat(12 * HOUR + 5))
+    s.add_hourly("battery", [], 20 * HOUR, "sig", replaces=(12 * HOUR, 20 * HOUR))
     assert s.hourly_done("battery") == (20 * HOUR, "sig")
+    assert s.hours_to_redo("battery") == [12 * HOUR, 16 * HOUR]
 
 
 def test_readings_without_late_ones_cost_no_other_write(tmp_path):
@@ -1174,16 +1190,17 @@ def test_rows_added_from_memory_open_their_hours_again(tmp_path):
         file.add_charger("charger", chg(10 * HOUR))
         for name in ("battery", "charger"):
             file.add_hourly(name, [], 15 * HOUR, "sig")
-        for hour in (2, 12, 14):  # the first is older than all in the file
+        for hour in (2, 12, 14):
             memory.add_battery("battery", bat(hour * HOUR + 9))
         memory.add_charger("charger", chg(20 * HOUR))
         memory.add_battery("new", bat(1.0))
+        memory.add_battery("battery", bat(13 * HOUR), clock_ok=False)
         file.add_rows_of(memory)
-        assert file.hourly_done("battery") == (12 * HOUR, "sig")
-        assert file.hourly_done("charger") == (15 * HOUR, "sig")
+        assert file.hours_to_redo("battery") == [2 * HOUR, 12 * HOUR, 14 * HOUR]
+        assert file.hours_to_redo("charger") == file.hours_to_redo("new") == []
         assert file.hourly_done("new") is None
         memory.attach(file)  # nothing of the other database is remembered
-        assert memory.hourly_done("battery") == (12 * HOUR, "sig")
+        assert memory.hourly_done("battery") == (15 * HOUR, "sig")
     finally:
         memory.close()
         file.close()
@@ -1192,17 +1209,21 @@ def test_rows_added_from_memory_open_their_hours_again(tmp_path):
 def test_readings_wait_for_their_summary_before_they_are_pruned(summarised):
     s = summarised
     s.add_battery("gone", bat(10 * HOUR))
-    s.reopen_hourly("battery", 12 * HOUR)
+    s.add_battery("battery", bat(12 * HOUR + 9))  # that hour is to be done again
     s.add_charger("charger", chg(10 * HOUR))
-    s.keep_until_summarised = {"battery", "charger"}
+    s.keep_until_summarised = {"battery": "sig", "charger": "sig"}
     s.prune(100 * DAY, keep_days=1)
     assert s.next_reading("battery", "battery", 0) == 12 * HOUR + 1
     assert s.next_reading("charger", "charger", 0) == 10 * HOUR  # not summarised at all
     assert s.next_reading("battery", "gone", 0) is None
-    s.add_hourly("battery", [], 90 * DAY, "sig")
+    s.add_hourly("battery", [], 90 * DAY, "sig", replaces=(12 * HOUR, 13 * HOUR))
+    s.keep_until_summarised = {"battery": "other fields"}
+    s.prune(100 * DAY, keep_days=1)
+    assert s.next_reading("battery", "battery", 0) == 12 * HOUR + 1
+    s.keep_until_summarised = {"battery": "sig"}
     s.prune(100 * DAY, keep_days=1)
     assert s.next_reading("battery", "battery", 0) is None
-    assert s._db.execute("SELECT SUM(n) FROM battery_hourly").fetchone() == (6,)
+    assert s._db.execute("SELECT SUM(n) FROM battery_hourly").fetchone() == (7,)
 
 
 def test_next_reading(summarised):

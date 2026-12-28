@@ -143,7 +143,11 @@ class _Piece:
 
     start: int
     end: int
-    old: bool  # from the summaries that pruning made, as the readings are gone
+    kind: str  # NEW; OLD: from the summaries that pruning made, as the readings are gone;
+    # AGAIN: before the progress, which stays, as these hours have got another reading
+
+
+NEW, OLD, AGAIN = "new", "old", "again"
 
 
 class Keeper:
@@ -193,7 +197,7 @@ class Keeper:
         self._signatures = {m.name: rollup.signature(m.driver.fields)
                             for m in service.devices.values() if m.driver.fields}
         self._tidied: dict[str, int] = {}  # generation in which no summaries were left over
-        store.keep_until_summarised = self._signatures.keys()
+        store.keep_until_summarised = self._signatures
         if damage is not None or store.damaged is not None:
             self._wake.set()
         # --- backups
@@ -499,13 +503,16 @@ class Keeper:
         """Summarise the hours that are complete, see rollup.py, in pieces with waits between
         them. True if it was broken off because the next round is due. Never raises.
 
-        What is due is told by the progress saved with the summaries. The store moves that
-        back when it gets a reading of an hour that is done."""
+        What is due is told by the progress saved with the summaries, and by the hours that
+        the store notes when it gets a reading of one that is done."""
         until, wait, pieces = self._mono() + ROUND_S, 0.0, 0
         for monitor in self._service.devices.values():
             hours = rollup.SLICE_HOURS
             try:
-                while self._can_summarise() and self._is_due(monitor):
+                while self._can_summarise():
+                    if not self._is_due(monitor):
+                        self._summaries_work(monitor.name)
+                        break
                     if wait:
                         await wait_first(self._sleep(wait), stop, self._wake)
                         if self._mono() >= until:
@@ -514,6 +521,7 @@ class Keeper:
                             return False
                     begun = self._mono()
                     hours = await self._summarise_piece(monitor, hours)
+                    self._summaries_work(monitor.name)
                     pieces += 1
                     if pieces % CHECKPOINT_PIECES == 0:
                         await asyncio.to_thread(checkpoint, self._path)
@@ -524,14 +532,27 @@ class Keeper:
                 if isinstance(exc, sqlite3.DatabaseError) and is_corrupt(exc):
                     self._store.note_damage(exc)
                     return False
-                # tried again after the next round; the other devices go on
-                log.warning("the hourly summaries of %s could not be made: %s", monitor.name, exc,
-                            exc_info=not isinstance(exc, (sqlite3.Error, OSError)))
+                self._summaries_failed(monitor.name, exc)  # the other devices go on
         return False
 
+    def _summaries_failed(self, name: str, exc: Exception) -> None:
+        """Tried again after the next round. Until it works nothing of this device is
+        pruned, so the status tells it; the log only when it begins."""
+        failing = self._service.summaries_failing
+        since = failing[name]["since"] if name in failing else self._service.now()
+        if name not in failing:
+            log.warning("the hourly summaries of %s could not be made; until that works its "
+                        "old readings are kept: %s", name, exc,
+                        exc_info=not isinstance(exc, (sqlite3.Error, OSError)))
+        failing[name] = {"since": since, "error": str(exc) or repr(exc)}
+
+    def _summaries_work(self, name: str) -> None:
+        if self._service.summaries_failing.pop(name, None) is not None:
+            log.info("the hourly summaries of %s are made again", name)
+
     def _can_summarise(self) -> bool:
-        """The clock says which hours are complete. If it proves wrong later, the readings
-        with the right time open their hours again."""
+        """The clock says which hours are complete. If it proves wrong later, the hours of
+        the readings with the right time are summarised again."""
         return not (self._service.stopping or self._wake.is_set() or self._store.in_memory
                     or self._store.damaged is not None) and self._service.look_at_clock()
 
@@ -558,19 +579,30 @@ class Keeper:
             return None
         limit = rollup.complete_to(self._service.now())
         start, fields = store.hourly_done(name) or (0, None)
-        if fields is not None and fields != self._signatures[name]:
-            oldest = store.next_reading(kind, name, 0)
-            if oldest is not None:  # again from there on
-                start = min(start, hour_of(oldest))
-        if start >= limit:
+        # readings can be left of the hour in which pruning stopped; an older one is there
+        # only because of a wrong clock
+        intact = store.intact_from(name)
+        oldest = max(0, intact - HOUR_S)
+        if fields == self._signatures[name]:
+            again = [h for h in store.hours_to_redo(name) if h < min(start, limit)]
+            if again:
+                end = again[0] + HOUR_S
+                while end in again and end < again[0] + hours * HOUR_S:
+                    end += HOUR_S
+                return _Piece(again[0], end, AGAIN)
+        elif fields is not None:  # all that can be done again
+            reading = store.next_reading(kind, name, oldest)
+            if reading is not None:
+                start = min(start, hour_of(reading))
+        reading = store.next_reading(kind, name, max(start, oldest))
+        # in that hour its readings win over the old summary
+        old_end = oldest if reading is not None and reading < intact else intact
+        if store.has_old_summaries(kind, name, start, old_end):
+            return _Piece(start, old_end, OLD)
+        if reading is None or hour_of(reading) >= limit:
             return None
-        reading = store.next_reading(kind, name, start)
-        first = limit if reading is None else min(hour_of(reading), limit)
-        if store.has_old_summaries(kind, name, start, first):
-            return _Piece(start, first, old=True)
-        if first >= limit:
-            return None
-        return _Piece(first, min(first + hours * HOUR_S, limit), old=False)
+        first = hour_of(reading)
+        return _Piece(first, min(first + hours * HOUR_S, limit), NEW)
 
     async def _summarise_piece(self, monitor: DeviceMonitor, hours: int) -> int:
         """At most so many hours. How many to take next."""
@@ -583,7 +615,8 @@ class Keeper:
             return hours
         store.watch_hourly(name)
         source = self._path, monitor.kind, name, fields, piece.start
-        if piece.old:
+        keys = [f.key for f in fields]
+        if piece.kind == OLD:
             rows, end = await asyncio.to_thread(
                 rollup.old_summaries, *source, piece.end, self._stopping)
             store.add_hourly(name, rows, end, self._signatures[name])
@@ -599,10 +632,14 @@ class Keeper:
             log.warning("no hourly summary of %s for %s: %s", name,
                         datetime.fromtimestamp(piece.start, UTC).strftime("%Y-%m-%d %H:%M UTC"),
                         exc)
-            rows = []
-            hours = rollup.SLICE_HOURS
-        store.add_hourly(name, rows, piece.end, self._signatures[name], start=piece.start,
-                         keys=[f.key for f in fields])
+            rows, hours = [], rollup.SLICE_HOURS
+            if piece.kind == AGAIN:
+                keys = []  # the summary from before that reading is better than none
+        done_to = piece.end
+        if piece.kind == AGAIN and (done := store.hourly_done(name)) is not None:
+            done_to = done[0]
+        store.add_hourly(name, rows, done_to, self._signatures[name],
+                         replaces=(piece.start, piece.end), keys=keys)
         return hours
 
     def _stopping(self) -> bool:

@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import math
 import os
 import re
 import sqlite3
@@ -89,6 +88,9 @@ CREATE TABLE IF NOT EXISTS hourly (
 -- rollup.signature of the fields that the summaries are of
 CREATE TABLE IF NOT EXISTS hourly_progress (
     device TEXT PRIMARY KEY, done_to INTEGER NOT NULL, fields TEXT NOT NULL);
+-- hours before done_to that have got another reading since they were summarised
+CREATE TABLE IF NOT EXISTS hourly_redo (
+    device TEXT NOT NULL, hour INTEGER NOT NULL, PRIMARY KEY (device, hour)) WITHOUT ROWID;
 """
 
 HOUR_S = 3600
@@ -268,8 +270,9 @@ class Store:
         self.damaged: sqlite3.DatabaseError | None = None
         self.on_damage: Callable[[], None] = lambda: None  # called when that is set
         self.generation = 0  # raised by attach(): what was read before is of another database
-        # devices whose readings prune() leaves alone until they are summarised
-        self.keep_until_summarised: Collection[str] = ()
+        # devices whose readings prune() leaves alone until they are summarised, with the
+        # signature of the fields of which there must be summaries
+        self.keep_until_summarised: Mapping[str, str] = {}
         self._forget_hourly()
         self._db = sqlite3.connect(path, factory=_Connection)
         self._db.on_damage = self.note_damage
@@ -348,10 +351,7 @@ class Store:
         new ids, and those of its states whose keys are in ``state``: all or, on a failure,
         nothing. ``sent``: queued events that ``other`` has taken over before, so they are
         removed here. The hours that readings are added to are summarised again."""
-        reopen = [(device, late) for table in ("battery", "charger")
-                  for device in other.devices_in(table)
-                  if (late := other.next_reading(
-                      table, device, self._oldest_hour(table, device))) is not None]
+        reopen = other._db.execute("SELECT device, hour FROM hourly_redo").fetchall()
         with self._durable():
             # a write even if there is nothing to copy: a read-only file must fail here
             self._db.execute("DELETE FROM outbox WHERE id < 0")
@@ -367,8 +367,8 @@ class Store:
                 self._db.executemany(
                     f"INSERT OR REPLACE INTO {table} ({names}) VALUES ({marks})",
                     other._db.execute(f"SELECT {names} FROM {table} ORDER BY rowid"))
-            for device, ts in reopen:
-                self._reopen(device, ts)
+            for device, hour in reopen:
+                self._reopen(device, hour)
 
     def trim(self, before: float) -> None:
         """Drop readings and events older than ``before`` without a summary."""
@@ -390,9 +390,11 @@ class Store:
 
     # --- readings ---------------------------------------------------------
 
-    def add_battery(self, device: str, r: BatteryReading) -> None:
+    def add_battery(self, device: str, r: BatteryReading, clock_ok: bool = True) -> None:
+        """clock_ok: whether the clock that gave ``r.ts`` can be trusted. If not, and the
+        hour is summarised already, the summary stays as it is."""
         self._add_reading(
-            "battery", device, r.ts,
+            device, hour_of(r.ts) if clock_ok else None,
             f"INSERT OR REPLACE INTO battery (device, {_BATTERY_COLS}) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -404,9 +406,10 @@ class Store:
             ),
         )
 
-    def add_charger(self, device: str, r: ChargerReading) -> None:
+    def add_charger(self, device: str, r: ChargerReading, clock_ok: bool = True) -> None:
+        """clock_ok: see add_battery."""
         self._add_reading(
-            "charger", device, r.ts,
+            device, hour_of(r.ts) if clock_ok else None,
             f"INSERT OR REPLACE INTO charger (device, {_CHARGER_COLS}) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -417,13 +420,14 @@ class Store:
             ),
         )
 
-    def _add_reading(self, table: str, device: str, ts: float, sql: str, values: tuple) -> None:
-        """One that is late, because the clock went back, opens its hour again."""
-        late = self._is_late(table, device, ts)
+    def _add_reading(self, device: str, hour: int | None, sql: str, values: tuple) -> None:
+        """hour: that of the reading, None if its time is not to be relied on."""
         with self._db:
             self._db.execute(sql, values)
-            if late:
-                self._reopen(device, ts)
+            if hour is not None:
+                if device in self._watched:
+                    self._watched[device].add(hour)
+                self._reopen(device, hour)
 
     def latest_battery(self, device: str) -> BatteryReading | None:
         row = self._db.execute(
@@ -470,17 +474,32 @@ class Store:
 
     def _forget_hourly(self) -> None:
         self._done: dict[str, tuple[int, str] | None] = {}  # what hourly_done has read
-        self._oldest: dict[str, int] = {}  # what _oldest_hour has found
-        self._lowest: dict[str, float] = {}  # of the readings added since watch_hourly
+        self._watched: dict[str, set[int]] = {}  # hours with new readings since watch_hourly
 
     def hourly_done(self, device: str) -> tuple[int, str] | None:
-        """The start of the first hour that is not summarised, and the signature of the
-        fields that the summaries are of."""
+        """The start of the first hour that has not been summarised yet, and the signature of
+        the fields that the summaries are of. See also hours_to_redo."""
         if device not in self._done:
             self._done[device] = self._db.execute(
                 "SELECT done_to, fields FROM hourly_progress WHERE device = ?",
                 (device,)).fetchone()
         return self._done[device]
+
+    def hours_to_redo(self, device: str) -> list[int]:
+        """Hours that were summarised and then got another reading, the earliest first."""
+        return [hour for hour, in self._db.execute(
+            "SELECT hour FROM hourly_redo WHERE device = ? ORDER BY hour", (device,))]
+
+    def intact_from(self, device: str) -> int:
+        """The hour after the last one of which readings have been pruned. What is summarised
+        before it cannot be made again, so it is never replaced or removed. Pruning always
+        leaves its own summary of an hour, so this is known for good, whatever the clock and
+        the oldest reading say."""
+        last = self._db.execute(
+            "SELECT MAX(h) FROM (SELECT MAX(hour) AS h FROM battery_hourly WHERE device = ? "
+            "UNION ALL SELECT MAX(hour) FROM charger_hourly WHERE device = ?)",
+            (device, device)).fetchone()[0]
+        return 0 if last is None else last + HOUR_S
 
     def next_reading(self, table: str, device: str, ts: float) -> float | None:
         """The time of the first one at or after ``ts``."""
@@ -494,36 +513,39 @@ class Store:
             (device, start, end)).fetchone() is not None
 
     def watch_hourly(self, device: str) -> None:
-        """Call this before reading what is summarised: add_hourly then does not count an
-        hour as done that has got another reading in between."""
-        self._lowest[device] = math.inf
+        """Call this before reading what is summarised: add_hourly then notes the hours that
+        have got another reading in between."""
+        self._watched[device] = set()
 
     def add_hourly(self, device: str, rows: Sequence[tuple], done_to: int, fields: str,
-                   start: int | None = None, keys: Collection[str] = ()) -> None:
+                   replaces: tuple[int, int] | None = None, keys: Collection[str] = ()) -> None:
         """Rows as rollup.summarise gives them, and the progress: all or, on a failure,
-        nothing. With ``start`` they take the place of all that ``keys`` have from there to
-        ``done_to``: a value can be gone if its field has changed."""
-        lowest = self._lowest.pop(device, math.inf)
-        opened = done_to if lowest >= done_to else hour_of(lowest)
+        nothing. They are of the hours from the first to before the second of ``replaces``
+        and take the place of all that ``keys`` have there. Apart from that, and always
+        before intact_from, a summary that exists stays."""
+        added = self._watched.pop(device, set())
         try:
             with self._db:
-                if start is not None:
+                if replaces is not None:
+                    start, end = replaces
+                    intact = max(start, self.intact_from(device))
                     self._db.executemany(
                         "DELETE FROM hourly WHERE device = ? AND field = ? AND hour >= ? "
-                        "AND hour < ?", [(device, key, start, done_to) for key in keys])
+                        "AND hour < ?", [(device, key, intact, end) for key in keys])
+                    self._db.execute("DELETE FROM hourly_redo WHERE device = ? AND hour >= ? "
+                                     "AND hour < ?", (device, start, end))
                 self._db.executemany(
-                    "INSERT OR REPLACE INTO hourly (device, field, hour, n, avg, min, max) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)", [(device, *row) for row in rows])
+                    "INSERT INTO hourly (device, field, hour, n, avg, min, max) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    [(device, *row) for row in rows])
                 self._db.execute(
                     "INSERT OR REPLACE INTO hourly_progress (device, done_to, fields) "
-                    "VALUES (?, ?, ?)", (device, opened, fields))
+                    "VALUES (?, ?, ?)", (device, done_to, fields))
+                self._done.pop(device, None)
+                for hour in added:
+                    self._reopen(device, hour)
         finally:
             self._done.pop(device, None)
-
-    def reopen_hourly(self, device: str, hour: int) -> None:
-        """Have the hours from this one on summarised again."""
-        with self._db:
-            self._reopen(device, hour)
 
     def hourly_fields(self, device: str) -> list[str]:
         """The keys that have summaries, one step in the primary key for each."""
@@ -545,34 +567,15 @@ class Store:
                 "FROM hourly WHERE device = ? AND field = ? ORDER BY hour LIMIT ?)",
                 (device, field, device, field, DROP_ROWS))
 
-    def _reopen(self, device: str, ts: float) -> None:
-        """In the caller's transaction."""
-        self._done.pop(device, None)
-        hour = hour_of(ts)
-        self._db.execute("UPDATE hourly_progress SET done_to = ? WHERE device = ? AND done_to > ?",
-                         (hour, device, hour))
-
-    def _is_late(self, table: str, device: str, ts: float) -> bool:
-        """Whether a reading that is about to be added belongs to an hour that is done.
-        Not if it is older than all others: the readings of such an hour can have been
-        pruned, and its summary must not be replaced by one of this reading alone."""
+    def _reopen(self, device: str, hour: int) -> None:
+        """An hour has got another reading; in the caller's transaction. If it is summarised
+        already, have that done again, unless other readings of it are gone. The database in
+        memory has no summaries; it notes every hour for the file, see add_rows_of."""
         done = self.hourly_done(device)
-        late = done is not None and ts < done[0]
-        if late and ts < self._oldest_hour(table, device):
-            return False
-        if device in self._lowest:
-            self._lowest[device] = min(ts, self._lowest[device])
-        return late
-
-    def _oldest_hour(self, table: str, device: str) -> int:
-        """That of the oldest reading. Found once, so that a reading with a wrong time does
-        not become the oldest for those after it."""
-        if device not in self._oldest:
-            oldest = self.next_reading(table, device, 0)
-            if oldest is None:
-                return 0
-            self._oldest[device] = hour_of(oldest)
-        return self._oldest[device]
+        if self.in_memory and done is None or (
+                done is not None and hour < done[0] and hour >= self.intact_from(device)):
+            self._db.execute("INSERT OR IGNORE INTO hourly_redo (device, hour) VALUES (?, ?)",
+                             (device, hour))
 
     # --- settings snapshots (about ten rows a day; never pruned) ----------
 
@@ -773,7 +776,6 @@ class Store:
         if keep_days == 0:
             return
         cutoff = now - keep_days * 86400
-        self._oldest.clear()
         with self._db:  # single transaction
             for device in self.devices_in("battery"):
                 self._prune_battery(device, self._prune_to(device, cutoff))
@@ -786,7 +788,9 @@ class Store:
         if device not in self.keep_until_summarised:
             return cutoff
         done = self.hourly_done(device)
-        return min(cutoff, 0 if done is None else done[0])
+        if done is None or done[1] != self.keep_until_summarised[device]:
+            return 0
+        return min(cutoff, done[0], *self.hours_to_redo(device)[:1])
 
     def _prune_battery(self, device: str, cutoff: float) -> None:
         self._db.execute(

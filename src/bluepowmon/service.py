@@ -165,6 +165,8 @@ class Service:
         # kept by the Keeper: "last_good", "last_failed" (times) and "error"; None: no
         # backups. "restored": see Keeper
         self.backup: dict[str, Any] | None = None
+        # likewise: devices whose hourly summaries cannot be made, with "since" and "error"
+        self.summaries_failing: dict[str, dict[str, Any]] = {}
         self._changed = set(changed)  # options changed while it is away
         # --- see keep_safe
         self._sidecar: Sidecar | None = None  # None: there is no place for one

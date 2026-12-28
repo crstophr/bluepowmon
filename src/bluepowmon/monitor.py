@@ -569,7 +569,7 @@ class ChargerMonitor(DeviceMonitor):
         new = await self._read()
         with self.stages.stage("store"):
             if new is not None:
-                self._rt.store.add_charger(self.name, new)
+                self._rt.store.add_charger(self.name, new, self._rt.clock.observe())
         events: list[AlertEvent] = []
         with self.stages.stage("alerts"):
             events = self.engine.evaluate(self._context(new))
@@ -699,7 +699,7 @@ class BatteryMonitor(DeviceMonitor):
         mono, wall = self._rt.mono(), self._rt.wall()
         with self.stages.stage("store"):
             if new is not None:
-                self._rt.store.add_battery(self.name, new)
+                self._rt.store.add_battery(self.name, new, self._rt.clock.observe())
         if self.options_unsaved:
             self.save_options()
         if new is not None and new.soc <= max(self.control.low_soc, CHARGING_OFF_MIN_SOC):
@@ -1353,7 +1353,7 @@ class BatteryMonitor(DeviceMonitor):
             new = await self._read_battery()
             with self.stages.stage("store"):
                 if new is not None:
-                    self._rt.store.add_battery(self.name, new)
+                    self._rt.store.add_battery(self.name, new, self._rt.clock.observe())
             with self.stages.stage("shutdown command"):
                 await self._shutdown_command()
             self._save_cold_state(stopping=True)  # it may have found a cold cell
