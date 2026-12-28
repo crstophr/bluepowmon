@@ -24,7 +24,6 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from operator import ge, gt, le, lt
 
-from bluepowmon.clock import JUMP_S, MIN_PLAUSIBLE_WALL
 from bluepowmon.controller import TEMP_RANGE_C, Decision, Mode
 from bluepowmon.drivers import COLD_TRIP_RANGE_C
 from bluepowmon.readings import (
@@ -653,12 +652,18 @@ RESTART_QUIET_S = 3600  # see _sent_lately
 _AWAY = -1  # in place of a trigger's number: the timer of a recurring alert that is away
 
 
+def _is_time(value: object) -> bool:
+    return type(value) in (int, float) and 0 <= value < _MAX_WALL
+
+
 class AlertEngine:
     def __init__(
         self, thresholds: dict[str, float], urgent_repeat_s: int, saved: dict | None = None,
-        rules: Sequence[Rule] = RULES,
+        rules: Sequence[Rule] = RULES, boot_id: str | None = None,
     ) -> None:
+        """boot_id: that of the system, see read_boot_id."""
         self._rules = rules
+        self._boot_id = boot_id
         self.reconfigure(thresholds, urgent_repeat_s)
         # persisted (see snapshot)
         self._active: dict[str, Tier] = {}
@@ -681,9 +686,11 @@ class AlertEngine:
         self._unseen: set[str] = set()
         # likewise, and there has been no reading yet
         self._unread: set[str] = set()
-        # (wall, monotonic) time of the last message about each urgent alert. Persisted for
-        # the recurring ones, so it changes the saved state only when one is sent
-        self._sent: dict[str, tuple[float, float]] = {}
+        # when the last message about each urgent alert was made: wall time, None if the clock
+        # was not trusted; monotonic time; and the boot that this one belongs to. Persisted
+        # for the recurring ones, so it changes the saved state only when one is sent
+        self._sent: dict[str, tuple[float | None, float, str | None]] = {}
+        self._sent_before: dict[str, tuple[float | None, float, str | None]] = {}  # last run
         self._cold_warm_since: float | None = None
         self._messages: dict[str, str] = {}
         if saved:
@@ -758,9 +765,13 @@ class AlertEngine:
         sent = saved.get("sent")
         if isinstance(sent, dict):
             for key, at in sent.items():
-                if key in self._recurring and isinstance(at, list) and len(at) == 2 and all(
-                        type(t) in (int, float) and 0 <= t < _MAX_WALL for t in at):
-                    self._sent[key] = (at[0], at[1])
+                if key not in self._recurring or not isinstance(at, list) or len(at) != 3:
+                    continue
+                wall, mono, boot_id = at
+                if ((wall is None or _is_time(wall)) and _is_time(mono)
+                        and (boot_id is None or isinstance(boot_id, str))):
+                    self._sent[key] = (wall, mono, boot_id)
+            self._sent_before = dict(self._sent)
         raises = saved.get("raises")
         if isinstance(raises, dict):
             for key, walls in raises.items():
@@ -901,26 +912,26 @@ class AlertEngine:
 
     def _sent_lately(self, key: str, ctx: Context) -> bool:
         """Whether an earlier run is known to have sent it within RESTART_QUIET_S: a service
-        that restarts over and over would send it each time."""
-        if key not in self._sent:
+        that restarts over and over would send it each time. If in doubt it is not."""
+        if key not in self._sent_before:
             return False
-        wall, mono = self._sent[key]
-        if ctx.wall >= MIN_PLAUSIBLE_WALL and abs(
-                (ctx.wall - ctx.mono) - (wall - mono)) <= JUMP_S:
-            # Only the service has restarted: the monotonic clock goes on, and the wall clock
-            # has not jumped. That one is not trusted yet, as in the first minutes of each run
-            age = ctx.mono - mono
-        elif ctx.clock_trusted:
-            age = ctx.wall - wall
-        else:
+        wall, mono, boot_id = self._sent_before[key]
+        if boot_id is not None and boot_id == self._boot_id:
+            # Only the service has restarted: the monotonic clock goes on. The wall clock is
+            # not trusted yet in the first minutes of each run
+            return 0 <= ctx.mono - mono < RESTART_QUIET_S
+        if wall is None or not ctx.clock_trusted:
             return False
-        return 0 <= age < RESTART_QUIET_S
+        # It is at least as long ago as this boot. If not by the wall clock, that was set back,
+        # as on a Pi that begins each time with the same saved time
+        return ctx.mono <= ctx.wall - wall < RESTART_QUIET_S
 
     def _tell(self, rule: Rule, v: _View, kind: str, prefix: str = "") -> AlertEvent:
         """A message about an active alert. The time to its next repeat starts."""
         key = rule.key
         if self._active[key] is Tier.URGENT:
-            self._sent[key] = (v.ctx.wall, v.ctx.mono)
+            self._sent[key] = (v.ctx.wall if v.ctx.clock_trusted else None, v.ctx.mono,
+                               self._boot_id)
         self._last_repeat[key] = v.ctx.mono
         self._told.add(key)
         self._untold.discard(key)

@@ -246,6 +246,7 @@ class Runtime:
     polled: Callable[[DeviceMonitor], None] = lambda _monitor: None
     # what earlier runs saved could not be read, or was lost, when this one started
     saved_state_lost: bool = False
+    boot_id: str | None = None  # see read_boot_id
     # set when the service is stopping: no operation starts any more
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     clock: ClockWatch = field(init=False)  # whether ``wall`` can be trusted
@@ -747,7 +748,8 @@ class ChargerMonitor(DeviceMonitor):
                 saved["active"] = {**(active if isinstance(active, dict) else {}),
                                    "voltage_mismatch": old["voltage_mismatch"]}
         return AlertEngine(self._thresholds(), self._rt.urgent_repeat_s, saved=saved,
-                           rules=rules_for(CHARGER_RULES, self.driver.alert_rules))
+                           rules=rules_for(CHARGER_RULES, self.driver.alert_rules),
+                           boot_id=self._rt.boot_id)
 
     async def _poll(self) -> None:
         new = await self._read()
@@ -867,7 +869,8 @@ class BatteryMonitor(DeviceMonitor):
                 raise ValueError(f"the battery driver may not set alert threshold {key}")
         return AlertEngine(self._thresholds(), self._rt.urgent_repeat_s,
                            saved=self._load_state(self._state_key("alerts")),
-                           rules=rules_for(BATTERY_RULES, self.driver.alert_rules))
+                           rules=rules_for(BATTERY_RULES, self.driver.alert_rules),
+                           boot_id=self._rt.boot_id)
 
     @property
     def interval_s(self) -> float:

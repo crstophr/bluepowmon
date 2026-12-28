@@ -137,6 +137,7 @@ class Rig:
         drivers = {"battery": battery}
         if charger is not None:
             drivers["charger"] = charger
+        service.setdefault("boot_id", lambda: "boot-1")
         self.svc = Service(cfg, drivers, store, dispatcher, mono=clock.mono,
                            wall=clock.wall, sleep=self.fake_sleep, http=self.http,
                            driver_timeout_s=driver_timeout_s, **service)
@@ -4099,18 +4100,46 @@ async def test_a_stage_that_fails_twice_in_a_poll_counts_once(clock, store, monk
     assert rig.svc.failing() is None
 
 
-async def test_a_service_that_restarts_all_day_does_not_send_an_alert_each_time(clock, store):
-    """The clock is not trusted in the first 5 minutes of each run."""
+@pytest.mark.parametrize("boot_id, messages", [("boot-1", 24), (None, 288)])
+async def test_a_service_that_restarts_all_day_does_not_send_an_alert_each_time(
+        clock, store, boot_id, messages):
+    """The clock is not trusted in the first 5 minutes of each run. Without a boot id each run
+    could be that of a new boot, and then a message too many is better than none."""
     store.set_state("alerts", json.dumps({
         "active": {"soc_urgent": "urgent"}, "recurring": ["soc_urgent"]}))
 
     async def run(polls):
-        rig = Rig(clock, store, config(mode="travel"), FakeBattery([bat(14)]))
+        rig = Rig(clock, store, config(mode="travel"), FakeBattery([bat(14)]),
+                  boot_id=lambda: asked.append(1) or boot_id)
         await rig.polls(polls)
         clock.advance(60)
         return [e.kind for e in rig.rec.events if e.key == "soc_urgent"]
 
+    asked = []
     sent = [await run(5) for _ in range(288)]
-    assert sent[0] == ["returned"] and sum(map(len, sent)) == 24
+    assert sent[0] == ["returned"] and sum(map(len, sent)) == messages
+    assert len(asked) == 288  # once in each run
     clock.advance(3 * 3600)
     assert await run(1) == ["returned"]
+
+
+@pytest.mark.parametrize("first", [45, 600, 3600])
+async def test_a_reboot_with_the_same_restored_clock_sends_the_alert(store, first):
+    """The first reading of the battery comes ``first`` seconds after the boot."""
+    store.set_state("alerts", json.dumps({
+        "active": {"soc_urgent": "urgent"}, "recurring": ["soc_urgent"]}))
+    sent = []
+    for boot, at in (("boot-1", 45), ("boot-2", first)):
+        clock = Clock()
+        clock.mono_t = 20.0
+        b = FakeBattery([DriverError("away")])
+        rig = Rig(clock, store, config(mode="travel"), b, boot_id=lambda boot=boot: boot)
+        while clock.mono_t < at:
+            await rig.svc.poll_once()
+            clock.advance(min(60, at - clock.mono_t))
+        b._script._items[:] = [bat(14)]
+        await rig.svc.poll_once()
+        sent.append([(e.kind, clock.mono_t) for e in rig.rec.events if e.key == "soc_urgent"])
+    assert sent[0] == [("returned", 45)] and sent[1][-1] == ("returned", first)
+    # without a reading it is also repeated, 30 minutes after a start
+    assert [kind for kind, _ in sent[1][:-1]] == (["repeat"] if first == 3600 else [])

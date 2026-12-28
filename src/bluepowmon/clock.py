@@ -7,11 +7,21 @@ old, and it jumps, perhaps by months, when network time arrives.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 MIN_PLAUSIBLE_WALL = 1_700_000_000.0  # earlier than this, the clock is not set
 STEADY_S = 300  # without a jump for this long, the clock is trusted
 FAR_S = 86400  # a jump ahead by more than this is told, for as long
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")  # Linux makes a new one at each boot
 JUMP_S = 30  # a larger change against the monotonic clock between two looks is a jump
+
+
+def read_boot_id(path: Path = BOOT_ID) -> str | None:
+    """Two runs with the same one can compare their monotonic clocks. None: not known."""
+    try:
+        return path.read_text(encoding="ascii").strip() or None
+    except (OSError, ValueError):
+        return None
 
 
 class ClockWatch:

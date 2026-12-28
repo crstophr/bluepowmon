@@ -27,6 +27,7 @@ import httpx
 
 from bluepowmon.adapter import Adapter, NoAdapter
 from bluepowmon.alerts import AlertEvent, Tier
+from bluepowmon.clock import read_boot_id
 from bluepowmon.config import Config, Device
 from bluepowmon.delivery import Delivery
 from bluepowmon.drivers import BatteryDriver, ChargerDriver, Driver, normal_address
@@ -154,6 +155,7 @@ class Service:
         being_replaced: bool = False,
         changed: Collection[tuple[str, str]] = (),
         adapter: Adapter | None = None,
+        boot_id: Callable[[], str | None] = read_boot_id,
     ) -> None:
         """drivers: one per enabled device, by device name.
         database_error: why the database could not be opened. ``store`` is then one in
@@ -162,7 +164,8 @@ class Service:
         the alert only if that fails.
         changed: (target, key) of the options in ``store`` that an earlier run changed; the
         others were not known to it.
-        adapter: None does nothing."""
+        adapter: None does nothing.
+        boot_id: asked once."""
         self.database_error = database_error
         # the options in the database have not been seen in this run
         self.saved_options_due = (
@@ -226,7 +229,7 @@ class Service:
             poll=cfg.poll, urgent_repeat_s=cfg.notify.urgent_repeat_s, mono=mono, wall=wall,
             sleep=sleep, driver_timeout_s=driver_timeout_s, save_options=self._save_options,
             keep_safe=self.keep_safe, adapter=adapter or NoAdapter(),
-            saved_state_lost=database_error is not None)
+            saved_state_lost=database_error is not None, boot_id=boot_id())
         # every enabled device by name, batteries first
         self.devices: dict[str, DeviceMonitor] = {}
         batteries, chargers = cfg.enabled("battery"), cfg.enabled("charger")

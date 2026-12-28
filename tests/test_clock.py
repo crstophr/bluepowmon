@@ -1,6 +1,6 @@
 import pytest
 
-from bluepowmon.clock import MIN_PLAUSIBLE_WALL, ClockWatch
+from bluepowmon.clock import MIN_PLAUSIBLE_WALL, ClockWatch, read_boot_id
 
 WALL = 1_766_000_000.0
 
@@ -110,3 +110,13 @@ def test_the_first_time_after_a_start_is_no_jump():
     c.look(30, jump=40 * 86400)  # network time
     c.looks(300)
     assert c.watch.jumped_s is None
+
+
+@pytest.mark.parametrize("content, found", [
+    (b"0f3c-11\n", "0f3c-11"), (b"", None), (b" \n", None), (b"\xff\xfe", None), (None, None)])
+def test_the_boot_id_or_none_if_it_cannot_be_read(tmp_path, content, found):
+    path = tmp_path / "boot_id"
+    if content is not None:
+        path.write_bytes(content)
+    assert read_boot_id(path) == found
+    assert read_boot_id(tmp_path) is None  # a folder: another error than a missing file
