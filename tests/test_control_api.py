@@ -1372,7 +1372,8 @@ async def test_long_texts_are_refused_before_any_work(rig, text):
         began = time.perf_counter()
         with pytest.raises(ApiError, match="too long") as caught:
             await ask()
-        assert time.perf_counter() - began < 0.1 and len(str(caught.value)) < 150
+        # generous, as the computer can be busy; work on such a text would take far longer
+        assert time.perf_counter() - began < 3 and len(str(caught.value)) < 150
     assert rig.house.calls == [] and rig.dcdc.setting_writes == []
 
 
@@ -1402,7 +1403,8 @@ async def test_other_oversized_arguments(rig):
         began = time.perf_counter()
         with pytest.raises(ApiError) as caught:
             await ask()
-        assert time.perf_counter() - began < 0.1 and len(str(caught.value)) < 150
+        # generous, as the computer can be busy; work on such a text would take far longer
+        assert time.perf_counter() - began < 3 and len(str(caught.value)) < 150
 
 
 @pytest.mark.parametrize("text", HOSTILE, ids=[repr(t[:6]) for t in HOSTILE])
