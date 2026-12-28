@@ -928,9 +928,12 @@ def stuck_fleet(store, cured, names=("a", "b", "c"), error=AWAY, **kw):
     return fleet, devices
 
 
+LASTS = 6 * 3600 + 300  # readings for so long end the alert
+
+
 async def test_a_stuck_adapter_is_restarted_once_and_the_devices_are_asked_at_once(store):
     fleet, devices = stuck_fleet(store, cured=True)
-    await fleet.run(2 * 3600, shutdown=False)
+    await fleet.run(8 * 3600, shutdown=False)
     [(began, ended)] = fleet.adapter.cycles
     # the second is the time that a poll in progress may still need
     assert 900 <= began <= 900 + 60 and ended == began + 5
@@ -1361,7 +1364,7 @@ async def test_what_counts_is_the_last_that_was_heard(tmp_path):
     assert later > at + 60
 
 
-async def test_a_reading_makes_the_next_problem_a_new_one(store):
+async def test_readings_that_last_make_the_next_problem_a_new_one(store):
     """It is urgent at its second step, though the last urgent message is not a day old."""
     fleet, devices = stuck_fleet(store, cured=False)
     svc = fleet.build()
@@ -1370,7 +1373,7 @@ async def test_a_reading_makes_the_next_problem_a_new_one(store):
                   (again, lambda: change(devices, AWAY)))
     alerts = [e for e in fleet.rec.events if e.key == "bluetooth_recovery"]
     assert [(e.tier, e.kind) for e in alerts] == [
-        (Tier.WARNING, "raised"), (Tier.URGENT, "raised"), (Tier.URGENT, "cleared"),
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised"), (Tier.WARNING, "cleared"),
         (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
     assert alerts[4].wall - WALL0 - 1000 == pytest.approx(again + 75 * 60, abs=600)
 
@@ -1384,14 +1387,104 @@ async def test_restarts_of_the_service_do_not_make_the_steps_more_frequent(tmp_p
     began = [b for b, _ in fleet.adapter.cycles]
     assert 8 <= len(began) <= 10 and began[1] - began[0] >= 3600
     assert min(b - a for a, b in zip(began[3:], began[4:], strict=False)) >= 21600
-    change(devices, AWAY, away=False)  # one reading, and the next silence is a new one
-    await fleet.run(300, shutdown=False)
+    # readings that last, and the next silence is a new one
+    change(devices, AWAY, away=False)
+    await fleet.run(LASTS, shutdown=False)
     assert store.get_state("recovery") == "0"
     change(devices, AWAY)
     at = fleet.vt.now - 1000
     await fleet.run(2400, shutdown=False)
     assert fleet.adapter.cycles[-1][0] - at < 1200
     store.close()
+
+
+def sticks_again(fleet, devices, after_s):
+    """Each step helps, but only for so long."""
+    def cure():
+        change(devices, AWAY, away=False)
+
+        async def later():
+            await fleet.vt.sleep(after_s)
+            change(devices, AWAY)
+
+        asyncio.get_running_loop().create_task(later())
+
+    fleet.adapter.cure = cure
+    return cure
+
+
+@pytest.mark.parametrize("command", [False, True])
+@pytest.mark.parametrize("minutes", [3, 20, 120, 300])
+async def test_an_adapter_that_sticks_again_and_again_is_one_problem(store, minutes, command):
+    fleet, devices = stuck_fleet(store, cured=False)
+    cure = sticks_again(fleet, devices, minutes * 60)
+    if command:
+        fleet.bluetooth = BluetoothConfig(recovery_command=("command",))
+    svc, done = fleet.build(), []
+
+    def run():
+        done.append(fleet.vt.now)
+        cure()
+        return Process(0)
+
+    commands(svc, fleet.vt, run)
+    await run_for(fleet, svc, 3 * DAY)
+    # once a day, and never that it is over
+    assert [tier for _, tier, _ in told(fleet)] == [Tier.WARNING, *[Tier.URGENT] * 3]
+    assert {kind for _, _, kind in told(fleet)} <= {"raised", "returned"}
+    cycles = len(fleet.adapter.cycles)
+    assert abs(cycles - len(done)) <= 1 if command else not done
+    # not more often than once an hour, and not later than needed where readings last longer
+    assert cycles <= 3 * 24
+    if minutes >= 120:
+        assert cycles + len(done) >= 3 * DAY / (minutes * 60 + 20 * 60) - 1
+
+
+async def test_a_relapse_shows_what_was_tried_and_readings_that_last_end_it(store):
+    fleet, devices = stuck_fleet(store, cured=False)
+    svc, seen = fleet.build(), []
+    sticks_again(fleet, devices, 3600)
+
+    def look():
+        seen.append(svc.alerts.active()[0])
+
+    def cure_for_good():
+        fleet.adapter.cure = lambda: change(devices, AWAY, away=False)
+
+    # stuck from the start, a step at 15 min, and again at 1:15, with a step at 1:30
+    await run_for(fleet, svc, 9 * 3600, (1800, look), (4000, cure_for_good), (3 * 3600, look))
+    assert len(fleet.adapter.cycles) == 2
+    assert [a["tier"] for a in seen] == ["warning"] * 2
+    assert "Readings are back, for 14 min so far" in seen[0]["message"]
+    assert seen[1]["message"].endswith("Bluetooth switched off and on (2 times)")
+    assert [(t, k) for _, t, k in told(fleet)] == [
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised"), (Tier.WARNING, "cleared")]
+    assert svc.alerts.active() == [] and store.get_state("recovery") in (None, "0")
+
+
+async def test_a_restart_of_the_service_does_not_end_a_relapse(tmp_path):
+    """Nor does it begin the time anew for which the readings must last."""
+    store = file_store(tmp_path)
+    fleet, devices = stuck_fleet(store, cured=True)
+    await fleet.run(1800, shutdown=False)
+    for _ in range(5):
+        await fleet.run(3600, shutdown=False)
+        assert len(told(fleet)) == 1 and fleet.svc.alerts.active()
+    await fleet.run(3600, shutdown=False)
+    assert [k for _, _, k in told(fleet)] == ["raised", "cleared"]
+    store.close()
+
+
+async def test_a_battery_that_is_away_does_not_end_the_round_while_another_one_reads(store):
+    fleet, devices = stuck_fleet(store, cured=False)
+    fleet.bluetooth = BluetoothConfig(recovery_command=("command",))
+    sticks_again(fleet, devices[1:], 1800)
+    svc = fleet.build()
+    ran = commands(svc, fleet.vt, lambda: Process(0))
+    await run_for(fleet, svc, 2 * 3600,
+                  (1100, lambda: change(devices[:1], OUT_OF_REACH)),
+                  (2600, lambda: change(devices[:1], AWAY)))
+    assert len(fleet.adapter.cycles) == 1 and len(ran) == 1
 
 
 def told(fleet):
@@ -1439,7 +1532,11 @@ async def test_a_restart_in_a_pause_does_not_hide_the_fault(tmp_path, command):
     assert again[1] is Tier.URGENT and 24 <= again[0] - before[1][0] <= 25.5
     change(devices, AWAY, away=False)
     await fleet.run(300, shutdown=False)  # in a run that has not shown it yet
-    assert told(fleet)[-1][1:] == (Tier.URGENT, "cleared") and len(told(fleet)) == 4
+    [alert] = fleet.svc.alerts.active()
+    assert alert["tier"] == "warning" and "Readings are back" in alert["message"]
+    assert len(told(fleet)) == 3
+    await fleet.run(LASTS, shutdown=False)
+    assert told(fleet)[-1][1:] == (Tier.WARNING, "cleared") and len(told(fleet)) == 4
     await fleet.run(300, shutdown=False)
     assert len(told(fleet)) == 4
     store.close()
@@ -1759,7 +1856,7 @@ async def test_reboots_are_counted_before_they_are_done(tmp_path):
     fleet.bluetooth = BluetoothConfig(reboot_command=("systemctl", "reboot"))
     for d in devices:
         d.away = False
-    await fleet.run(300, shutdown=False)
+    await fleet.run(LASTS, shutdown=False)
     assert store.get_state("recovery") == "0"
     assert [e.kind for e in fleet.rec.events if e.key == "bluetooth_recovery"] == ["cleared"]
     store.close()

@@ -71,7 +71,7 @@ def test_an_absence_ends_the_round_but_not_the_waits():
     assert r.next(5400, UP) is C
     r.away()
     assert not r.due(5400 + 7199) and r.next(5400 + 7200, UP) is P
-    r.good_reading()
+    r.lasted()
     assert r.next(900, UP) is P and r.next(1800, UP) is C
 
 
@@ -167,8 +167,49 @@ def test_a_reading_ends_the_pause_also_for_the_next_run():
     steps(r, 10 * HOUR)
     r = Recovery(False, False, r.snapshot(), UP + 10 * HOUR)
     assert not r.due(900) and r.begun
-    r.good_reading()
+    r.lasted()
     assert r.due(900) and not r.begun and r.snapshot() == "0"
+
+
+def test_after_a_relapse_the_round_goes_on():
+    r = Recovery(True, True)
+    assert r.next(900, UP + 900) is P
+    r.readings_back(UP + 1000)
+    r.relapse()
+    assert r.next(899, UP + 1899) is None and r.next(900, UP + 1900) is C
+    r.readings_back(UP + 2000)  # the last of several
+    r.readings_back(UP + 2600)
+    r.relapse()
+    assert r.next(900, UP + 3500) is R and r.reboots == 1 and r.count == 3
+
+
+def test_steps_that_help_for_a_while_only_keep_the_first_pause():
+    """An hour between the rounds, not more each time: a step brings readings back."""
+    r, t, found = Recovery(False, False), 0, []
+    for _ in range(6):
+        t += 900  # stuck again after 100 s of readings
+        while r.next(t - (found[-1] + 100 if found else 0), UP + t) is None:
+            t += 60
+        found.append(t)
+        r.readings_back(UP + t + 100)
+        r.relapse()
+    assert all(3600 <= b - a <= 3660 for a, b in zip(found, found[1:], strict=False))
+
+
+def test_a_reading_that_has_not_lasted_yet_is_remembered_in_the_next_run():
+    r = Recovery(True, False, None, 0, "one")
+    r.next(900, 900)
+    r.readings_back(1000)
+    later = Recovery(True, False, r.snapshot(), 5000, "one")
+    assert later.back_at == 1000 and later.restored and later.count == 1
+    later.relapse()
+    assert later.next(900, 5900) is C
+    assert Recovery(True, False, r.snapshot(), 5000, "two").back_at is None
+    # and after a reboot by the service
+    r = Recovery(False, True, "1", 0, "two")
+    r.readings_back(100)
+    later = Recovery(False, True, r.snapshot(), 5000, "two")
+    assert (later.back_at, later.reboots) == (100, 1)
 
 
 GOOD = {"reboots": 1, "rounds": 1, "index": 0, "stepped": 5, "count": 2, "urgent_at": 5,
@@ -184,7 +225,8 @@ def test_the_state_below_is_good_apart_from_what_is_changed():
     "[1]", "true", "1.5", "-1", "{", "", '{"reboots": 1}', *(
         json.dumps({**GOOD, key: value}) for key, value in [
             ("reboots", -1), ("rounds", "x"), ("index", 1.5), ("stepped", float("nan")),
-            ("count", None), ("urgent_at", "x"), ("urgent_at", -1), ("boot", 3)])])
+            ("count", None), ("urgent_at", "x"), ("urgent_at", -1), ("boot", 3),
+            ("back", "x"), ("back", -1)])])
 def test_a_state_that_makes_no_sense_counts_as_many_reboots_and_holds_nothing_up(saved):
     r = Recovery(True, True, saved, UP)
     assert r.reboots == 10 and r.next(900, UP) is P
@@ -203,7 +245,7 @@ def test_a_good_reading_starts_all_over():
     r = Recovery(True, True)
     steps(r, 10 * HOUR)
     assert r.snapshot() != "0"
-    r.good_reading()
+    r.lasted()
     assert r.snapshot() == "0"
     assert steps(r, HOUR) == [(15, P), (30, C), (45, R)]
 
