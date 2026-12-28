@@ -4,10 +4,12 @@ without any hardware. Nothing here can reach Bluetooth.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import stat
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,6 +34,10 @@ HISTORY_DAYS = 7
 DB_NAME = "demo.db"
 FOLDER_PREFIX = "bluepowmon-demo-"  # of the temporary folder that it is in
 _FOLDER = re.compile(re.escape(FOLDER_PREFIX) + "[a-z0-9_]{8}")  # as tempfile completes it
+MARKER = "made-by-bluepowmon-demo.txt"  # tells that such a folder is ours
+MARKER_TEXT = "Made by bluepowmon demo, which removes this folder.\n"
+# all that a demonstration writes there
+_FILES = frozenset({DB_NAME, *(DB_NAME + end for end in ("-wal", "-shm", "-journal")), MARKER})
 LEFTOVER_S = 86400
 OFFLINE_AFTER_S = 30  # when the device named with --offline stops answering
 POLL_S = 5
@@ -65,10 +71,18 @@ def config(db_path: str, port: int, read_only: str | None = None) -> Config:
         backup=BackupConfig(every_days=0))
 
 
+@contextlib.contextmanager
+def folder() -> Iterator[Path]:
+    """A temporary folder for the database."""
+    with tempfile.TemporaryDirectory(prefix=FOLDER_PREFIX) as name:
+        (Path(name) / MARKER).write_bytes(MARKER_TEXT.encode())
+        yield Path(name)
+
+
 def remove_leftovers(temp: Path, now: float) -> None:
-    """The folders of demonstrations that were killed: with the name that they get, nothing in
-    them but the files of the database, and no change for LEFTOVER_S, as another demonstration
-    can be running. Never raises; what cannot be removed stays."""
+    """The folders of demonstrations that were killed: with the name that they get, the marker
+    in them, nothing but the files that belong there, and no change for LEFTOVER_S, as another
+    demonstration can be running. Never raises; what cannot be removed stays."""
     with contextlib.suppress(OSError):
         for folder in list(temp.iterdir()):
             if _FOLDER.fullmatch(folder.name):
@@ -76,19 +90,27 @@ def remove_leftovers(temp: Path, now: float) -> None:
                     _remove_leftover(folder, now)
 
 
+def _is_link(about: os.stat_result) -> bool:
+    """Also a junction of Windows, which passes for a folder."""
+    return stat.S_ISLNK(about.st_mode) or bool(
+        getattr(about, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _remove_leftover(folder: Path, now: float) -> None:
     about = folder.lstat()
-    if not stat.S_ISDIR(about.st_mode):  # also not a link
+    if _is_link(about) or not stat.S_ISDIR(about.st_mode):
         return
-    files = list(folder.iterdir())
-    found = [f.lstat() for f in files]
-    if not all(f.name.startswith(DB_NAME) and stat.S_ISREG(s.st_mode)
-               for f, s in zip(files, found, strict=True)):
+    files = {f.name: f.lstat() for f in folder.iterdir()}
+    if MARKER not in files or not _FILES.issuperset(files):
         return
-    if now - max(s.st_mtime for s in [about, *found]) < LEFTOVER_S:
+    if any(_is_link(s) or not stat.S_ISREG(s.st_mode) for s in files.values()):
         return
-    for f in files:
-        f.unlink()
+    if now - max(s.st_mtime for s in (about, *files.values())) < LEFTOVER_S:
+        return
+    if (folder / MARKER).read_bytes() != MARKER_TEXT.encode():
+        return
+    for name in sorted(files, key=lambda name: name == MARKER):  # the marker last, for a retry
+        (folder / name).unlink()
     folder.rmdir()
 
 

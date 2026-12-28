@@ -473,8 +473,8 @@ def _run_demo(port: int, offline: str | None, proposal_s: float,
     with _signals_interrupt():
         try:
             # removed last, when no thread uses the database any more
-            with tempfile.TemporaryDirectory(prefix=demo.FOLDER_PREFIX) as folder:
-                cfg = demo.config(str(Path(folder) / demo.DB_NAME), port, read_only)
+            with demo.folder() as folder:
+                cfg = demo.config(str(folder / demo.DB_NAME), port, read_only)
                 asyncio.run(_demo(cfg, offline, proposal_s, fault))
         except KeyboardInterrupt:
             pass  # a signal that the event loop does not handle; all has been closed
@@ -487,7 +487,9 @@ def _signals_interrupt() -> Iterator[None]:
     the service runs, the event loop handles some of them where it can."""
     before = {}
     for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):  # the last on Windows, the second not there
-        if (sig := getattr(signal, name, None)) is not None:
+        sig = getattr(signal, name, None)
+        # one that is ignored stays so, as with nohup
+        if sig is not None and signal.getsignal(sig) not in (signal.SIG_IGN, None):
             before[sig] = signal.signal(sig, signal.default_int_handler)
     try:
         yield

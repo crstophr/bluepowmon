@@ -4,6 +4,7 @@ import dataclasses
 import json
 import logging
 import os
+import shutil
 import signal
 import sqlite3
 import struct
@@ -816,50 +817,145 @@ def test_demo_leaves_nothing_when_it_is_ended_by_a_signal(tmp_path, monkeypatch,
     assert signal.getsignal(sig) == before
 
 
-def test_demo_removes_what_earlier_ones_left_and_nothing_else(tmp_path):
-    now = 1_800_000_000.0
-
-    def folder(name, *files, age=90000, newest=None):
-        made = tmp_path / name
-        made.mkdir()
-        for f in files:
-            (made / f).write_bytes(b"x")
-            os.utime(made / f, (now - age, now - age))
-        if newest is not None:
-            os.utime(made / files[-1], (now - newest, now - newest))
-        os.utime(made, (now - age, now - age))
-
-    folder("bluepowmon-demo-ab12_xyz", "demo.db", "demo.db-wal")
-    folder("bluepowmon-demo-empty000")
-    folder("bluepowmon-demo-young000", "demo.db", age=80000)
-    folder("bluepowmon-demo-running0", "demo.db", "demo.db-wal", newest=5)  # for days
-    folder("bluepowmon-demo-notours0", "demo.db", "notes.txt")
-    folder("bluepowmon-demo-mine", "demo.db")  # not a name that tempfile gives
-    folder("bluepowmon-demo-folder00")
-    (tmp_path / "bluepowmon-demo-folder00" / "demo.db").mkdir()
-    os.utime(tmp_path / "bluepowmon-demo-folder00", (now - 90000, now - 90000))
-    folder("other-demo-ab12_xyz", "demo.db")
-    (tmp_path / "bluepowmon-demo-file0000").write_bytes(b"x")
-    os.utime(tmp_path / "bluepowmon-demo-file0000", (now - 90000, now - 90000))
-    demo.remove_leftovers(tmp_path, now)
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "bluepowmon-demo-file0000", "bluepowmon-demo-folder00", "bluepowmon-demo-mine",
-        "bluepowmon-demo-notours0", "bluepowmon-demo-running0", "bluepowmon-demo-young000",
-        "other-demo-ab12_xyz"]
-    assert len(list((tmp_path / "bluepowmon-demo-notours0").iterdir())) == 2
-
-
-def test_demo_removes_leftovers_of_the_name_it_gives(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGBREAK"])
+def test_demo_does_not_end_by_a_signal_that_is_ignored(tmp_path, monkeypatch, name):
+    """As under nohup."""
+    if (sig := getattr(signal, name, None)) is None:
+        pytest.skip("not on this platform")
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    left = Path(tempfile.mkdtemp(prefix=demo.FOLDER_PREFIX))
-    os.utime(left, (1e9, 1e9))
+    before, seen = signal.signal(sig, signal.SIG_IGN), []
 
-    def stopped(*_args):
+    def prepare(*_args):
+        signal.raise_signal(sig)
+        seen.append(signal.getsignal(sig))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(demo, "prepare", prepare)
+    try:
+        assert cli.main(["demo"]) == 0
+        assert seen == [signal.SIG_IGN] and signal.getsignal(sig) == signal.SIG_IGN
+    finally:
+        signal.signal(sig, before)
+
+
+NOW = 1_800_000_000.0
+
+
+def age(path, seconds=90000):
+    os.utime(path, (NOW - seconds, NOW - seconds))
+
+
+def leftover(tmp_path, name="bluepowmon-demo-ab12_xyz", files=("demo.db",), marker=None):
+    made = tmp_path / name
+    made.mkdir()
+    for f in files:
+        (made / f).write_bytes(b"x")
+    if marker is None:
+        marker = demo.MARKER_TEXT
+    if marker:
+        (made / demo.MARKER).write_bytes(marker.encode())
+    for f in [*made.iterdir(), made]:
+        age(f)
+    return made
+
+
+@pytest.mark.parametrize("files", [
+    (), ("demo.db",), ("demo.db", "demo.db-wal", "demo.db-shm", "demo.db-journal")])
+def test_demo_removes_what_an_earlier_one_left(tmp_path, files):
+    leftover(tmp_path, files=files)
+    demo.remove_leftovers(tmp_path, NOW)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("how", [
+    {"marker": ""}, {"marker": "something else"}, {"marker": demo.MARKER_TEXT + "more"},
+    {"files": ("demo.db", "notes.txt")}, {"files": ("demo.db.backup-2025.zip",)},
+    {"files": ("demo.db", "demo.db-wal2")}, {"name": "bluepowmon-demo-mine"},
+    {"name": "bluepowmon-demo-ab12_xyz9"}, {"name": "bluepowmon-demo-AB12_XYZ"},
+    {"name": "my-bluepowmon-demo-ab12_xyz"}])
+def test_demo_leaves_alone_what_it_did_not_make(tmp_path, how):
+    made = leftover(tmp_path, **how)
+    there = sorted(p.name for p in made.iterdir())
+    demo.remove_leftovers(tmp_path, NOW)
+    assert sorted(p.name for p in made.iterdir()) == there
+
+
+@pytest.mark.parametrize("young", ["", "demo.db", "demo.db-wal", demo.MARKER])
+def test_demo_leaves_alone_what_changed_within_a_day(tmp_path, young):
+    """Another one can have been running for days."""
+    made = leftover(tmp_path, files=("demo.db", "demo.db-wal"))
+    age(made / young, 86000)
+    demo.remove_leftovers(tmp_path, NOW)
+    assert len(list(made.iterdir())) == 3
+
+
+@pytest.mark.parametrize("name", ["demo.db-wal", demo.MARKER])
+def test_demo_leaves_alone_a_folder_in_place_of_a_file(tmp_path, name):
+    made = leftover(tmp_path, marker="" if name == demo.MARKER else None)
+    (made / name).mkdir()
+    age(made / name)
+    age(made)
+    demo.remove_leftovers(tmp_path, NOW)
+    assert (made / name).is_dir() and (made / "demo.db").exists()
+
+
+def test_demo_leaves_alone_a_file_with_the_name_of_a_folder(tmp_path):
+    (tmp_path / "bluepowmon-demo-ab12_xyz").write_bytes(b"x")
+    age(tmp_path / "bluepowmon-demo-ab12_xyz")
+    demo.remove_leftovers(tmp_path, NOW)
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def link_folder(link, target):
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_demo_does_not_follow_a_link_to_a_folder(tmp_path):
+    (tmp_path / "temp").mkdir()
+    real = leftover(tmp_path, name="kept")  # with all that the clean-up asks for
+    link = tmp_path / "temp" / "bluepowmon-demo-junction"
+    link_folder(link, real)
+    demo.remove_leftovers(tmp_path / "temp", NOW)
+    assert len(list(real.iterdir())) == 2 and os.path.lexists(link)
+
+
+def test_demo_does_not_take_a_link_for_one_of_its_files(tmp_path):
+    made, real = leftover(tmp_path, files=()), tmp_path / "real"
+    real.write_bytes(b"x")
+    age(real)
+    try:
+        os.symlink(real, made / "demo.db")
+    except OSError:
+        pytest.skip("links to files need a right here")
+    age(made)
+    demo.remove_leftovers(tmp_path, NOW)
+    assert len(list(made.iterdir())) == 2 and real.exists()
+
+
+def test_demo_removes_the_folder_that_it_makes_itself(tmp_path, monkeypatch):
+    """If it was killed: here by a copy of the folder while it runs."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(demo, "HISTORY_DAYS", 1)
+    left, prepare = tmp_path / "bluepowmon-demo-copy0000", demo.prepare
+
+    def stopped(db_path, *args):
+        prepare(db_path, *args)
+        shutil.copytree(Path(db_path).parent, left)
+        for f in [*left.iterdir(), left]:
+            os.utime(f, (1e9, 1e9))
         raise KeyboardInterrupt
 
     monkeypatch.setattr(demo, "prepare", stopped)
     assert cli.main(["demo"]) == 0
-    assert not left.exists()
+    assert (left / "demo.db").exists() and [p for p in tmp_path.iterdir()] == [left]
+    monkeypatch.setattr(demo, "prepare", lambda *_args: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert cli.main(["demo"]) == 0
+    assert list(tmp_path.iterdir()) == []
 
 
 async def test_demo_devices_change_and_one_can_go_offline(tmp_path):
