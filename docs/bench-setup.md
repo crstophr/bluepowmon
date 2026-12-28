@@ -36,7 +36,7 @@ sudo nmcli connection modify <name> 802-11-wireless.powersave 2
 sudo reboot
 ```
 
-6. Switch the memory controller on. The unit limits the service to 250 MB (`MemoryMax`) and keeps its memory out of swap (`MemorySwapMax=0`; `MemoryMax` alone does not count swap, which Raspberry Pi OS has on by default), so that a leak ends and restarts the service at the limit instead of freezing the Pi or wearing the card. The Raspberry Pi kernel starts with the memory controller off, and then systemd ignores both without a word. Look first:
+6. Switch the memory controller on. The unit limits the service to 250 MB (`MemoryMax`) and keeps its memory out of swap (`MemorySwapMax=0`; `MemoryMax` alone does not count swap, which Raspberry Pi OS has on by default), so that a leak ends and restarts the service at the limit instead of freezing the Pi or wearing the card. The Raspberry Pi kernel starts with the memory controller off, and then systemd ignores both without a word. The same goes for the 100 MB of the [Wi-Fi service](wifi.md). Look first:
 
 ```
 cat /sys/fs/cgroup/cgroup.controllers

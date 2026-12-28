@@ -123,6 +123,10 @@ These are on without a line in your config:
 
 As before: `keep_days` is 90, the mode is travel, `allow_writes` is false. `recovery_command` and `reboot_command` are empty, so nothing restarts the Bluetooth service or the Pi.
 
+### Alert limits that are ignored now
+
+Alert limits that were changed on the web page or through MCP have [narrower ranges](docs/mcp.md#options) now. A saved one outside its range is ignored after the upgrade: the value in the config file applies, or the default. The only sign is a line `saved option ignored` in the log at the start. Look for it, and set such a limit again. Limits in the config file are not affected.
+
 ### Configs that are refused now
 
 - An address that is no Bluetooth address or UUID, also one without separators, such as `AABBCCDDEE01`. That of a device with `enabled = false` is not checked.

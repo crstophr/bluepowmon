@@ -64,7 +64,7 @@ You can also set it on the page, under Settings, Wi-Fi, Hotspot. Do that from a 
 
 **The hotspot shares the Pi's other connections.** If a network cable or a mobile modem is attached, everyone on the hotspot can use its internet connection and reach the devices on that network, such as your router or a file server. They can also reach SSH on the Pi, with or without a cable. The token does not change that. Set a hotspot password before you leave a cable in.
 
-**Changes are allowed by default** (`allow_changes = true`). With that and no token, anyone on the same network can move the Pi to another network or change the hotspot password. To switch changes off once Wi-Fi is set up, set `allow_changes = false` under `[wifi]` in the config file. Add the `[wifi]` section only if the file does not have it yet: a second one is a TOML error. Then restart the Wi-Fi service:
+**Changes are allowed by default** (`allow_changes = true`). With that and no token, anyone on the same network can move the Pi to another network or change the hotspot password. They can also set the mode to `off` and remove the saved networks. The Pi then has no Wi-Fi at all, and stays offline until you reach it over a network cable or with a keyboard: see [Options](#options) for the way back. To switch changes off once Wi-Fi is set up, set `allow_changes = false` under `[wifi]` in the config file. Add the `[wifi]` section only if the file does not have it yet: a second one is a TOML error. Then restart the Wi-Fi service:
 
 ```
 sudo systemctl restart bluepowmon-net
@@ -96,6 +96,8 @@ The Wi-Fi part is under Settings.
 | Options | See [Options](#options), and the Wi-Fi country |
 
 A password is never sent back to the page. To add your home network before you get there, use **Save**. If the network is in range at that moment, the Pi saves it but does not join it by itself, because it would then join without the [time limit](#joining-a-new-network) that protects you. Press **Join** and then **Keep**. The page asks before a change that can cut it off. Each change made on the page is listed under Events, without passwords.
+
+At most 10 changes to networks, the hotspot and options can be made on the page in 10 minutes. This limit is separate from the one for [battery and charger changes](mcp.md#how-a-change-is-made), and **Join** and **Keep** do not count. At most 3 Wi-Fi requests can be in progress at once, and more are refused as busy. **Keep** is never refused for either reason. The `hotspot-password` command has no limit.
 
 ## How it behaves
 

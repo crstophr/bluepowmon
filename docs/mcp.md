@@ -293,6 +293,8 @@ A device change is written to the log before anything is sent, because the chang
 
 They can also be a nuisance on purpose: lock you out of changes by using up the 10 that are allowed in 10 minutes, flood your phone with the messages about them, wear out the card and keep the processor busy.
 
+The names of your Wi-Fi networks reach the LLM too. MCP cannot change Wi-Fi, but each Wi-Fi change made on the web page is an event with the name of the network in it, and `get_events` returns those. Passwords are never in them.
+
 **The confirmation in chat does not protect against this.** It is up to the program that connects. Another program can propose and apply without asking anyone.
 
 To set a token:
