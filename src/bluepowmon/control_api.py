@@ -16,7 +16,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -68,6 +68,7 @@ MAX_HOURS = OLDEST_S // 3600
 MAX_ROWS = 500
 MAX_ARGUMENT = 100  # characters in a text from the client; longer ones are refused
 MAX_FIELDS = 50
+MAX_REFRESHES = 3  # that wait for a reading of one device; each holds a connection
 MAX_QUERIES = 8  # of the history, one running and the rest waiting, all clients together
 MAX_TEXT = 1500  # characters in any text that leaves; the rest is cut off
 MAX_ERROR_TEXT = 300  # likewise for the text of a driver's error
@@ -349,6 +350,9 @@ class ControlApi:
         self._written_at: dict[str, float] = {}  # by device: monotonic time of the last write
         # by device: the last read on request, with its monotonic and wall time
         self._live: dict[str, tuple[float, float, dict[int, bytes], Any]] = {}
+        # by device and whether the setting is live: likewise for a proposal
+        self._proposed: dict[tuple[str, bool], tuple[float, _Present]] = {}
+        self._refreshing: Counter[str] = Counter()  # by device, those that wait
         # by device: when its data begins, from when on that was looked for, and the
         # generation of the store that says so
         self._first_reading: dict[str, tuple[float, float, int]] = {}
@@ -414,6 +418,13 @@ class ControlApi:
         if not self._identity_known(m):
             return _NO_DETAILS
         return self._clean(str(exc) or repr(exc))[:MAX_ERROR_TEXT]
+
+    def _last_error(self, m: DeviceMonitor, error: str | None) -> str | None:
+        """_driver_text for the status, which is asked for again and again: nothing is logged,
+        as the monitor has done that. Call _learn_stored() before."""
+        if error is None or not self._identity_known(m):
+            return error and _NO_DETAILS
+        return self._without_private(error)[:MAX_ERROR_TEXT]
 
     def _clean(self, value: Any) -> Any:
         """``value`` without private data in any of its strings, and with None for NaN
@@ -510,7 +521,8 @@ class ControlApi:
         ``values`` has the declared fields of the last reading by key; a field
         without a value is left out. ``stale`` says that reading is too old to count
         as the present, and then there is no ``estimate``. That is once it is older than
-        ``stale_after_s``, for a client that shows a status for some time. ``run_id`` is
+        ``stale_after_s``, for a client that shows a status for some time. ``miss`` and
+        ``last_error`` say why the last poll gave no reading, or are None. ``run_id`` is
         a random text, another one after each start of the service. ``alerts`` are those
         about the service itself. ``database`` is None, or what it means for the options
         that the database cannot be opened. ``summaries_failing`` of a device is None, or
@@ -588,6 +600,7 @@ class ControlApi:
             "values": values, "estimate": found, "stale": stale,
             "age_s": None if age is None else round(age, 1),
             "last_poll_ok": state["last_poll_ok"], "allow_writes": state["allow_writes"],
+            "miss": state["miss"], "last_error": self._last_error(m, state["last_error"]),
             "failures": state["failures"], "poll_interval_s": state["interval_s"],
             "first_reading": _iso(self._begins(m)),
             "alerts": state["alerts"], "summaries_failing": parts.get(
@@ -630,10 +643,20 @@ class ControlApi:
             age = m.age(self._mono())
             young = (age is not None and age < YOUNG_S and m.reading_at is not None
                      and m.reading_at > self._written_at.get(device, float("-inf")))
-            if not young and not await m.request_poll():
+            if not young and not await self._request_poll(m):
                 raise ApiError(f"{device} gave no new reading; the status has the last one "
                                "and its age")
             return self.status()
+
+    async def _request_poll(self, m: DeviceMonitor) -> bool:
+        if self._refreshing[m.name] >= MAX_REFRESHES:
+            raise ApiError(f"{m.name} is busy: others wait for a new reading of it already; "
+                           "try again in a moment")
+        self._refreshing[m.name] += 1
+        try:
+            return await m.request_poll()
+        finally:
+            self._refreshing[m.name] -= 1
 
     def history_fields(self) -> dict[str, tuple[Field, ...]]:
         """By kind of device, the fields that the drivers of the devices declare."""
@@ -847,7 +870,7 @@ class ControlApi:
                 raise ApiError(f"{key}: null is only for options; a setting of the device "
                                "needs a value")
             new = setting.parse(value)
-            present = await self._on_device(m, self._read_for(m, setting))
+            present = await self._present_for(m, setting)
             old = present.values.get(key)
             if same(old, new):
                 raise ApiError(f"{key} is already {setting.show(old)}")
@@ -987,9 +1010,29 @@ class ControlApi:
             raise ApiError("the change could not be recorded in the database, so nothing "
                            "was sent; see the service log") from exc
 
+    async def _present_for(self, m: DeviceMonitor, setting: Setting) -> _Present:
+        """For a proposal: read at most every YOUNG_S. Applying it always reads."""
+        now, last = self._mono(), self._live.get(m.name)
+        kept = self._proposed.get((m.name, setting.live))
+        if last is not None and now - last[0] < YOUNG_S:
+            raw, reading = last[2:]
+            if setting.live:
+                return _Present({}, m.driver.setting_values({}, reading))
+        elif kept is None or now - kept[0] >= YOUNG_S:
+            return await self._on_device(m, self._read_for(m, setting))
+        elif setting.live:
+            return kept[1]
+        else:
+            raw = kept[1].raw
+        # the reading that goes with them can have become too old since
+        return _Present(raw, m.driver.setting_values(raw, self._recent_reading(m)))
+
     async def _read_for(self, m: DeviceMonitor, setting: Setting) -> _Present:
         async with m.operation():
-            return await self._read_present(m, setting)
+            present = await self._read_present(m, setting)
+            # kept before the device is free, as in _read_all
+            self._proposed[m.name, setting.live] = self._mono(), present
+        return present
 
     async def _read_present(self, m: DeviceMonitor, setting: Setting) -> _Present:
         """Present values by one driver call, within operation()."""
@@ -1029,6 +1072,8 @@ class ControlApi:
             attempt.sent = True  # not before: call() may refuse to start this
             self._written_at[m.name] = self._mono()
             self._live.pop(m.name, None)
+            for live in (False, True):
+                self._proposed.pop((m.name, live), None)
             await m.driver.write_setting(key, new)
 
         if isinstance(m, BatteryMonitor):

@@ -505,6 +505,7 @@ async def test_reads_are_tracked_for_the_shutdown_too(rig):
 
 async def test_a_busy_device(rig):
     p = await rig.api.propose(*VOLTS)
+    rig.clock.advance(control_api.YOUNG_S)
     async with rig.svc.devices["house"].operation():
         for work in (rig.api.apply(p["change_id"]), rig.api.propose(*VOLTS),
                      rig.api.device_settings("house", True)):
@@ -1164,6 +1165,7 @@ async def test_no_result_holds_private_data(rig):
 
 async def test_no_error_holds_private_data(rig, monkeypatch):
     p = await rig.api.propose(*VOLTS)
+    rig.clock.advance(control_api.YOUNG_S)
 
     def leak(what):
         raise DriverError(LEAK)
@@ -1270,6 +1272,7 @@ async def test_error_texts_before_the_identity_is_known(rig, caplog):
     await rig.api.device_settings("house", True)
     await rig.api.device_settings("second", True)
     await rig.api.device_settings("dcdc", True)
+    rig.clock.advance(control_api.YOUNG_S)
     rig.house.hook = leak
     with pytest.raises(ApiError, match="away"):
         await rig.api.propose(*VOLTS)
@@ -1291,6 +1294,7 @@ async def test_an_identity_that_cannot_be_recognised_counts_as_unknown(rig):
     rig.store._db.execute("DELETE FROM device_settings")
     rig.build()
     await rig.api.device_settings("house", True)
+    rig.clock.advance(control_api.YOUNG_S)
 
     def leak(what):
         raise DriverError("AB1 away")
@@ -1347,6 +1351,7 @@ async def test_the_discharge_warning_is_for_switching_off(rig):
     p = await rig.api.propose("house", "discharge", False)
     assert "may never arrive" in p["warnings"][0]
     rig.house.discharge = False
+    rig.clock.advance(control_api.YOUNG_S)
     assert (await rig.api.propose("house", "discharge", True))["warnings"] == []
 
 
@@ -1576,13 +1581,61 @@ async def test_a_live_read_from_before_a_change_is_not_reused(rig):
     assert limit["value"] == 14.4
 
 
-async def test_proposing_and_applying_always_read(rig):
+async def test_proposals_share_a_read_for_ten_seconds_but_applying_always_reads(rig):
+    rig.house.calls = []
+    for value in (14.4, 14.3, 14.2):
+        p = await rig.api.propose("house", "charge_voltage_limit", value)
+    assert rig.house.calls == ["read_settings"]
+    for _ in range(2):
+        await rig.api.propose("house", "discharge", False)  # from the reading
+    assert rig.house.calls == ["read_settings", "read"]
+    rig.house.calls = []
+    await rig.api.apply(p["change_id"])
+    assert rig.house.calls == ["read_settings", "write", "read_settings"]
+    # from after the write
+    assert (await rig.api.propose(*VOLTS))["old"] == "14.2 V"
+    rig.clock.advance(10)
+    rig.house.calls = []
+    await rig.api.propose(*VOLTS)
+    assert rig.house.calls == ["read_settings"]
+
+
+async def test_a_proposal_with_a_shared_read_has_no_older_reading_than_one_without(rig):
+    rig.clock.advance(control_api.READING_MAX_AGE_S - 5)
+    await rig.api.propose("house", "discharge_current_limit", 100)
+    rig.clock.advance(6)  # what was read is young, but the current is from over 3 minutes ago
+    with pytest.raises(ApiError, match="not known"):
+        await rig.api.propose("house", "discharge_current_limit", 100)
+
+
+async def test_a_proposal_uses_what_was_just_read_for_the_settings(rig):
     await rig.api.device_settings("house", True)
     rig.house.calls = []
-    p = await rig.api.propose(*VOLTS)
-    assert rig.house.calls == ["read_settings"]
-    await rig.api.apply(p["change_id"])
-    assert rig.house.calls == ["read_settings", "read_settings", "write", "read_settings"]
+    assert (await rig.api.propose(*VOLTS))["old"] == "14.6 V"
+    assert (await rig.api.propose("house", "discharge", False))["old"] == "on"
+    assert rig.house.calls == []
+
+
+async def test_only_three_wait_for_a_reading_of_a_device(rig):
+    rig.clock.advance(60)
+    house = rig.svc.devices["house"]
+    waiting = [asyncio.create_task(rig.api.refresh("house")) for _ in range(20)]
+    await asyncio.sleep(0)
+    refused = [t for t in waiting if t.done()]
+    assert len(refused) == 17 and all(
+        "busy" in str(t.exception()) and "house" in str(t.exception()) for t in refused)
+    other = asyncio.create_task(rig.api.refresh("second"))  # each device by itself
+    await asyncio.sleep(0)
+    assert not other.done()
+    left = [t for t in waiting if not t.done()]
+    left[0].cancel()  # a client that goes away leaves its place
+    await asyncio.gather(left[0], return_exceptions=True)
+    left.append(asyncio.create_task(rig.api.refresh("house")))
+    await asyncio.sleep(0)
+    assert not left[-1].done()
+    await house.poll()
+    await rig.svc.devices["second"].poll()
+    assert all("devices" in found for found in await asyncio.gather(*left[1:], other))
 
 
 # --- changes cut off by the end of the service -------------------------------------
@@ -2508,16 +2561,74 @@ async def test_status_of_a_device_that_does_not_answer(rig):
     def leak(what):
         raise DriverError(LEAK)
 
+    assert (house["last_error"], house["miss"]) == (None, None)
     rig.dcdc._script._items = [DriverError(LEAK)]
     rig.house.hook = leak
     for _ in range(6):
         await rig.poll()
     status = rig.api.status()
+    for name in ("house", "dcdc"):
+        assert "[removed]" in status["devices"][name]["last_error"]
+        assert status["devices"][name]["miss"] == "a device is found but gives no reading"
     assert status["devices"]["dcdc"]["failures"] == 6
     assert status["devices"]["dcdc"]["poll_interval_s"] == 240
     assert_clean(status)
     rig.svc.devices["house"].forget_cold_limits()
     assert rig.api.status()["devices"]["house"]["limits_fresh"] is False
+
+
+async def test_why_a_device_gives_no_reading(rig, caplog):
+    def refused(what):
+        raise DriverError("implausible reading: cell 1 at 1.400 V")
+
+    rig.house.hook = refused
+    await rig.poll()
+    caplog.clear()
+    house = rig.api.status()["devices"]["house"]
+    assert house["last_error"] == "implausible reading: cell 1 at 1.400 V"
+    assert caplog.records == []  # the status is asked for all the time
+    rig.house.hook = lambda what: (_ for _ in ()).throw(DriverError("x" * 5000 + LEAK))
+    await rig.poll()
+    status = rig.api.status()
+    assert len(status["devices"]["house"]["last_error"]) == control_api.MAX_ERROR_TEXT
+    # half a secret must not be left where it is cut
+    for before in range(280, 301):
+        text = "." * before + f" {SERIAL} {ADDRESS}1"
+        rig.house.hook = lambda what, text=text: (_ for _ in ()).throw(DriverError(text))
+        await rig.poll()
+        found = rig.api.status()["devices"]["house"]["last_error"]
+        assert "SER" not in found and "AA" not in found
+    rig.house.hook = None
+    await rig.poll()
+    house = rig.api.status()["devices"]["house"]
+    assert (house["last_error"], house["miss"]) == (None, None)
+
+
+async def test_the_last_error_is_hidden_until_the_identity_is_known(rig):
+    rig.store._db.execute("DELETE FROM device_settings")
+    rig.build()
+
+    def leak(what):
+        raise DriverError(f"{SERIAL} away")
+
+    rig.house.hook = leak
+    await rig.svc.devices["house"].poll()
+    house = rig.api.status()["devices"]["house"]
+    assert UNKNOWN in house["last_error"] and "found" in house["miss"]
+    assert_clean(house)
+    rig.house.hook = None
+    await rig.api.device_settings("house", True)
+    assert rig.api.status()["devices"]["house"]["last_error"] == "[removed] away"
+
+
+async def test_the_placeholder_of_a_disabled_device_is_no_secret(rig):
+    *devices, spare = rig.cfg.devices
+    for address, found in (("none", "none, 14 V"), ("x-77-away", "none, 14 V")):
+        spare = replace(spare, config=replace(spare.config, address=address))
+        rig.cfg = replace(rig.cfg, devices=(*devices, spare))
+        rig.build()
+        assert rig.api._clean("none, 14 V") == found
+    assert rig.api._clean("x-77-away") == "[removed]"
 
 
 async def test_limits_that_could_not_be_read_for_a_day_are_not_fresh(rig):

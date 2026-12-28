@@ -187,7 +187,7 @@ def _routes(api: ControlApi) -> list[Route]:
         route("/api/catalogue", lambda _: api.catalogue()),
         route("/api/status", lambda _: api.status()),
         route("/api/devices/{name}/refresh",
-              lambda r: api.refresh(r.path_params["name"]), "POST"),
+              lambda r: _while_connected(r, api.refresh(r.path_params["name"])), "POST"),
         route("/api/devices/{name}/history", history),
         route("/api/devices/{name}/settings",
               lambda r: api.device_settings(r.path_params["name"], _flag(r, "live"))),

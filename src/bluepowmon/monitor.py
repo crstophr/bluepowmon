@@ -347,7 +347,7 @@ class DeviceMonitor(ABC):
         others, because it does not answer; None if it is not. ``next_poll_s``: None while a
         poll is going on. The reading is complete: raw data in its details is not for outside.
         ``last_error`` is the text of the driver or of a library, without
-        Bluetooth addresses."""
+        Bluetooth addresses; ``miss`` is one of the texts of Miss."""
         mono = self._rt.mono()
         return {
             "kind": self.kind, "reading": self.reading, "age_s": self.age(mono),
@@ -358,6 +358,7 @@ class DeviceMonitor(ABC):
                 None if self._backed_off_at is None else mono - self._backed_off_at,
             "next_poll_s": None if self._due_at is None else max(0.0, self._due_at - mono),
             "last_error": self.last_error,
+            "miss": None if self.miss is None else self.miss.value,
         }
 
     @abstractmethod
