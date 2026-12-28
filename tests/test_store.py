@@ -1275,7 +1275,8 @@ def test_summaries_of_pruned_readings_are_for_good(tmp_path):
         for _ in range(2):
             for ts in (3 * HOUR, 11 * HOUR, 12 * HOUR + 99):
                 s.add_battery("battery", bat(ts))
-            assert s.intact_from("battery") == 13 * HOUR and s.hours_to_redo("battery") == []
+            assert s.intact_from("battery") == 13 * HOUR
+            assert s.hours_to_redo("battery") == [3 * HOUR]  # nothing was removed of that one
             s.prune(13 * HOUR + DAY, keep_days=1)
             s.close()
             s = Store(p)

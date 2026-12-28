@@ -123,6 +123,12 @@ def intact_from(db: sqlite3.Connection, device: str, before: int | None = None) 
     return 0 if last is None else last + HOUR_S
 
 
+# Whether readings of an hour have been pruned; "{}" is the hour. See intact_from
+_PRUNED = " OR ".join(
+    f"EXISTS (SELECT 1 FROM {t}_hourly AS old WHERE old.device = :device AND old.hour = {{0}})"
+    for t in ("battery", "charger"))
+
+
 def _columns(db: sqlite3.Connection, table: str) -> list[str]:
     return [col[1] for col in db.execute(f"PRAGMA table_info({table})")]
 
@@ -547,16 +553,18 @@ class Store:
         """Rows as rollup.summarise gives them, and the progress: all or, on a failure,
         nothing. They are of the hours from the first to before the second of ``replaces``
         and take the place of all that ``keys`` have there. Apart from that, and always
-        before intact_from, a summary that exists stays."""
+        for an hour of which readings have been pruned, a summary that exists stays."""
         added = self._watched.pop(device, set())
         try:
             with self._db:
                 if replaces is not None:
                     start, end = replaces
-                    intact = max(start, self.intact_from(device))
                     self._db.executemany(
-                        "DELETE FROM hourly WHERE device = ? AND field = ? AND hour >= ? "
-                        "AND hour < ?", [(device, key, intact, end) for key in keys])
+                        "DELETE FROM hourly WHERE device = :device AND field = :key "
+                        "AND hour >= :start AND hour < :end "
+                        f"AND NOT ({_PRUNED.format('hourly.hour')})",
+                        [{"device": device, "key": key, "start": start, "end": end}
+                         for key in keys])
                     self._db.execute("DELETE FROM hourly_redo WHERE device = ? AND hour >= ? "
                                      "AND hour < ?", (device, start, end))
                 self._db.executemany(
@@ -597,8 +605,11 @@ class Store:
         already, have that done again, unless other readings of it are gone. The database in
         memory has no summaries; it notes every hour for the file, see add_rows_of."""
         done = self.hourly_done(device)
+        # that hour itself: after a clock that was ahead, intact_from can be in the future
         if self.in_memory and done is None or (
-                done is not None and hour < done[0] and hour >= self.intact_from(device)):
+                done is not None and hour < done[0] and not self._db.execute(
+                    f"SELECT {_PRUNED.format(':hour')}",
+                    {"device": device, "hour": hour}).fetchone()[0]):
             self._db.execute("INSERT OR IGNORE INTO hourly_redo (device, hour) VALUES (?, ?)",
                              (device, hour))
 

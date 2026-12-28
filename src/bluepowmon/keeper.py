@@ -558,7 +558,7 @@ class Keeper:
         the store notes when it gets a reading of one that is done."""
         until, wait, pieces = self._mono() + ROUND_S, 0.0, 0
         for monitor in self._service.devices.values():
-            hours = rollup.SLICE_HOURS
+            hours, works = rollup.SLICE_HOURS, False
             try:
                 while self._can_work():
                     if not self._is_due(monitor):
@@ -567,12 +567,14 @@ class Keeper:
                     if wait:
                         await wait_first(self._sleep(wait), stop, self._wake)
                         if self._mono() >= until:
+                            if works:
+                                self._summaries_work(monitor.name)
                             return True
                         if stop.is_set() or not self._can_work():
                             return False
                     begun = self._mono()
                     hours = await self._summarise_piece(monitor, hours)
-                    self._summaries_work(monitor.name)
+                    works = True  # but the next piece can be one that fails each time
                     pieces += 1
                     if pieces % CHECKPOINT_PIECES == 0:
                         await asyncio.to_thread(checkpoint, self._path)
@@ -633,7 +635,7 @@ class Keeper:
         start, fields = store.hourly_done(name) or (0, None)
         # readings can be left of the hour in which pruning stopped; an older one is there
         # only because of a wrong clock
-        intact = store.intact_from(name)
+        intact = store.intact_from(name, limit)
         oldest = max(0, intact - HOUR_S)
         if fields == self._signatures[name]:
             again = [h for h in store.hours_to_redo(name) if h < min(start, limit)]

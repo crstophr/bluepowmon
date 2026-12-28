@@ -36,7 +36,7 @@ def sources(db: sqlite3.Connection, device: str, kind: str, declared: Sequence[F
     """A few steps in the indexes. ``db`` must be in the transaction of the query itself."""
     done_to, fields = db.execute("SELECT done_to, fields FROM hourly_progress WHERE device = ?",
                                  (device,)).fetchone() or (0, None)
-    intact = intact_from(db, device)
+    intact = intact_from(db, device, hour_of(end) + HOUR_S)
     # rounded: 500 hours in 500 points can be a little less than an hour each
     if round(bucket_s, 3) >= HOUR_S and fields == signature(declared):
         split, redo_from = done_to, min(intact, done_to)

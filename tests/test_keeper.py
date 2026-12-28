@@ -2413,6 +2413,34 @@ async def test_a_database_that_is_busy_or_full_is_tried_again(hourly, monkeypatc
     assert api.status()["devices"]["battery"]["summaries_failing"] is None
 
 
+async def test_a_failure_is_shown_until_a_whole_round_works(hourly, monkeypatch, caplog):
+    s, shown = hourly, []
+    for hour in range(72):
+        s.at(hour)
+    s.goto(73)
+    real, failing = rollup.summarise, s.svc.summaries_failing
+
+    def summarise(path, kind, device, fields, start, *args):
+        shown.append("battery" in failing)
+        if start >= FIRST + DAY_S:  # the first day works each time
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(path, kind, device, fields, start, *args)
+
+    since = None
+    with monkeypatch.context() as patch:
+        patch.setattr(rollup, "summarise", summarise)
+        for _ in range(3):
+            await s.summarise()
+            since = since or failing["battery"]["since"]
+            assert failing["battery"]["since"] == since
+            s.at(0.25)  # so that there is a piece that works before the one that fails
+            s.passes(ROUND_S)
+    assert shown == [False, False, True, True, True, True]
+    assert caplog.text.count("could not be made") == 1
+    s.watch(monkeypatch, seconds=200.0)  # the time is up before all is done
+    assert await s.summarise() is True and not failing
+
+
 async def test_damage_met_by_the_summaries_is_noticed(hourly):
     s = hourly
     s.at(0, details={"x": MARK * 100})
@@ -2615,6 +2643,35 @@ async def test_nothing_is_pruned_before_changed_fields_are_summarised(hourly, mo
     s.store.prune(FIRST + 30 * DAY_S, keep_days=7)
     assert s.store.next_reading("battery", "battery", 0) is None
     assert s.hours("new").keys() == set(range(48))
+
+
+async def test_summaries_go_on_after_a_clock_that_was_far_ahead(hourly):
+    s = hourly
+    for hour in range(48):
+        s.at(hour)
+    s.goto(48)
+    await all_done(s)
+    for hour in range(100 * 24, 110 * 24, 6):  # the clock is ahead, for long
+        s.at(hour, soc=1)
+    s.goto(110 * 24)
+    await all_done(s)
+    s.store.prune(s.clock.wall(), keep_days=5)
+    assert s.store.intact_from("battery") > FIRST + 104 * DAY_S
+    before = rows(s)
+    s.clock.wall_t = FIRST + 50 * HOUR
+    s.restart()
+    s.passes(300)
+    for hour in (50, 51, 52, 53):
+        s.at(hour, soc=65)
+    s.at(47.5, soc=1)  # its readings are gone: that summary stays
+    s.goto(54)
+    await all_done(s)
+    s.at(51.5, soc=75)  # late
+    await all_done(s)
+    after = rows(s)
+    assert {h: v for h, v in s.hours().items() if 47 <= h < 100} == {
+        47: 55, 50: 65, 51: 70, 52: 65, 53: 65}
+    assert {key: after[key] for key in before} == before
 
 
 async def test_a_takeover_that_was_broken_off_goes_on_past_a_stray_reading(hourly, monkeypatch):
