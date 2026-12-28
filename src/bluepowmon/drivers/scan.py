@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -22,6 +23,10 @@ log = logging.getLogger(__name__)
 # connect, which leaves 15 s for the exchange before the service's
 # DRIVER_TIMEOUT_S. A weak battery signal needs more than bleak's 10 s scan.
 FIND_TIMEOUT_S = 20.0
+# What a scan heard counts for this long: with several devices one scan can go on without end,
+# also after the adapter got stuck. Longer than FIND_TIMEOUT_S, as BlueZ need not report a
+# device again of which nothing has changed.
+HEARD_FOR_S = 300.0
 CONNECT_TIMEOUT_S = 10.0  # for the drivers' BleakClient; bleak's default is 30 s
 
 
@@ -32,6 +37,7 @@ class SharedScanner:
         self,
         scanner_factory: Callable[[Callable[[Any, Any], None]], Any] = BleakScanner,
         timeout: float = FIND_TIMEOUT_S,
+        mono: Callable[[], float] = time.monotonic,
     ) -> None:
         self._factory = scanner_factory
         self._timeout = timeout
@@ -40,10 +46,12 @@ class SharedScanner:
         self._switching = asyncio.Lock()  # held only while starting or stopping
         # told the address of whatever else is heard; no scan is started for this
         self.on_heard: Callable[[str], None] | None = None
-        self._heard = False  # the present scan has heard something
+        self._mono = mono
+        # when the present scan last heard something
+        self._heard_at: float | None = None
 
     def _on_seen(self, device: Any, _advert: Any) -> None:
-        self._heard = True
+        self._heard_at = self._mono()
         address = normal_address(device.address)
         for waiter, wanted in self._waiting.items():
             if wanted == address and not waiter.done():
@@ -56,7 +64,7 @@ class SharedScanner:
 
     async def find(self, address: str) -> Any:
         """The device, as soon as it is heard. DeviceNotFound if it is not, which also says
-        whether the scan heard anything at all; ScanFailed if the scan cannot run."""
+        whether the scan heard anything at all lately; ScanFailed if the scan cannot run."""
         waiter = asyncio.get_running_loop().create_future()
         self._waiting[waiter] = normal_address(address)
         try:
@@ -65,18 +73,21 @@ class SharedScanner:
                 return await waiter
         except TimeoutError:
             raise DeviceNotFound(f"device not found in {self._timeout:g} s",
-                                 others_heard=self._heard) from None
+                                 others_heard=self._heard_lately()) from None
         except Exception as exc:
             raise ScanFailed(f"scan failed: {exc!r}") from exc
         finally:
             del self._waiting[waiter]
             await self._stop_if_unused()
 
+    def _heard_lately(self) -> bool:
+        return self._heard_at is not None and self._mono() - self._heard_at <= HEARD_FOR_S
+
     async def _start(self) -> None:
         async with self._switching:
             if self._scanner is not None:
                 return
-            self._heard = False
+            self._heard_at = None
             scanner = self._factory(self._on_seen)
             try:
                 await scanner.start()
