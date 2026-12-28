@@ -46,7 +46,7 @@ export function Overview(state) {
 export function Alerts({ devices, faults = [] }) {
   const rank = (alert) => (TIERS.indexOf(alert.tier) + TIERS.length) % TIERS.length;
   const alerts = [...faults,
-    ...devices.flatMap((d) => d.now.alerts.map((a) => ({ ...a, device: d.name })))]
+    ...devices.flatMap((d) => (d.now.alerts ?? []).map((a) => ({ ...a, device: d.name })))]
     .sort((a, b) => rank(a) - rank(b));
   return alerts.length > 0 && html`
     <ul class="alerts" aria-label="Active alerts">
@@ -88,15 +88,19 @@ function Battery({ device, chargers, time, change }) {
     </article>`;
 }
 
-/** `link`: the whole card or section it is in opens the device. */
+/** `link`: the whole card or section it is in opens the device. One poll without a reading
+ *  is nothing to tell. */
 export function Heading({ device, level = "h2", link }) {
+  const { failures, miss, last_error } = device.now;
   const note = device.stale && device.age !== null ? ", old reading" : "";
   return html`
     <header>
       <${level}>${link
         ? html`<a class="open" href=${deviceLink(device.name, "live")}>${device.name}</a>`
         : device.name}</${level}><span>${age(device.age)}${note}</span>
-    </header>`;
+    </header>
+    ${failures > 1 && (miss || last_error) && html`
+      <p class="about">Last try: ${[miss, last_error].filter(Boolean).join(": ")}</p>`}`;
 }
 
 function Facts({ device, fields }) {
@@ -110,8 +114,11 @@ function Facts({ device, fields }) {
 }
 
 /** Shows the old mode until the change has been confirmed and made. If it is unsure,
- *  setting the present one says that it is right. */
+ *  setting the present one says that it is right. Below it, why it is not carried out. */
 function Mode({ device, change }) {
+  const { allow_writes, decision } = device.now;
+  const held = decision && (!allow_writes || decision.cold_blocked || decision.write_failed
+    || decision.write_undelivered);
   const option = device.options.find((o) => o.key === "mode");
   return device.controllable && option && html`
     <div class="mode">
@@ -119,7 +126,8 @@ function Mode({ device, change }) {
       <${Buttons} label=${`${option.title} of ${device.name}`} value=${device.now.mode}
         choices=${option.choices.map((c) => [c, c])} again=${device.now.mode_unsure}
         choose=${(mode) => change.ask(device.name, option.key, mode)} />
-    </div>`;
+    </div>
+    ${held && html`<p class="about">${decision.reason}</p>`}`;
 }
 
 function DayLine({ device, field, time }) {

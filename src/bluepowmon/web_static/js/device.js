@@ -25,7 +25,9 @@ export function Devices({ path: [name, part, ...path], ...state }) {
     ${device
       ? html`<${Device} key=${device.name} device=${device} part=${shown} path=${path}
           state=${state} />`
-      : html`<p class="notice">There is no such device.</p>`}`;
+      : html`<p class="notice">${state.catalogue.devices.some((d) => d.name === decoded(name))
+          ? "The state of this device could not be made; see the service log."
+          : "There is no such device."}</p>`}`;
 }
 
 function List({ batteries, others }) {
@@ -47,7 +49,7 @@ function List({ batteries, others }) {
 }
 
 function Entry({ device, level }) {
-  const alerts = device.now.alerts.length;
+  const alerts = device.now.alerts?.length ?? 0;
   return html`
     <${Heading} device=${device} level=${level} link />
     <p class="about">${device.kind}, driver ${device.driver}

@@ -121,12 +121,14 @@ export function freshness({ status, askedAt, lost }, name) {
  *   catalogue, status   the last ones received, or null
  *   askedAt             the moment() that status was asked for. Not when it came: a
  *                       page that was asleep can get the answer long after
+ *   missing             null, or why there is no catalogue, though there is a status
  *   lost                null, or why there has been no answer for some time
+ *   answered            whether that was an answer, but an error
  *   token               null, or "missing" or "refused": nothing is asked until
  *                       useToken gives another one
  */
 export function connect(changed) {
-  let state = { catalogue: null, status: null, askedAt: null, lost: null, token: null };
+  let state = { catalogue: null, status: null, askedAt: null, missing: null, lost: null, token: null };
   let timer, quickUntil = 0, failures = 0, busy = false;
   // Status requests in the order they were made. Not by the clock: it can be set back
   let asked = 0, applied = 0;
@@ -153,17 +155,22 @@ export function connect(changed) {
     const options = { timeout: POLL_TIMEOUT_MS };
     try {
       const status = await send("/api/status", options);
-      let { catalogue } = state;
+      let { catalogue } = state, missing = null;
       // after a restart it may be another version, or have another config file
       if (catalogue?.run_id !== status.run_id) {
-        catalogue = await send("/api/catalogue", options);
+        try {
+          catalogue = await send("/api/catalogue", options);
+        } catch (error) {
+          if (error.status < 500) throw error;
+          [catalogue, missing] = [null, error.message]; // the status has the faults
+        }
       }
       failures = 0;
-      apply(turn, askedAt, status, { catalogue });
+      apply(turn, askedAt, status, { catalogue, missing });
     } catch (error) {
       if (error.status !== 401 && visible()) { // a hidden page may have had no network
         failures += 1;
-        set(failures >= LOST_AFTER ? { lost: error.message } : {});
+        set(failures >= LOST_AFTER ? { lost: error.message, answered: error.status > 0 } : {});
       }
     } finally {
       busy = false;

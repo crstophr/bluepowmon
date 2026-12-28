@@ -99,7 +99,7 @@ button[aria-pressed="true"] { background: var(--track); color: var(--text); font
 .open::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
 .open::before { content: "›"; float: right; margin-left: 6px; color: var(--dim); }
 .open:hover { text-decoration: underline; }
-.about { font-size: .85rem; color: var(--dim); }
+.about { font-size: .85rem; color: var(--dim); overflow-wrap: anywhere; }
 
 /* a device */
 .back { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent); }

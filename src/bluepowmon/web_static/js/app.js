@@ -8,7 +8,7 @@ import { Devices } from "./device.js";
 import { Events } from "./events.js";
 import { localTime } from "./format.js";
 import { History } from "./history.js";
-import { Overview } from "./overview.js";
+import { Alerts, Overview } from "./overview.js";
 import { Settings } from "./settings.js";
 import { remember } from "./storage.js";
 
@@ -70,11 +70,15 @@ function App() {
     <main>
       <div role="status">${state?.lost && html`<${Lost} state=${state} />`}</div>
       <h1>${screen.title}</h1>
-      ${state?.status
-        ? html`<${Screen} key=${screen.id + state.catalogue?.run_id} view=${screen.view} path=${path} ...${state}
+      ${state?.missing && html`
+        <${Alerts} faults=${state.status.service?.faults}
+          devices=${Object.entries(state.status.devices).map(([name, now]) => ({ name, now }))} />
+        <p class="notice">The list of the devices could not be loaded: ${state.missing}</p>`}
+      ${state?.status && state.catalogue
+        ? html`<${Screen} key=${screen.id + state.catalogue.run_id} view=${screen.view} path=${path} ...${state}
             change=${{ ...change, version }} forget=${forget}
             refresh=${(name) => connection.current.refresh(name)} />`
-        : html`<p class="notice">Loading…</p>`}
+        : !state?.missing && html`<p class="notice">Loading…</p>`}
     </main>
     <div>${change.state?.shown && state?.catalogue && html`
       <${Sheet} change=${change} catalogue=${state.catalogue} />`}</div>`;
@@ -95,7 +99,7 @@ function Menu({ current, version }) {
 
 function Lost({ state }) {
   return html`
-    <p class="lost"><strong>No connection to the Pi.</strong> ${state.lost}. Trying again.
+    <p class="lost"><strong>${state.answered ? "The Pi answers with an error." : "No connection to the Pi."}</strong> ${state.lost}. Trying again.
       ${state.status && ` The values below are from ${localTime(state.askedAt.wall)}.`}</p>`;
 }
 
