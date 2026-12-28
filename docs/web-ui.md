@@ -24,7 +24,7 @@ If a token is set, the page asks for it: it is the `token` under `[server]` in t
 
 An alert that [keeps coming back](../README.md#configuration) stays among the active alerts until it has been away for 6 hours. Its text says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Its later returns are not in Events, except those of an urgent one that were sent.
 
-The page asks for the latest state every 5 seconds while it is visible. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
+The page asks for the latest state every 15 seconds while it is visible, and every 2 seconds for half a minute after a change or "Read now". If two requests in a row fail, it says that there is no connection, so that can take about half a minute. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
 A chart of about three weeks or more (on a phone: about two) is drawn from the [hourly summaries](../README.md#what-is-recorded), apart from the newest hours; a shorter one from the readings. Before the oldest reading that is left (`keep_days`) there are only summaries, so a short range there has one point an hour. Summaries from before the version that keeps them of every value lack most values, so some lines begin later than others.
 

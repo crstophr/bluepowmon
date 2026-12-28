@@ -134,6 +134,32 @@ async def test_history_and_settings_and_options(client, rig):
     assert await api(client, "GET", "/api/options") == rig.api.options()
 
 
+async def test_a_large_answer_is_compressed_for_who_can_read_it(client, monkeypatch, rig):
+    answer = {"points": [{"value": i} for i in range(1000)]}
+
+    async def history(*_args):
+        return answer
+
+    monkeypatch.setattr(rig.api, "history", history)
+    url = "/api/devices/house/history"
+    plain = await client.get(url, headers={"Accept-Encoding": "identity"})
+    assert "content-encoding" not in plain.headers and plain.json() == answer
+    small = await client.get(url, headers={"Accept-Encoding": "gzip"})  # httpx unpacks it
+    assert small.headers["content-encoding"] == "gzip" and small.content == plain.content
+    assert int(small.headers["content-length"]) < len(plain.content) / 2
+    for response in (plain, small):
+        check_headers(response, "no-store")
+        assert response.headers["vary"] == "Accept-Encoding"
+
+
+async def test_small_answers_and_files_are_not_compressed(client):
+    headers = {"Accept-Encoding": "gzip"}
+    for url in ("/api/changes", "/js/app.js"):
+        response = await client.get(url, headers=headers)
+        assert response.status_code == 200 and "content-encoding" not in response.headers
+    assert len(response.content) > 2048 and response.headers["etag"] == etag(response.content)
+
+
 async def test_propose_then_apply(client, rig):
     proposal = await api(client, "POST", "/api/changes", json=CHANGE)
     assert proposal["old"] == "14.6 V" and proposal["new"] == "14.4 V"

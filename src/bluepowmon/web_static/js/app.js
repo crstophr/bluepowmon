@@ -41,10 +41,8 @@ function App() {
     const changed = () => setVersion((v) => ({ ...v, [kind]: v[kind] + 1 }));
     changed();
     if (!sent) return;
-    if (!own) {
-      await connection.current.update();
-      return;
-    }
+    connection.current.hurry();
+    if (!own) return;
     try {
       await connection.current.refresh(target);
     } catch { /* its age shows that there is no new reading */ }
@@ -52,7 +50,7 @@ function App() {
   });
   const forget = () => {
     remember("token");
-    connection.current.update(); // refused, if the Pi wants one
+    connection.current.hurry(); // refused, if the Pi wants one
   };
   useEffect(() => {
     connection.current = connect(setState);

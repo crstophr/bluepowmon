@@ -13,7 +13,7 @@ import pytest
 import uvicorn
 from mcp import Client
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 from test_mcp_server import TOKEN, StubApi, accepting, answer, free_port, running
 from uvicorn.server import ServerState
@@ -800,7 +800,14 @@ async def test_silent_connections_do_not_keep_others_out(monkeypatch):
 
 class FakeTransport:
     def __init__(self):
-        self.closed = False
+        self.closed = self.aborted = False
+        self.unsent = 0
+
+    def get_write_buffer_size(self):
+        return self.unsent
+
+    def close(self):  # what is unsent still goes out
+        self.closed = True
 
     def get_extra_info(self, _name, default=None):
         return default
@@ -809,7 +816,130 @@ class FakeTransport:
         return self.closed
 
     def abort(self):
-        self.closed = True
+        self.closed = self.aborted = True
+        self.unsent = 0
+
+
+class FakeLoop:
+    """Just the timers of an event loop, with a clock that the test moves."""
+    def __init__(self):
+        self.now = 0.0
+        self.timers = []
+
+    def time(self):
+        return self.now
+
+    def call_later(self, delay, call):
+        timer = asyncio.TimerHandle(self.now + delay, call, (), asyncio.get_running_loop())
+        self.timers.append(timer)
+        return timer
+
+    def advance(self, seconds):
+        self.now += seconds
+        due = [t for t in self.timers if t.when() <= self.now]
+        self.timers = [t for t in self.timers if t not in due]
+        for timer in due:
+            if not timer.cancelled():
+                timer._run()
+
+
+@pytest.fixture
+def connect():
+    """Makes connections of one server, over fake transports and one FakeLoop."""
+    connection_class, state, loop = listener._connection_class(), ServerState(), FakeLoop()
+    config = uvicorn.Config(inner, log_config=None, ws="none")
+
+    def make(unsent=None):
+        """With ``unsent``: an answer is complete, and that many bytes of it are left."""
+        connection, transport = connection_class(config, state, {}, loop), FakeTransport()
+        connection.connection_made(transport)
+        if unsent is not None:
+            transport.unsent = unsent
+            connection.on_response_complete()
+        return transport
+
+    make.loop = loop
+    return make
+
+
+async def test_an_answer_that_is_still_going_out_is_not_cut_off(connect):
+    slow = connect(unsent=1000)
+    for _ in range(119):
+        connect.loop.advance(1)
+        slow.unsent -= 1
+        assert not slow.aborted
+    connect.loop.advance(1)  # not for ever, however
+    assert slow.aborted
+
+
+async def test_an_answer_that_nobody_takes_is_cut_off(connect):
+    stuck = connect(unsent=1000)
+    connect.loop.advance(10)
+    assert not stuck.aborted
+    connect.loop.advance(9)
+    assert not stuck.aborted
+    connect.loop.advance(1)
+    assert stuck.aborted
+
+
+async def test_nothing_left_to_send_leaves_the_usual_time(connect):
+    silent, answered = connect(), connect(unsent=0)
+    connect.loop.advance(9)
+    assert not silent.aborted and not answered.aborted
+    connect.loop.advance(1)
+    assert silent.aborted and answered.aborted
+
+
+async def test_when_full_an_answer_going_out_is_the_last_to_go(connect, monkeypatch):
+    monkeypatch.setattr(listener, "MAX_CONNECTIONS", 3)
+    sending = [connect(unsent=1000), connect(unsent=1000)]
+    waiting = connect()
+    newer = connect()
+    assert waiting.aborted and not newer.aborted and not any(t.aborted for t in sending)
+    newer.unsent = 1000
+    newest = connect()  # all others are sending: the oldest goes at once, never this one
+    assert [t.aborted for t in (*sending, newer, newest)] == [True, False, False, False]
+
+
+async def test_a_closing_connection_counts_until_its_answer_is_out(connect, monkeypatch):
+    monkeypatch.setattr(listener, "MAX_CONNECTIONS", 3)
+    closing = [connect(unsent=1000) for _ in range(3)]
+    connect.loop.advance(6)  # uvicorn's keep-alive limit
+    assert all(t.closed and not t.aborted for t in closing)
+    connect()
+    assert [t.aborted for t in closing] == [True, False, False]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the buffers of a socket differ elsewhere")
+async def test_a_slow_reader_gets_the_whole_answer(monkeypatch):
+    monkeypatch.setattr(listener, "REQUEST_S", 0.5)
+    real = listener._listen
+
+    def small_buffer(host, port):  # so that the answer is not all in the kernel's
+        sock = real(host, port)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
+        return sock
+
+    monkeypatch.setattr(listener, "_listen", small_buffer)
+    content = bytes(2_000_000)
+
+    async def big(_request):
+        return Response(content)
+
+    async with serving({"/": Starlette(routes=[Route("/", big)])}) as client:
+        loop = asyncio.get_running_loop()
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+            sock.setblocking(False)
+            await loop.sock_connect(sock, ("127.0.0.1", client.base_url.port))
+            await loop.sock_sendall(
+                sock, b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            got = bytearray()
+            async with asyncio.timeout(30):
+                while data := await loop.sock_recv(sock, 16 * 1024):
+                    got += data
+                    await asyncio.sleep(0.02)
+    assert got.partition(b"\r\n\r\n")[2] == content
 
 
 async def test_oldest_goes_first_when_the_clock_stands_still(monkeypatch):

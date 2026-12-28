@@ -20,6 +20,7 @@ from starlette.applications import Starlette
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
@@ -47,16 +48,19 @@ def _is_api(path: str) -> bool:
 
 
 class _Answers:
-    """ASGI middleware: the headers of every answer, and 500 for any fault."""
+    """ASGI middleware: the headers of every answer, and 500 for any fault. Large answers
+    of the API are compressed; the files are not, as their ETag is that of the content."""
 
     def __init__(self, app: Any) -> None:
         self._app = app
+        self._api = GZipMiddleware(app, minimum_size=2048, compresslevel=4)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
-        cache = "no-store" if _is_api(scope["path"]) else "no-cache"
+        app, cache = ((self._api, "no-store") if _is_api(scope["path"])
+                      else (self._app, "no-cache"))
         started = False
 
         async def with_headers(message: Any) -> None:
@@ -71,7 +75,7 @@ class _Answers:
             await send(message)
 
         try:
-            await self._app(scope, receive, with_headers)
+            await app(scope, receive, with_headers)
         except ClientDisconnect:
             log.debug("web: the client of %s %r has gone", scope["method"], scope["path"])
         except Exception:

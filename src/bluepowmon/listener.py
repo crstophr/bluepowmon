@@ -28,6 +28,7 @@ T = TypeVar("T")
 MAX_CONNECTIONS = 20
 MAX_BODY = 64 * 1024  # bytes in a request; the apps need a few hundred
 REQUEST_S = 10  # for a client to send a complete request
+SEND_S = 120  # for the rest of an answer to go out, as long as it moves in every REQUEST_S
 SHUTDOWN_S = 5  # for requests still running at the stop; then they are cancelled
 START_S = 5  # for an app to start; a later answer does not count
 STOP_S = 2  # for an app to stop
@@ -418,6 +419,8 @@ def _connection_class() -> type[asyncio.Protocol]:
 
     uvicorn itself waits for ever for a first request, or for the rest of one, so
     silent clients could use up the file descriptors that monitoring needs.
+    The limit begins when the answer before is complete, which is when its last part
+    is in the transport's buffer: on a slow link that is long before it is sent.
     """
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
@@ -426,16 +429,21 @@ def _connection_class() -> type[asyncio.Protocol]:
     class Connection(H11Protocol):
         _limit: asyncio.TimerHandle | None = None  # set while a request is awaited
         _turn = 0  # order in which connections began to wait; the clock is too coarse for it
+        _unsent: int | None = None  # bytes of the last answer, when the limit last ran out
+        _send_until = 0.0
 
         def connection_made(self, transport: Any) -> None:
             super().connection_made(transport)
             self._await_request()
             # When full, whoever has waited longest goes; running requests stay.
-            # This one is waiting too, so there is always one.
-            open_now = [c for c in self.connections if not c.transport.is_closing()]
+            # This one is waiting too, so there is always one. It goes only if it is the
+            # only one, and one with an answer still going out only if no other waits.
+            # A closing connection is open until its answer is out.
+            open_now = [c for c in self.connections
+                        if not c.transport.is_closing() or c._sending()]
             if len(open_now) > MAX_CONNECTIONS:
                 waiting = [c for c in open_now if c._limit is not None]
-                min(waiting, key=lambda c: c._turn)._drop()
+                min(waiting, key=lambda c: (c is self or c._sending(), c._turn))._drop()
 
         def connection_lost(self, exc: Exception | None) -> None:
             self._request_is_complete()
@@ -454,12 +462,25 @@ def _connection_class() -> type[asyncio.Protocol]:
         def _await_request(self) -> None:
             self._request_is_complete()
             self._turn = next(turns)
-            self._limit = self.loop.call_later(REQUEST_S, self._drop)
+            self._unsent = None
+            self._send_until = self.loop.time() + SEND_S
+            self._limit = self.loop.call_later(REQUEST_S, self._time_up)
 
         def _request_is_complete(self) -> None:
             if self._limit is not None:
                 self._limit.cancel()
                 self._limit = None
+
+        def _sending(self) -> bool:
+            return self.transport.get_write_buffer_size() > 0
+
+        def _time_up(self) -> None:
+            before, self._unsent = self._unsent, self.transport.get_write_buffer_size()
+            moving = self._unsent > 0 and (before is None or self._unsent < before)
+            if moving and self.loop.time() < self._send_until:
+                self._limit = self.loop.call_later(REQUEST_S, self._time_up)
+            else:
+                self._drop()
 
         def _drop(self) -> None:
             self._request_is_complete()

@@ -1,11 +1,14 @@
 // Everything the page asks of the service: requests with the token, and the status poll.
 import { recall, remember } from "./storage.js";
 
-const POLL_MS = 5000;
+const POLL_MS = 15000;
+const QUICK_MS = 2000; // instead, for QUICK_FOR_MS after a change or a refresh
+const QUICK_FOR_MS = 30000;
+const AGE_MS = 5000; // the ages shown go on counting between two answers
 const POLL_TIMEOUT_MS = 5000;
 const TIMEOUT_MS = 60000; // for a long history on a small Pi
 const REFRESH_TIMEOUT_MS = 120000; // the service waits up to 100 s for the device
-const LOST_AFTER = 3; // failures in a row
+const LOST_AFTER = 2; // failures in a row
 const MAX_OTHERS = 3; // requests at once beside the poll; the service has few connections
 
 let unauthorized = () => {};
@@ -113,7 +116,7 @@ export function freshness({ status, askedAt, lost }, name) {
 }
 
 /**
- * Asks for the status every few seconds while the page is visible, and tells
+ * Asks for the status regularly while the page is visible, and tells
  * `changed` the state of the connection each time, also when only time has passed:
  *   catalogue, status   the last ones received, or null
  *   askedAt             the moment() that status was asked for. Not when it came: a
@@ -124,7 +127,7 @@ export function freshness({ status, askedAt, lost }, name) {
  */
 export function connect(changed) {
   let state = { catalogue: null, status: null, askedAt: null, lost: null, token: null };
-  let timer, failures = 0, busy = false;
+  let timer, quickUntil = 0, failures = 0, busy = false;
   // Status requests in the order they were made. Not by the clock: it can be set back
   let asked = 0, applied = 0;
   const visible = () => document.visibilityState === "visible";
@@ -164,12 +167,16 @@ export function connect(changed) {
       }
     } finally {
       busy = false;
-      timer = setTimeout(poll, Math.max(1000, POLL_MS - (performance.now() - askedAt.mono)));
+      const now = performance.now(), every = now < quickUntil ? QUICK_MS : POLL_MS;
+      timer = setTimeout(poll, Math.max(1000, every - (now - askedAt.mono)));
     }
   }
 
-  /** Asks for the status now, beside the poll. */
-  async function update() {
+  /** Asks for the status now, beside the poll, and more often for a while. */
+  async function hurry() {
+    quickUntil = performance.now() + QUICK_FOR_MS;
+    clearTimeout(timer);
+    timer = setTimeout(poll, QUICK_MS);
     const turn = ++asked, askedAt = moment();
     try {
       apply(turn, askedAt, await request("/api/status", { timeout: POLL_TIMEOUT_MS }));
@@ -178,16 +185,17 @@ export function connect(changed) {
 
   unauthorized = (token) => set({ token, status: null, lost: null });
   document.addEventListener("visibilitychange", poll);
+  setInterval(() => visible() && set({}), AGE_MS);
   poll();
 
   return {
-    update,
+    hurry,
     /** Has the service read a device now, or throws a RequestError. */
     async refresh(device) {
       await request(`/api/devices/${encodeURIComponent(device)}/refresh`,
         { method: "POST", timeout: REFRESH_TIMEOUT_MS });
       // That answer has the status too, but its age is unknown if the page slept
-      await update();
+      await hurry();
     },
     useToken(text) {
       // a header cannot hold anything else, and no token of the service does
