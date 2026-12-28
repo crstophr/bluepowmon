@@ -171,20 +171,17 @@ async def test_a_device_not_found_tells_whether_others_were_heard(heard):
 async def test_in_a_scan_without_end_what_was_heard_long_ago_does_not_count(ago, counts):
     """With several devices there is always one being looked for, so no new scan starts."""
     radio, now = Radio(), [0.0]
-    scan = SharedScanner(scanner_factory=radio, timeout=0.05, mono=lambda: now[0])
-    first = asyncio.create_task(scan.find(BAT))
-    await asyncio.sleep(0.01)
+    scan = SharedScanner(scanner_factory=radio, timeout=600, mono=lambda: now[0])
+    other = asyncio.create_task(scan.find(BAT))  # keeps the scan going
+    while radio.on_seen is None:
+        await asyncio.sleep(0)
     radio.advert("AA:BB:CC:DD:EE:09")
-    await asyncio.sleep(0.02)
-    second = asyncio.create_task(scan.find(CHG))
+    now[0], scan._timeout = ago, 0.01
     with pytest.raises(DeviceNotFound) as caught:
-        await first
-    assert caught.value.others_heard is True
-    now[0] = ago
-    with pytest.raises(DeviceNotFound) as caught:
-        await second
-    assert caught.value.others_heard is counts
-    assert radio.starts == 1
+        await scan.find(CHG)
+    assert caught.value.others_heard is counts and radio.starts == 1
+    other.cancel()
+    await asyncio.gather(other, return_exceptions=True)
 
 
 async def test_a_scan_that_does_not_start_hears_nothing():
