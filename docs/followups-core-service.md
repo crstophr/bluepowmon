@@ -18,6 +18,16 @@ The full review of 2026-12-20 turned these items and its own findings into a pla
 - An abandoned (timed-out) driver call whose disconnect is still hung can overlap the next call's connect on the same adapter (drivers build a new client per call, no lock): watch for this on the Pi.
 - The cold-protection escalation timer (`_cold_warm_since` in alerts.py) counts time across missed polls, so after a gap it can escalate slightly early (errs toward alerting).
 - Open (full-capture bench): battery DP 70 bytes from offset 60 (current limit flag fields, possibly heater thresholds) and the three bytes `0a 64 00` after each item are not decoded.
+- Open from the final reviews (2026-12-28):
+  - Cold rule: if the battery's limits are changed twice with another app between two reads by the service while the battery is latched, ON can go out between the present trip and recover values (never below trip). Comparing the coldest reading with the new recover value instead of the new trip value would close part of it, at the cost of more holds.
+  - The rule "no reboot within 2 hours of hearing a device" is not carried over a restart of the service.
+  - A lasting silence sends 48 urgent messages a day for each battery. A battery last read with Charge MOS off is never asked less often.
+  - If the backup folder is away (a stick that is not plugged in), a missing database still looks like a first start. The fault for a lost saved mode ends when another option is saved and the service restarts.
+  - Only the first failing stage of the service is reported. MCP or the page being off is only in the log. Some messages name full file paths.
+  - `GET /api/wifi` has no limit on requests in progress. `keep` takes no lock, so in `_resume_trial` it can land during an await and autoconnect is switched off again although `keep` answered ok. A page loaded while the Wi-Fi service is briefly down asks again after 5 minutes, which can miss the Keep banner.
+  - No JavaScript tests: the page is checked by hand in the demo.
+  - There is no `import` command. Old readings were put into the Pi's database once with a script that uses `Store.add_battery` and `Store.add_charger`.
+  - Design: keep the mode, options, cold latch and limits in one small file that is written atomically, with the database as history only. All four reviewers found the present two places to be the cause of most remaining edge cases.
 
 ## Hardware tests still to do
 
