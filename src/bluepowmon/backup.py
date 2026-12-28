@@ -329,18 +329,22 @@ class Choice:
 def _readings(path: Path, stop: Callable[[], bool]) -> int | None:
     """Also those that were removed later, of which the summaries tell. The counts are made
     in the indexes, so this is quick beside the check, which reads the whole file."""
-    counts = []
-    try:
-        with closing(_open(path, stop)) as db:
-            for table in ("battery", "charger"):
-                counts.append(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-                counts.append(db.execute(f"SELECT TOTAL(n) FROM {table}_hourly").fetchone()[0])
-    except (sqlite3.Error, OSError) as exc:
-        if stop():
-            raise
-        log.warning("the readings in the backup %s cannot be counted: %s", path, exc)
-        return None
-    return int(sum(counts))
+    for _ in range(2):  # an error in reading can pass
+        counts = []
+        try:
+            with closing(_open(path, stop)) as db:
+                for table in ("battery", "charger"):
+                    counts.append(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                    counts.append(
+                        db.execute(f"SELECT TOTAL(n) FROM {table}_hourly").fetchone()[0])
+        except (sqlite3.Error, OSError) as exc:
+            if stop():
+                raise
+            error = exc
+        else:
+            return int(sum(counts))
+    log.warning("the readings in the backup %s cannot be counted: %s", path, error)
+    return None
 
 
 def listed(folder: Path, stop: Callable[[], bool]) -> list[Found]:

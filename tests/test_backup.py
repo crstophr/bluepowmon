@@ -412,6 +412,24 @@ def test_readings_that_were_removed_still_count(tmp_path):
     assert backup.listed(folder, never)[0].readings == 310
 
 
+@pytest.mark.parametrize("failures", [1, 2])
+def test_readings_that_cannot_be_counted_at_once_are_counted_again(
+        tmp_path, monkeypatch, failures):
+    [path] = touch(tmp_path / "backups", 7)
+    holding(path, 5)
+    left, real = [failures], backup._open
+
+    def _open(path, stop):
+        if left[0]:
+            left[0] -= 1
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(path, stop)
+
+    monkeypatch.setattr(backup, "_open", _open)
+    [found] = backup.listed(path.parent, never)
+    assert found.readings == (5 if failures == 1 else None)
+
+
 def test_a_shorter_history_that_is_not_far_shorter_is_no_reason(tmp_path):
     folder = tmp_path / "backups"
     old, new = touch(folder, 7, 0)

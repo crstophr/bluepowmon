@@ -90,13 +90,20 @@ def _restored(now: float, source: Path | None, aside: Path, options: bool) -> di
 
 
 def _own_of(saved: dict) -> list[str]:
-    own, last = saved.get("own"), saved.get("last")
+    """With the one that was begun last, if its end was not saved: only a good copy has that
+    name. Without one there is no such file."""
+    own, last, started = saved.get("own"), saved.get("last"), saved.get("started")
+    names = []
     if isinstance(own, list):
-        return [n for n in own if isinstance(n, str)]
+        names = [n for n in own if isinstance(n, str)]
     # an older version did not list them: sure is only the one that it says it has made
-    if isinstance(last, list) and len(last) == 3 and last[1] is True and isinstance(last[2], str):
-        return [Path(last[2]).name]
-    return []
+    elif isinstance(last, list) and len(last) == 3 and last[1] is True and isinstance(
+            last[2], str):
+        names = [Path(last[2]).name]
+    if isinstance(started, int | float) and not isinstance(started, bool):
+        with contextlib.suppress(ValueError, OverflowError, OSError):  # no time at all
+            names = _in_own(names, Path(backup.file_name(started)))
+    return names
 
 
 def _in_own(own: list[str], source: Path) -> list[str]:
@@ -548,14 +555,19 @@ class Keeper:
                      stop: Callable[[], bool]) -> tuple[Path | None, str | None]:
         """If the saved options, such as the mode, are lost: the backup to take them from, and
         what it has. The newest good one, also if its readings are not used, because the mode
-        is to stay as it was. None there means that those of the config file were in force."""
+        is to stay as it was. None there means that those of the config file were in force.
+        Raises if they cannot be read there: an older one could bring an older mode back, and
+        this is tried again."""
         if choice is None or not keep.options_lost:
             return None, None
-        for path in () if choice.ours else (f.path for f in choice.newer):
-            if backup.is_good(path, stop):
-                with contextlib.suppress(sqlite3.Error, OSError):
-                    return path, backup.saved_state(path, OPTIONS_KEY, stop)
-        return choice.source, backup.saved_state(choice.source, OPTIONS_KEY, stop)
+        source = next((f.path for f in (() if choice.ours else choice.newer)
+                       if backup.is_good(f.path, stop)), choice.source)
+        try:
+            return source, backup.saved_state(source, OPTIONS_KEY, stop)
+        except (sqlite3.Error, OSError):  # an error in reading can pass
+            if stop():
+                raise
+            return source, backup.saved_state(source, OPTIONS_KEY, stop)
 
     def _fill(self, store: Store, aside: Path, choice: backup.Choice | None, keep: _Kept,
               options: tuple[Path | None, str | None]) -> None:

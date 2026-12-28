@@ -980,6 +980,7 @@ def fail(monkeypatch, error):
     return calls
 
 
+NEW = '{"own": []}'  # what a new database has about backups
 MADE, FAILED = ("backup_made", "note"), ("backup_failed", "raised")
 
 
@@ -1651,7 +1652,7 @@ class OnNewCard(Backups):
     def card(self):
         if self.file == "empty":
             open(self.path, "wb").close()
-        elif self.file is not None:  # a new one, of a version that kept no list
+        elif self.file is not None:  # a new one; "{}": of a version that kept no list
             store = Store(self.prepared)
             store.set_state("backup", self.file)
             store.close()
@@ -1683,7 +1684,7 @@ class OnNewCard(Backups):
 
 
 async def test_a_new_database_keeps_its_hands_off_older_backups(tmp_path):
-    s = await OnNewCard(tmp_path, None, keep=1).start()  # made by open_store
+    s = await OnNewCard(tmp_path, NEW, keep=1).start()  # as made by open_store
     try:
         assert s.keeper._own == [] and s.store.latest_battery("battery") is None
         await s.weeks(3)
@@ -1703,7 +1704,7 @@ async def test_a_new_database_keeps_its_hands_off_older_backups(tmp_path):
 @pytest.mark.parametrize("newest_good", [True, False])
 async def test_a_longer_history_comes_back_without_its_old_mode(tmp_path, newest_good):
     """The list of its own backups cannot be read, nor can the options."""
-    s = await OnNewCard(tmp_path, None, keep=9).start()
+    s = await OnNewCard(tmp_path, NEW, keep=9).start()
     try:
         await s.weeks(1)
         s.svc.set_option("battery", "low_soc", 41)
@@ -1734,7 +1735,7 @@ async def test_a_longer_history_comes_back_without_its_old_mode(tmp_path, newest
 
 
 async def test_a_damaged_file_that_was_away_at_the_start_still_tells_its_own(tmp_path):
-    s = await OnNewCard(tmp_path, None, keep=9).start()
+    s = await OnNewCard(tmp_path, NEW, keep=9).start()
     try:
         await s.weeks(1)
         damage_live(s)
@@ -1817,6 +1818,60 @@ async def test_an_empty_file_is_replaced_by_the_backup(tmp_path):
     try:
         assert s.store._db.execute("SELECT COUNT(*) FROM battery").fetchone()[0] > 100
         assert s.keeper._own == [s.lost[1].name]
+    finally:
+        s.store.close()
+
+
+async def test_a_backup_finished_just_before_a_power_cut_is_its_own(tmp_path):
+    """Its name was not on the list yet, only when it was begun."""
+    s = await OnNewCard(tmp_path, NEW, keep=9).start()
+    try:
+        await s.weeks(2)
+        first, last = s.files()[-2:]
+        s.store.set_state("backup", json.dumps(
+            {"own": [first], "started": backup.taken_at(s.dir / last)}))
+        damage_live(s)
+        s.start_damaged()
+        assert REPAIRED in await s.round()
+        assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.dir / last)
+    finally:
+        s.store.close()
+
+
+@pytest.mark.parametrize("started", ["x", None, True, float("inf"), float("nan"), 1e300, [1]])
+def test_a_start_of_a_backup_that_makes_no_sense_names_none(started):
+    assert keeper_module._own_of({"own": ["a"], "started": started}) == ["a"]
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+async def test_options_of_the_newest_backup_that_cannot_be_read_at_once(
+        tmp_path, monkeypatch, failures):
+    """One error passes. More of them must not bring an older mode back."""
+    s = await OnNewCard(tmp_path, NEW, keep=9).start()
+    try:
+        await s.weeks(1)
+        s.svc.set_option("battery", "low_soc", 41)
+        await s.weeks(1)
+        newest = s.dir / s.files()[-1]
+        with open(s.path, "wb") as f:
+            f.write(b"not a database\n" * 200)
+        s.start_damaged()
+        left, real = [failures], backup.saved_state
+
+        def saved_state(path, key, stop):
+            if path == newest and left[0]:
+                left[0] -= 1
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(path, key, stop)
+
+        monkeypatch.setattr(backup, "saved_state", saved_state)
+        told = await s.round()
+        if failures == 2:
+            assert REPAIRED not in told and s.store.in_memory
+            assert "disk I/O error" in s.svc.database_error
+            told = await s.round()
+        assert REPAIRED in told
+        assert s.bat.mode.value == "travel" and s.bat.control.low_soc == 41
     finally:
         s.store.close()
 
