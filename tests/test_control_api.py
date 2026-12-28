@@ -892,6 +892,68 @@ async def test_history(rig):
     assert charger["points"][0]["battery_voltage"]["max"] == 13.2
 
 
+async def test_history_tells_what_is_not_summarised_yet(rig):
+    rig.store.add_battery("house", replace(bat(), ts=WALL0 - 60 * 86400))
+    rig.store.add_battery("house", replace(bat(), ts=WALL0 - 86400))
+    h = await rig.api.history("house", ["soc"], 90 * 24, 0, 90)
+    assert h["not_summarised"] == {"from": "2026-11-16T08:00:00Z", "to": "2026-12-15T08:00:00Z"}
+    assert (await rig.api.history("house", ["soc"], 720, 0, 90))["not_summarised"] is None
+
+
+async def test_first_reading(tmp_path):
+    rig = Rig(tmp_path)
+
+    def first():
+        return rig.api.status()["devices"]["house"]["first_reading"]
+
+    try:
+        assert first() is None
+        rig.store.add_battery("house", replace(bat(), ts=WALL0 - 1000))
+        rig.store.add_battery("house", replace(bat(), ts=WALL0 - 500))
+        rig.store.add_battery("second", replace(bat(), ts=WALL0 - 5000))
+        assert first() == "2027-01-15T07:43:20Z"
+        looked = []
+        rig.store._db.set_trace_callback(looked.append)
+        assert first() == "2027-01-15T07:43:20Z"
+        assert not [sql for sql in looked if "MIN(" in sql and "house" in sql]
+    finally:
+        rig.store.close()
+
+
+async def test_the_status_is_there_when_the_first_reading_cannot_be_read(rig, monkeypatch):
+    def fails(*_):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(rig.store, "first_reading", fails)
+    house = rig.api.status()["devices"]["house"]
+    assert house["first_reading"] is None and house["values"]["soc"] == 55
+
+
+@pytest.mark.parametrize("left", ["hourly", "old"])
+async def test_first_reading_with_summaries_only(tmp_path, left):
+    rig = Rig(tmp_path)
+    try:
+        hour = 1799996400 - 86400  # a whole one
+        if left == "hourly":
+            rig.store.add_hourly("house", [("a", hour + 7200, 1, 1, 1, 1), ("b", hour, 1, 1, 1, 1)],
+                                 hour + 10800, "fields")
+        else:  # by pruning, and not taken over yet
+            rig.store.add_battery("house", replace(bat(), ts=hour + 60))
+            rig.store.prune(hour + 100 * 86400)
+        assert rig.store.first_reading("battery", "house") == hour
+        assert rig.api.status()["devices"]["house"]["first_reading"] == "2027-01-14T07:00:00Z"
+    finally:
+        rig.store.close()
+
+
+async def test_first_reading_is_of_the_present_database(rig, tmp_path):
+    rig.api.status()
+    other = Store(str(tmp_path / "other.db"))
+    other.add_battery("house", replace(bat(), ts=WALL0 - 86400))
+    rig.store.attach(other)
+    assert rig.api.status()["devices"]["house"]["first_reading"] == "2027-01-14T08:00:00Z"
+
+
 async def test_history_of_an_unknown_field_lists_the_fields_of_the_device(rig):
     with pytest.raises(ApiError, match="unknown battery field 'pv_voltage'.*soc.*cell_1_state"):
         await rig.api.history("house", ["soc", "pv_voltage"], 1, 0, 1)

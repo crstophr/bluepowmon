@@ -1,7 +1,7 @@
 // The history behind a chart: loads it for several devices and puts it on one time axis.
 import { useEffect, useRef, useState } from "../vendor/htm-preact.module.js";
 import { events, history, moment, serviceNow, since } from "./api.js";
-import { inShownUnit, shownUnit } from "./format.js";
+import { fullTime, inShownUnit, shownUnit } from "./format.js";
 
 export const RANGES = [
   { id: "1h", title: "1 h", hours: 1 }, { id: "6h", title: "6 h", hours: 6 },
@@ -11,6 +11,7 @@ const MAX_HOURS = 87840; // the limit of the service
 const MAX_EVENTS = 500; // likewise
 const MAX_MARKS = 100;
 const RELOAD_MS = 60000; // or a bucket, if that is longer: sooner there is nothing to see
+const RETRY_MS = 900000; // at most; each failure in a row doubles the wait
 const HOUR_S = 3600;
 const MIN_BUCKET_S = 5; // the times of the answer are whole seconds
 
@@ -23,21 +24,23 @@ export function zoomWindow(from, to, now) {
 
 /**
  * Loads the history of `series` ([{id, device, field}]) and keeps it up to date while
- * the time shown ends now. `width()` is the chart's in px. What was found last stays
+ * the time shown ends now. `status` says since when there are readings. `width()` is the
+ * chart's in px. What was found last stays
  * until there is something newer:
  *   {found, loading, error, retry}, found: null or the result of load()
  */
-export function useHistory({ series, range, zoom, width }) {
+export function useHistory({ series, range, zoom, status, width }) {
   const [state, setState] = useState({ found: null, loading: false, error: null });
   const again = useRef(() => {});
-  const wanted = JSON.stringify([series.map((s) => s.id), range.id, zoom]);
+  const firsts = series.map((s) => status.devices[s.device]?.first_reading).filter(Boolean);
+  const wanted = JSON.stringify([series.map((s) => s.id), range.id, zoom, firsts]);
   useEffect(() => {
     if (!series.length) {
       setState({ found: null, loading: false, error: null });
       return undefined;
     }
     const abort = new AbortController();
-    let timer, busy = false, tried = null, wait = RELOAD_MS;
+    let timer, busy = false, tried = null, wait = RELOAD_MS, failures = 0;
     const visible = () => document.visibilityState === "visible";
     async function run() {
       if (busy) return;
@@ -46,12 +49,14 @@ export function useHistory({ series, range, zoom, width }) {
       setState((s) => ({ ...s, loading: true }));
       let change;
       try {
-        const found = await load({ series, range, zoom, points: width() }, abort.signal);
+        const found = await load({ series, range, zoom, firsts, points: width() }, abort.signal);
         change = { found, error: null };
         wait = Math.max(RELOAD_MS, found.bucket * 1000);
+        failures = 0;
       } catch (error) {
         change = { error: error.message };
-        wait = RELOAD_MS;
+        wait = Math.min(RELOAD_MS * 2 ** failures, RETRY_MS);
+        failures += 1;
       }
       if (abort.signal.aborted) return;
       busy = false;
@@ -62,7 +67,10 @@ export function useHistory({ series, range, zoom, width }) {
     const shown = () => {
       if (!zoom && visible() && tried && since(tried) >= wait) run();
     };
-    again.current = run;
+    again.current = () => {
+      failures = 0;
+      run();
+    };
     document.addEventListener("visibilitychange", shown);
     run();
     return () => {
@@ -72,24 +80,6 @@ export function useHistory({ series, range, zoom, width }) {
     };
   }, [wanted]);
   return { ...state, retry: () => again.current() };
-}
-
-const beginnings = new Map(); // of the readings, by device, in seconds
-
-/** Since when there are readings of a device, or null. Nothing says so directly, and
- *  asking for all time at once would put weeks into one point. So look at all time
- *  first, then into the first point found. */
-async function beginning(device, key, now, signal) {
-  if (beginnings.has(device)) return beginnings.get(device);
-  let from = now - MAX_HOURS * HOUR_S, to = now;
-  for (let i = 0; i < 2; i += 1) {
-    const found = await ask(device, [key], from, to, 500, now, signal);
-    if (!found.points.length) return i ? from : null;
-    from = seconds(found.points[0].time);
-    to = Math.min(now, from + found.bucket_s);
-  }
-  beginnings.set(device, from);
-  return from;
 }
 
 const seconds = (time) => Date.parse(time) / 1000;
@@ -106,18 +96,16 @@ function ask(device, keys, from, to, points, now, signal) {
  *            where only other series have a point
  *   begins   [{device, time, some}]: no readings from before that time, or not of all fields
  *   marks    [{time, device, tier, message}], oldest first
- *   notes    what to say about the marks
+ *   notes    what to say about the marks and what is missing
  */
-async function load({ series, range, zoom, points }, signal) {
+async function load({ series, range, zoom, firsts, points }, signal) {
   const devices = grouped(series);
   const present = serviceNow();
   const to = zoom?.to ?? present;
   let from = zoom?.from ?? to - range.hours * HOUR_S;
   if (!zoom && range.id === "all") {
-    const found = await Promise.all([...devices].map(([device, [first]]) => (
-      beginning(device, first.field.key, present, signal))));
     // half an hour at least, for a service that has only just begun
-    from = Math.min(to - HOUR_S / 2, ...found.filter((time) => time !== null));
+    from = Math.max(from, Math.min(to - HOUR_S / 2, ...firsts.map(seconds)));
   }
   const count = Math.round(Math.max(10, Math.min(
     Math.max(100, Math.min(500, points)), (to - from) / MIN_BUCKET_S)));
@@ -126,6 +114,12 @@ async function load({ series, range, zoom, points }, signal) {
       ask(device, wanted.map((s) => s.field.key), from, to, count, present, signal)))),
     alerts([...devices.keys()], from, to, present, signal)]);
   const merged = merge(answers, devices);
+  for (const { device, not_summarised: left } of answers) {
+    if (left) {
+      past.notes.push(`${device}: ${fullTime(seconds(left.from))} to ${
+        fullTime(seconds(left.to))} is still being prepared and not shown yet.`);
+    }
+  }
   return {
     // all time begins where the data does
     from: !zoom && range.id === "all" ? merged.times[0] ?? from : from,

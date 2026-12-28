@@ -506,6 +506,17 @@ class Store:
         return self._db.execute(f"SELECT MIN(ts) FROM {table} WHERE device = ? AND ts >= ?",
                                 (device, ts)).fetchone()[0]
 
+    def first_reading(self, table: str, device: str) -> float | None:
+        """When the data of a device begins: the time of its oldest reading or summary. Some
+        steps in the indexes for each field."""
+        found = [self._db.execute(f"SELECT MIN(ts) FROM {table} WHERE device = ?", (device,)),
+                 # not all of these need be taken over yet
+                 self._db.execute(f"SELECT MIN(hour) FROM {table}_hourly WHERE device = ?",
+                                  (device,)),
+                 *(self._db.execute("SELECT MIN(hour) FROM hourly WHERE device = ? AND field = ?",
+                                    (device, field)) for field in self.hourly_fields(device))]
+        return min((ts for row in found for ts in row.fetchone() if ts is not None), default=None)
+
     def has_old_summaries(self, table: str, device: str, start: int, end: int) -> bool:
         """Whether pruning has left any of the hours start <= hour < end."""
         return self._db.execute(

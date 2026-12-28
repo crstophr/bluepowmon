@@ -342,6 +342,8 @@ class ControlApi:
         self._written_at: dict[str, float] = {}  # by device: monotonic time of the last write
         # by device: the last read on request, with its monotonic and wall time
         self._live: dict[str, tuple[float, float, dict[int, bytes], Any]] = {}
+        # by device: when its data begins, and the generation of the store that says so
+        self._first_reading: dict[str, tuple[float, int]] = {}
         self._history_turn = asyncio.Lock()
         self._history_asked = 0  # queries that run or wait
         self._config_secrets = _config_secrets(service.file_config)
@@ -484,7 +486,8 @@ class ControlApi:
         about the service itself. ``database`` is None, or what it means for the options
         that the database cannot be opened. ``summaries_failing`` of a device is None, or
         since when and why its hourly summaries cannot be made: until that works none of its
-        readings is removed, whatever ``keep_days`` says."""
+        readings is removed, whatever ``keep_days`` says. ``first_reading`` of a device is
+        when its history begins, or None."""
         with self._errors():
             return self._clean({
                 "time": _iso(self._wall()), "run_id": self._run_id,
@@ -529,6 +532,7 @@ class ControlApi:
             "values": values, "estimate": found, "stale": stale,
             "age_s": None if age is None else round(age, 1),
             "last_poll_ok": state["last_poll_ok"], "allow_writes": state["allow_writes"],
+            "first_reading": _iso(self._begins(m)),
             "alerts": state["alerts"], "summaries_failing": failing and {
                 "since": _iso(failing["since"]), "error": failing["error"]}}
         if isinstance(m, ChargerMonitor):
@@ -541,6 +545,21 @@ class ControlApi:
             out |= {"mode": state["mode"], "charging": state["charging"], "decision": decision,
                     "cold_limits": None if limits is None else asdict(limits)}
         return out
+
+    def _begins(self, m: DeviceMonitor) -> float | None:
+        """Looked up once for each database: later there are only newer readings."""
+        generation = self._store.generation
+        found = self._first_reading.get(m.name)
+        if found is None or found[1] != generation:
+            try:
+                first = self._store.first_reading(m.kind, m.name)
+            except sqlite3.Error:  # the status must be there above all when something is wrong
+                log.debug("first reading of %s not found", m.name, exc_info=True)
+                return None
+            if first is None:
+                return None
+            found = self._first_reading[m.name] = first, generation
+        return found[0]
 
     async def refresh(self, device: str) -> dict:
         """Poll a device now, then the status. A young reading is good enough, unless
@@ -588,9 +607,12 @@ class ControlApi:
                 {k: {stat: v if v is None else round(v, 3) for stat, v in entry.items()}
                  if isinstance(entry, dict) else entry for k, entry in point.items()}
                 for point in map(_with_time, found["points"])]
+            skipped = found["not_summarised"]
             return self._clean({**found, "start": _iso(found["start"]),
                                 "end": _iso(found["end"]), "points": points,
-                                "truncated_before": _iso(found["truncated_before"])})
+                                "truncated_before": _iso(found["truncated_before"]),
+                                "not_summarised": skipped and {
+                                    k: _iso(ts) for k, ts in skipped.items()}})
 
     async def _query_history(self, *query: Any) -> dict[str, Any]:
         """In a thread, and one at a time: the alerts need the same few threads to look

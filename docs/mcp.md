@@ -87,13 +87,27 @@ You do not need to know these to use the server.
 |---|---|
 | `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed. An alert that [keeps coming back](../README.md#configuration) stays active until it has been away for 6 hours; its message says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Also alerts about the service itself, and whether the database can be used |
 | `refresh` | Reads one device now, then returns the status. Can take a minute or more. A reading less than 10 s old is not repeated |
-| `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. After `keep_days` only some values are left, one point an hour |
+| `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. See [Resolution of the history](#resolution-of-the-history) |
 | `get_events` | Past alerts and notes. They are kept for `keep_days`. The returns of an alert that keeps coming back are not in it, except those of an urgent one that were sent |
 | `get_device_settings` | The settings of one device, from the last daily copy or read now. What was read less than 10 s ago is not read again |
 | `get_options` | The options of the service, their values, and where each value comes from |
 | `propose_change` | Step 1 of a change |
 | `apply_change` | Step 2 of a change |
 | `get_changes` | The change log |
+
+## Resolution of the history
+
+`get_history` divides the range into `max_points` points of the same length (200 if not given, 500 at most); `bucket_s` in the answer is that length in seconds. Points without data are left out.
+
+| A point covers | Made from |
+|---|---|
+| Less than an hour, for example 24 hours or 7 days with 200 points | Every reading |
+| An hour or more, for example 30 days or a year with 200 points | The [hourly summaries](../README.md#what-is-recorded), and the readings of the hours that are not summarised yet, so the newest are there. An hour counts as a whole for the point in which it begins |
+| Any length, from before the oldest reading that is left (`keep_days`) | The hourly summaries, so there is at most one point an hour |
+
+The lowest and highest are those of the readings in both cases. Summaries made by a version that did not keep them of every value lack most values, and some averages are null. `n` is the number of readings, about.
+
+If more than 31 days of the range have no summaries yet, for example in the hours after an update, only the last 31 days of the range are read from the readings. Older data of which only the summaries of `keep_days` are left appears a few minutes after the update. `not_summarised` then says which time is left out (`from`, `to`); otherwise it is null.
 
 ## Device settings
 
@@ -201,7 +215,7 @@ If the saved options cannot be read when the service starts, the config file app
 
 If the database cannot be opened at all, the config file applies too, and you get the urgent alert `database_unavailable`. `get_status` then says so under `database`. You can still change options: the change is kept in memory and in a small file beside the database, so a restart does not lose it. If that file cannot be written either, the proposal says so, and you get the warning `state_not_kept`. When the database is back, the saved options apply again without a restart, except those changed meanwhile, which are saved. See [What is recorded](../README.md#what-is-recorded).
 
-In `get_status`, `summaries_failing` of a device is null, or tells since when (`since`) and why (`error`) its hourly summaries cannot be made. Until they can, its old readings are kept, whatever `keep_days` says.
+In `get_status`, `first_reading` of a device is the time at which its history begins, or null. `summaries_failing` is null, or tells since when (`since`) and why (`error`) its hourly summaries cannot be made. Until they can, its old readings are kept, whatever `keep_days` says.
 
 `get_status` also has `backup`: when the last good backup of the database was made, and, if the last try failed, when and why. `restored` is null, or tells of the last time that the database was replaced: when (`at`), the time of the backup that took its place (`backup`, null for an empty database), where the old file is (`kept`), and whether the saved mode and options come from that backup (`saved_options`). `backup` is null if backups are off and nothing was replaced. While a damaged database is being replaced, `database` says so; see [What is recorded](../README.md#what-is-recorded).
 

@@ -26,7 +26,11 @@ An alert that [keeps coming back](../README.md#configuration) stays among the ac
 
 The page asks for the latest state every 5 seconds while it is visible. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
-Where older readings have been reduced to hourly summaries (`keep_days`), some values are missing before that time and the chart says so. A long time range can take a while to load on a Pi.
+A chart of about three weeks or more (on a phone: about two) is drawn from the [hourly summaries](../README.md#what-is-recorded), apart from the newest hours; a shorter one from the readings. Before the oldest reading that is left (`keep_days`) there are only summaries, so a short range there has one point an hour. Summaries from before the version that keeps them of every value lack most values, so some lines begin later than others.
+
+After an update from a version without these summaries they are made in the background, which can take hours. Until a time is summarised, a long chart leaves it out, except for its last 31 days, and a note below the chart says from when to when.
+
+If a chart cannot be loaded, the page tries again after 1, 2, 4, 8 and then every 15 minutes, or at once with "Try again".
 
 ## Changing something
 
@@ -103,7 +107,7 @@ Then open `http://127.0.0.1:8765/`. The demo has two made-up batteries (`house`,
 
 So far the page has been tried only against made-up devices on a PC. Still to be checked:
 
-- the Pi itself: how long an "All" chart takes (`scripts/time_history.py`) and what the status read costs
+- the Pi itself: how long an "All" chart takes (`scripts/time_history.py`; on a PC a year of one value of one battery takes about 10 ms) and what the status read costs
 - a real phone, including touch and pinch zoom
 - Safari and Firefox
 - keyboard and screen reader use

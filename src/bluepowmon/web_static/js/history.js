@@ -16,21 +16,21 @@ const idOf = (device, key) => `${encodeURIComponent(device)}:${key}`;
 
 /** The hash is #/history/<range>/<device>:<key>/..., and the range can be
  *  <range>~<from>~<to> in seconds while a part of it is shown. */
-export function History({ catalogue, path: [time, ...ids] }) {
+export function History({ catalogue, status, path: [time, ...ids] }) {
   const { devices } = catalogue;
   const write = (chosen, when) => replaceHash(`#/${["history", when, ...chosen].join("/")}`);
-  return html`<${Charts} devices=${devices} time=${time} write=${write}
+  return html`<${Charts} devices=${devices} status=${status} time=${time} write=${write}
     ids=${time === undefined ? firstChoice(devices) : ids.map(canonical)} />`;
 }
 
 /** The hash goes on with <key>,<key>.../<range>, the range as above. */
-export function DeviceCharts({ device, path: [keys, time] }) {
+export function DeviceCharts({ device, status, path: [keys, time] }) {
   const chosen = keys === undefined
     ? device.fields.filter((f) => f.overview).map((f) => f.key)
     : decoded(keys).split(",").filter(Boolean);
   const write = (ids, when) => replaceHash(
     `${deviceLink(device.name, "charts")}/${ids.map((id) => id.split(":")[1]).join(",")}/${when}`);
-  return html`<${Charts} devices=${[device]} time=${time} write=${write}
+  return html`<${Charts} devices=${[device]} status=${status} time=${time} write=${write}
     ids=${chosen.map((key) => idOf(device.name, key))} />`;
 }
 
@@ -63,7 +63,7 @@ const writeTime = (range, zoom) => [range.id, ...(zoom ? [zoom.from, zoom.to] : 
 
 /** `write(ids, time)` puts a choice into the hash, from where it comes back as `ids`
  *  and `time`. */
-function Charts({ devices, ids, time, write }) {
+function Charts({ devices, status, ids, time, write }) {
   const box = useRef(null);
   const [refused, setRefused] = useState(null);
   const known = useMemo(() => new Map(devices.flatMap((d) => d.fields.map(
@@ -75,7 +75,7 @@ function Charts({ devices, ids, time, write }) {
   const series = useMemo(() => chosen.map((id) => ({ ...known.get(id), slot: slots.get(id) })),
     [known, chosen.join("/")]);
   const { range, zoom } = readTime(time);
-  const history = useHistory({ series, range, zoom, width: () => box.current.clientWidth });
+  const history = useHistory({ series, range, zoom, status, width: () => box.current.clientWidth });
 
   const change = (next, when = writeTime(range, zoom)) => {
     setRefused(null);
