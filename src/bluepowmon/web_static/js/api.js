@@ -180,6 +180,7 @@ export function connect(changed) {
     const turn = ++asked, askedAt = moment();
     try {
       apply(turn, askedAt, await request("/api/status", { timeout: POLL_TIMEOUT_MS }));
+      failures = 0;
     } catch { /* the poll brings it, or says what is wrong */ }
   }
 
