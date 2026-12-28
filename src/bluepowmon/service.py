@@ -167,6 +167,9 @@ class Service:
         self.saved_options_due = (
             database_error is not None
             and (bool(changed) or store.get_state(OPTIONS_KEY) is None))
+        # monotonic; see database_away_s and options_unread_s
+        self._database_left_at = None if database_error is None else mono()
+        self._options_unread_at: float | None = None
         # kept by the Keeper: "last_good", "last_failed" (times) and "error"; None: no
         # backups. "restored": see Keeper
         self.backup: dict[str, Any] | None = None
@@ -272,12 +275,31 @@ class Service:
         self._options_unread = False
         for _ in range(2):
             try:
-                return self._read_options()
+                found = self._read_options()
             except Exception as exc:
                 error = exc
+            else:
+                self._options_unread_at = None
+                return found
         log.warning("saved options could not be read, the config file applies: %r", error)
-        self._options_unread = True
+        self._note_unread()
         return {}
+
+    def _note_unread(self) -> None:
+        self._options_unread = True
+        if self._options_unread_at is None:
+            self._options_unread_at = self._mono()
+
+    @property
+    def options_unread_s(self) -> float | None:
+        """For how long the options in force may not be the saved ones, because those could
+        not be read, or None. A change saves them with it, but they are only in force after
+        the next start. Without a database it is None too: that is told by itself."""
+        waiting = any(self._unused_options.get(t) for t in (SERVICE, *self.devices))
+        if (self.database_error is not None or self._options_unread_at is None
+                or not (self._options_unread or waiting)):
+            return None
+        return self._mono() - self._options_unread_at
 
     def _post_options_unread(self) -> None:
         self.post(AlertEvent(
@@ -442,6 +464,13 @@ class Service:
                 "and saved when the database is back")
 
     @property
+    def database_away_s(self) -> float | None:
+        """For how long the database cannot be used; None if it can."""
+        if self.database_error is None or self._database_left_at is None:
+            return None
+        return self._mono() - self._database_left_at
+
+    @property
     def database_alert(self) -> bool:
         return any(a["key"] == DATABASE_KEY for a in self.alerts.active())
 
@@ -459,7 +488,7 @@ class Service:
     def database_left(self, error: str) -> None:
         """The store has one in memory now, because the file is damaged (call this within
         quiet(), right after Store.attach). Raises no alert: it may be replaced soon."""
-        self.database_error = error
+        self.database_error, self._database_left_at = error, self._mono()
         # an own copy of the saved ones would overwrite them
         self.saved_options_due = self.saved_options_due or self._options_unread
         self._dispatcher.forget_queue()
@@ -653,7 +682,7 @@ class Service:
             self._apply_saved_options(saved)
         except Exception:
             log.exception("the saved options could not be applied")
-            self._options_unread = True  # so that _save_options keeps them
+            self._note_unread()  # so that _save_options keeps them
 
     def _apply_saved_options(self, saved: dict[str, Any]) -> None:
         for target in (SERVICE, *self.devices):

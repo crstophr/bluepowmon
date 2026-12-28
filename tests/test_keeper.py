@@ -692,6 +692,37 @@ async def test_a_conversion_that_the_disk_breaks_off_is_tried_three_times(system
     assert "disk I/O error" in note and "3 times" in note and "after a restart" in note
 
 
+async def test_a_repair_is_a_fault_of_the_service_from_its_beginning(broken, monkeypatch):
+    s = await broken()
+    notice(s)
+    api = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall, mono=s.clock.mono)
+    real, begun, go = backup.restore, threading.Event(), threading.Event()
+
+    def slow(*args, **kwargs):
+        begun.set()
+        assert go.wait(20)
+        return real(*args, **kwargs)
+
+    def faults():
+        return [(f["key"], f["tier"]) for f in api.status()["service"]["faults"]
+                if f["key"].startswith("database")]
+
+    monkeypatch.setattr(backup, "restore", slow)
+    repair = asyncio.create_task(s.keeper.round())
+    try:
+        async with asyncio.timeout(20):
+            while not begun.is_set():
+                await asyncio.sleep(0.001)
+        assert s.svc.alerts.active() == []
+        assert faults() == [("database_replacing", "urgent")]
+    finally:
+        go.set()
+    await repair
+    assert faults() == [("database_repaired", "warning")]
+    s.passes(7 * DAY_S + 60)
+    assert faults() == []
+
+
 async def test_a_repair_that_takes_more_than_an_hour_is_told_once(broken, monkeypatch):
     s = await broken()
     notice(s)

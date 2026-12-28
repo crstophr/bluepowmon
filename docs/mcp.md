@@ -211,7 +211,7 @@ This decides which `mode` applies:
 
 If the mode is not known, the service charges as in travel mode.
 
-If the saved options cannot be read when the service starts, the config file applies and you get a warning (`options_unread`). They are not lost. The first option you change after that is saved together with them, and they apply again after the next restart. If they still cannot be read at that moment, the change is refused.
+If the saved options cannot be read when the service starts, the config file applies and you get a warning (`options_unread`), which is also a [fault of the service](#faults-of-the-service). They are not lost. The first option you change after that is saved together with them, and they apply again after the next restart. If they still cannot be read at that moment, the change is refused.
 
 If the database cannot be opened at all, the config file applies too, and you get the urgent alert `database_unavailable`. `get_status` then says so under `database`. You can still change options: the change is kept in memory and in a small file beside the database, so a restart does not lose it. If that file cannot be written either, the proposal says so, and you get the warning `state_not_kept`: the change may not survive a restart. If the next start cannot read the file, you get the warning `kept_options_unread`, and the options are those saved before; it ends when the mode of each battery is set, which then also works for the mode in force. When the database is back, the saved options apply again without a restart, except those changed meanwhile, which are saved. See [What is recorded](../README.md#what-is-recorded).
 
@@ -239,6 +239,10 @@ If you edit the config file so that an override no longer fits, the service igno
 | `alerts_dropped` | In the last 24 hours the server for alerts refused one for good, for example because the token is wrong |
 | `dead_man` | No dead-man ping has got through for more than three intervals (`deadman_interval_s`, rounded up to a multiple of `poll.interval_s`, because the service looks only that often whether one is due) |
 | `clock` | The clock of the Pi has not been trusted for more than 10 minutes. After a start or a jump this normally takes 5 |
+| `summaries_failing` | The hourly summaries of the devices named cannot be made. Why is in `summaries_failing` of the device. Until that works its old readings are not removed, whatever `keep_days` says |
+| `database_replacing` | The database is damaged and is being replaced, so what is recorded is only in memory. If that fails or takes more than an hour, the alert `database_unavailable` takes the place of this |
+| `database_repaired` | In the last 7 days the database was replaced by a backup, also by `bluepowmon restore`, or by an empty one. Readings may be missing |
+| `options_unread` | The saved options could not be read, so the mode and options in force may not be the saved ones. It ends when they have been read, when each saved option that is not in force has been set, or after a restart that can read them |
 | `status_incomplete` | A part of the status could not be made. The message names it, and it is null or empty below |
 
 The other fields of `service`:
@@ -253,7 +257,7 @@ The other fields of `service`:
 | `dead_man.working` | False if the last ping failed or there has been none for too long. Null if none is configured or none has been sent yet |
 | `database.in_memory` | True while the database cannot be used and what is recorded is only in memory. `database` beside the devices then says what that means |
 | `database.last_backup` | The last try to make a backup: `time`, whether it was `good`, and in `detail` why not. Null if there is none or backups are off. From the same source as `backup` |
-| `database.repaired` | When the database was last replaced because it was damaged, or null. The same as `backup.restored.at` |
+| `database.repaired` | When the database was last replaced, or null. The same as `backup.restored.at` |
 | `bluetooth.silent_s` | Seconds since any device last answered, or since the start. The same as in `bluetooth` beside the devices; `service.bluetooth` is null too where there is no adapter to look after |
 | `bluetooth.last_step` | The last step taken to get Bluetooth going again since the service started, or null |
 | `clock_trusted` | Whether the clock of the Pi can be trusted at present |

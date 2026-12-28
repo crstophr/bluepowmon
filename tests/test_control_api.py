@@ -2056,6 +2056,121 @@ async def test_a_clock_that_is_not_set_is_a_fault(rig):
     assert "clock" not in faults(rig) and service_of(rig)["clock_trusted"] is True
 
 
+async def test_summaries_that_cannot_be_made_are_a_fault(rig):
+    pass_time(rig, 300)
+    rig.svc.summaries_failing["house"] = {"since": WALL0 + 60, "error": f"disk {LEAK}"}
+    found = fault(rig, "summaries_failing")
+    assert found == {
+        "key": "summaries_failing", "tier": "warning", "since": "2027-01-15T08:01:00Z",
+        "message": "The hourly summaries of house cannot be made. Until that works, its old "
+                   "readings are not being removed"}
+    rig.svc.summaries_failing["dcdc"] = {"since": WALL0, "error": "x"}
+    found = fault(rig, "summaries_failing")  # still one
+    assert "of house, dcdc cannot" in found["message"] and "their old" in found["message"]
+    assert found["since"] == "2027-01-15T08:00:00Z"
+    rig.svc.summaries_failing.clear()
+    assert "summaries_failing" not in faults(rig)
+
+
+async def test_a_database_that_is_being_replaced_is_a_fault_until_an_alert_says_so(rig):
+    pass_time(rig, 300)
+    rig.svc.database_left("it is damaged and is being replaced")
+    rig.clock.advance(60)
+    found = fault(rig, "database_replacing")
+    assert found == {
+        "key": "database_replacing", "tier": "urgent", "since": "2027-01-15T08:05:00Z",
+        "message": "History is not being saved: the database cannot be used (it is damaged and "
+                   "is being replaced). What is recorded meanwhile is only in memory, so a "
+                   "power cut would lose it"}
+    rig.svc.saved_options_due = True
+    assert fault(rig, "database_replacing")["message"].endswith(
+        ". The mode and the other options are those of the config file, except those changed "
+        "since")
+    rig.svc.database_unavailable("it could not be replaced")
+    assert faults(rig) == ["database_unavailable"]
+    rig.svc.saved_options_due = False
+    rig.svc.database_returned()
+    assert faults(rig) == []
+
+
+async def test_a_replaced_database_is_a_fault_for_a_week(rig):
+    pass_time(rig, 300)
+    restored = {"at": WALL0 + 60, "backup": WALL0 - 86400, "kept": "x", "options": False}
+    rig.svc.backup = {"last_good": None, "last_failed": None, "error": None,
+                      "restored": restored}
+    found = fault(rig, "database_repaired")
+    assert found == {
+        "key": "database_repaired", "tier": "warning", "since": "2027-01-15T08:01:00Z",
+        "message": "The database was replaced by the backup of 2027-01-14 08:00 UTC, so "
+                   "readings since then may be missing"}
+    assert found["since"] == service_of(rig)["database"]["repaired"]
+    restored["options"] = True
+    assert fault(rig, "database_repaired")["message"].endswith(
+        "may be missing. The saved mode and options were those of that backup")
+    restored |= {"backup": None, "options": False}
+    assert fault(rig, "database_repaired")["message"] == (
+        "The database was damaged and there was no good backup, so the history starts again "
+        "and earlier readings are missing")
+    rig.clock.advance(7 * 86400 - 300)
+    assert "database_repaired" in faults(rig)
+    rig.clock.advance(120)
+    assert "database_repaired" not in faults(rig)
+    restored["at"] = rig.clock.wall() + 30 * 86400  # by a clock that was wrong
+    assert "database_repaired" not in faults(rig)
+
+
+async def test_saved_options_that_are_not_in_force_are_a_fault(rig, monkeypatch):
+    rig.store.set_state("options", json.dumps({"house": {"mode": "travel"}, "gone": {"a": 1}}))
+    broken, real = [True], rig.store.get_state
+
+    def get_state(key):
+        if broken[0] and key == "options":
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(key)
+
+    monkeypatch.setattr(rig.store, "get_state", get_state)
+    rig.build()
+    pass_time(rig, 300)
+    expected = {
+        "key": "options_unread", "tier": "warning", "since": "2027-01-15T08:00:00Z",
+        "message": "The saved options could not be read when they were needed. The mode and "
+                   "other options in force may not be the saved ones: check them. A restart of the "
+                   "service reads the saved ones again"}
+    assert fault(rig, "options_unread") == expected
+    broken[0] = False
+    rig.svc.set_option("house", "low_soc", 31)
+    # saved together with it, but in force only after a restart
+    assert rig.svc.devices["house"].mode.value == "storage"
+    assert fault(rig, "options_unread") == expected
+    rig.svc.set_option("house", "mode", "storage")
+    assert faults(rig) == []
+    rig.build()
+    assert faults(rig) == []
+
+
+async def test_options_read_later_end_the_fault(rig, monkeypatch):
+    pass_time(rig, 300)
+    rig.store.set_state("options", json.dumps({"house": {"mode": "travel"}}))
+    rig.svc.saved_options_due = True
+    rig.svc.database_left("gone")
+    real = rig.store.get_state
+    with monkeypatch.context() as patch:
+        def broken(key):
+            if key == "options":
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(key)
+
+        patch.setattr(rig.store, "get_state", broken)
+        rig.svc._use_saved_options()
+        assert faults(rig) == ["database_replacing"]  # which says it
+        rig.svc.database_error = None
+        rig.clock.advance(600)
+        rig.svc.retry_saved_options()
+        assert fault(rig, "options_unread")["since"] == "2027-01-15T08:05:00Z"
+    rig.svc.retry_saved_options()
+    assert faults(rig) == [] and rig.svc.devices["house"].mode.value == "travel"
+
+
 async def test_the_order_of_the_faults(rig):
     with_server(rig, status=403)
     pass_time(rig, 300)
@@ -2121,12 +2236,17 @@ def broken_parts(rig):
         "bluetooth": (rig.api, "_bluetooth_status"), "delivery": (rig.svc.delivery, "waiting"),
         "dead_man": (rig.svc, "dead_man"), "database": (Service, "in_memory"),
         "clock_trusted": (Service, "clock_trusted"), "clock": (Service, "clock_untrusted_s"),
-        "internal_error": (rig.svc, "failing"), "alerts_dropped": (rig.svc, "last_drop")}
+        "internal_error": (rig.svc, "failing"), "alerts_dropped": (rig.svc, "last_drop"),
+        "summaries_failing": (rig.svc.summaries_failing, "values"),
+        "database_replacing": (Service, "database_away_s"),
+        "options_unread": (Service, "options_unread_s"),
+        "database_repaired": (rig.api, "_backup_status")}
 
 
 @pytest.mark.parametrize("name", [
     "alerts", "backup", "bluetooth", "delivery", "dead_man", "database", "clock_trusted",
-    "clock", "internal_error", "alerts_dropped"])
+    "clock", "internal_error", "alerts_dropped", "summaries_failing", "database_replacing",
+    "options_unread", "database_repaired"])
 async def test_a_broken_part_is_logged_once(rig, monkeypatch, caplog, name):
     def broken(*args):
         raise RuntimeError("boom")
@@ -2137,6 +2257,13 @@ async def test_a_broken_part_is_logged_once(rig, monkeypatch, caplog, name):
         caplog.clear()
         return found
 
+    class Failing(dict):
+        """With a method that can be replaced."""
+
+    rig.svc.summaries_failing = Failing(gone={"since": WALL0, "error": "x"})
+    if name == "database_repaired":  # it can be read, but makes no sense
+        def broken(*args):  # noqa: F811
+            return {"restored": {"at": "?", "backup": None, "saved_options": False}}
     owner, what = broken_parts(rig)[name]
     for _ in range(2):  # and again when it breaks again
         with monkeypatch.context() as patch:

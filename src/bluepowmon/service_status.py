@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from bluepowmon.alerts import Tier
 from bluepowmon.recovery import duration
+from bluepowmon.service import DATABASE_KEY
 
 if TYPE_CHECKING:
     from bluepowmon.service import Service
@@ -21,6 +22,7 @@ log = logging.getLogger(__name__)
 ALERTS_WAIT_S = 600  # an alert that has waited longer is a fault
 DROPPED_S = 86400  # for so long, one that the server refused for good is a fault
 CLOCK_S = 600  # after a start or a jump it takes 5 minutes to trust the clock (clock.py)
+REPAIRED_S = 7 * 86400  # for so long, a database that was replaced is a fault
 
 T = TypeVar("T")
 
@@ -145,6 +147,54 @@ def service_status(
         return _fault("clock", Tier.WARNING,  # since when: that clock would have to say
                       "The clock of the Pi is not set; times and calibration are affected", None)
 
+    def summaries() -> dict[str, Any] | None:
+        failing = service.summaries_failing
+        if not failing:
+            return None
+        return _fault(  # why is in the status of the device
+            "summaries_failing", Tier.WARNING,
+            f"The hourly summaries of {', '.join(failing)} cannot be made. Until that works, "
+            f"{'their' if len(failing) > 1 else 'its'} old readings are not being removed",
+            iso(min(f["since"] for f in failing.values())))
+
+    def replacing() -> dict[str, Any] | None:
+        away = service.database_away_s
+        if away is None or any(a["key"] == DATABASE_KEY for a in alerts):
+            return None
+        options = (". The mode and the other options are those of the config file, except those "
+                   "changed since") if service.saved_options_due else ""
+        return _fault(
+            "database_replacing", Tier.URGENT,
+            f"History is not being saved: the database cannot be used ({service.database_error}"
+            f"). What is recorded meanwhile is only in memory, so a power cut would lose it"
+            f"{options}", ago(away))
+
+    def repaired() -> dict[str, Any] | None:
+        restored = (backup or {}).get("restored")
+        if not restored:
+            return None
+        at, source = datetime.fromisoformat(restored["at"]).timestamp(), restored["backup"]
+        if abs(service.now() - at) >= REPAIRED_S:  # abs: the clock may have been wrong then
+            return None
+        options = (". The saved mode and options were those of that backup"
+                   if restored["saved_options"] else "")
+        return _fault(
+            "database_repaired", Tier.WARNING,
+            "The database was damaged and there was no good backup, so the history starts again "
+            "and earlier readings are missing" if source is None else
+            f"The database was replaced by the backup of {source[:10]} {source[11:16]} UTC, so "
+            f"readings since then may be missing{options}", restored["at"])
+
+    def options_unread() -> dict[str, Any] | None:
+        unread = service.options_unread_s
+        if unread is None:
+            return None
+        return _fault(
+            "options_unread", Tier.WARNING,
+            "The saved options could not be read when they were needed. The mode and other "
+            "options in force may not be the saved ones: check them. A restart of the service "
+            "reads the saved ones again", ago(unread))
+
     out: dict[str, Any] = {
         "delivery": parts.get("delivery", delivery, None),
         "dead_man": parts.get("dead_man", dead_man, None),
@@ -155,7 +205,9 @@ def service_status(
         {k: a[k] for k in ("key", "tier", "message", "since")} for a in alerts], [])
     makers: dict[str, Callable[[], dict[str, Any] | None]] = {
         "internal_error": failing_stage, "alerts_waiting": alerts_waiting,
-        "alerts_dropped": alerts_dropped, "dead_man_fault": pings, "clock": clock}
+        "alerts_dropped": alerts_dropped, "dead_man_fault": pings, "clock": clock,
+        "summaries_failing": summaries, "database_replacing": replacing,
+        "database_repaired": repaired, "options_unread": options_unread}
     for name, make in makers.items():
         fault = parts.get(name, make, None)
         if fault is not None:
