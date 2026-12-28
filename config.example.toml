@@ -226,7 +226,8 @@ dir = ""
 # 1 GB for every year with keep_days = 0), and this is also what the card has to write
 # each time. A copy is only made with 1.2 times that and another 200 MB free.
 every_days = 7
-# How many copies to keep, 1 to 50. Older ones are removed after the next good one.
+# How many copies of this database to keep, 1 to 50. Older ones are removed after the next
+# good one; copies of another database in the directory stay.
 keep = 2
 
 # --- More devices ---------------------------------------------------------------

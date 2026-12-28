@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -35,6 +35,7 @@ from bluepowmon.store import (
 log = logging.getLogger(__name__)
 
 DAY_S = 86400
+FAR_FEWER = 10  # times fewer readings than another backup: as good as empty
 SPARE_BYTES = 200_000_000  # to leave free beside the copy
 LOW_SPACE_BYTES = 500_000_000  # damaged files are deleted below this, or what a copy needs
 STOP_CHECK_STEPS = 10_000  # SQLite instructions between two looks at ``stop``
@@ -124,10 +125,11 @@ def existing(folder: Path, now: float) -> list[Path]:
     return sorted(by_name(folder), key=lambda p: from_future(p, now))
 
 
-def thin(folder: Path, keep: int, now: float, own: Collection[str] | None = None) -> None:
+def thin(folder: Path, keep: int, now: float, own: Collection[str]) -> None:
     """Remove all but the first ``keep`` of existing(), at least one. For after a good backup.
-    own: the names that may be removed and count; None = all."""
-    found = [p for p in existing(folder, now) if own is None or p.name in own]
+    own: the names that count and may be removed. The others are of another database, and
+    can hold readings that this one does not have."""
+    found = [p for p in existing(folder, now) if p.name in own]
     for path in found[max(keep, 1):]:
         path.unlink()
         log.info("old backup removed: %s", path)
@@ -300,10 +302,54 @@ def check_backup(path: Path, stop: Callable[[], bool]) -> str | None:
     return None if found else "it is not a database of this program"
 
 
-def newest_good(folder: Path, stop: Callable[[], bool]) -> Path | None:
-    """The newest backup by its name that passes the check. The clock is not asked: it may
-    be old at the start."""
-    for path in candidates(folder):
+@dataclass(frozen=True)
+class Found:
+    """A backup, not checked yet."""
+
+    path: Path
+    readings: int | None  # that its database has ever had; None = cannot be told
+
+    def as_good_as_empty(self, others: Collection[Found]) -> bool:
+        """Beside one of ``others``: probably of a new database, made after that one was
+        lost."""
+        return any((self.readings or 0) * FAR_FEWER < (o.readings or 0) for o in others)
+
+
+def _readings(path: Path, stop: Callable[[], bool]) -> int | None:
+    """Also those that were removed later, of which the summaries tell. The counts are made
+    in the indexes, so this is quick beside the check, which reads the whole file."""
+    counts = []
+    try:
+        with closing(_open(path, stop)) as db:
+            for table in ("battery", "charger"):
+                counts.append(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                counts.append(db.execute(f"SELECT TOTAL(n) FROM {table}_hourly").fetchone()[0])
+    except (sqlite3.Error, OSError) as exc:
+        if stop():
+            raise
+        log.warning("the readings in the backup %s cannot be counted: %s", path, exc)
+        return None
+    return int(sum(counts))
+
+
+def ranked(folder: Path, stop: Callable[[], bool]) -> list[Found]:
+    """The backups in the order in which to try them: the newest first by their names, but
+    last those that are as good as empty beside another. The clock is not asked: it may be
+    old at the start."""
+    found = [Found(path, _readings(path, stop)) for path in candidates(folder)]
+    return sorted(found, key=lambda f: f.as_good_as_empty(found))
+
+
+def passed_over(found: Collection[Found], source: Path) -> list[Found]:
+    """Those newer than the chosen one that are as good as empty beside it."""
+    chosen = [f for f in found if f.path == source]
+    return [f for f in found if f.path.name > source.name and f.readings is not None
+            and f.as_good_as_empty(chosen)]
+
+
+def first_good(found: Iterable[Found], stop: Callable[[], bool]) -> Path | None:
+    """The first that passes the check."""
+    for path in (f.path for f in found):
         for _ in range(2):  # an error in reading can pass
             try:
                 wrong = check_backup(path, stop)
@@ -317,6 +363,10 @@ def newest_good(folder: Path, stop: Callable[[], bool]) -> Path | None:
             return path
         log.warning("the backup %s cannot be used: %s", path, wrong)
     return None
+
+
+def newest_good(folder: Path, stop: Callable[[], bool]) -> Path | None:
+    return first_good(ranked(folder, stop), stop)
 
 
 def restore(db_path: str, source: Path | None, stop: Callable[[], bool], *, now: float,

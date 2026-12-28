@@ -60,7 +60,7 @@ PRUNE_WAIT_S = 300  # between two days of old readings that are removed
 CHECKPOINT_PIECES = 4  # that many add about 750 pages to the WAL; see store.checkpoint
 # BACKUP_KEY: {"last": last_backup, "last_good": time, "started": time while one is being made,
 # "alerts": the texts of those active, by key, "own": the names of the backups of this
-# database, if there are others that it must not remove, else null, "restored": the last
+# database, the only ones that it removes, "restored": the last
 # time that a backup took the place of the database, see _restored}
 FAILED_KEY = "backup_failed"
 _ALERTS = {FAILED_KEY: (Tier.WARNING, "backup failed")}
@@ -86,13 +86,18 @@ def _restored(now: float, source: Path | None, aside: Path, options: bool) -> di
             "from_backup": source is not None}
 
 
-def _own_of(saved: dict) -> list[str] | None:
-    own = saved.get("own")
-    return [n for n in own if isinstance(n, str)] if isinstance(own, list) else None
+def _own_of(saved: dict) -> list[str]:
+    own, last = saved.get("own"), saved.get("last")
+    if isinstance(own, list):
+        return [n for n in own if isinstance(n, str)]
+    # an older version did not list them: sure is only the one that it says it has made
+    if isinstance(last, list) and len(last) == 3 and last[1] is True and isinstance(last[2], str):
+        return [Path(last[2]).name]
+    return []
 
 
-def _in_own(own: list[str] | None, source: Path) -> list[str] | None:
-    return None if own is None else [*own, *({source.name} - set(own))]
+def _in_own(own: list[str], source: Path) -> list[str]:
+    return [*own, *({source.name} - set(own))]
 
 
 def fill_restored(store: Store, source: Path, aside: Path, now: float,
@@ -115,7 +120,7 @@ def _saved_backup_state(store: Store) -> dict:
     return saved if isinstance(saved, dict) else {}
 
 
-def _backup_text(source: Path | None, own: list[str] | None, restored: dict[str, object]) -> str:
+def _backup_text(source: Path | None, own: list[str], restored: dict[str, object]) -> str:
     """The state of the backups in a database that has just been put in place. What the
     backup says itself is from before it was made."""
     taken = source and backup.taken_at(source)
@@ -133,7 +138,7 @@ class _Kept:
     state_complete: bool
     options_lost: bool
     rescued: backup.Salvaged
-    own: list[str] | None
+    own: list[str]
     own_known: bool
 
 
@@ -194,7 +199,7 @@ class Keeper:
         self._cut_off = Path(self._path + ".partial").exists()
         self._doubt_until: float | None = None  # monotonic
         self._restored: dict[str, object] | None = None
-        self._own: list[str] | None = None
+        self._own: list[str] = []
         store.on_damage = self._wake.set
         # what an earlier run left beside the database, until that has taken it over
         self._carried = carried
@@ -480,7 +485,8 @@ class Keeper:
 
         partial = Path(self._path + ".partial")
         try:
-            newest = backup.candidates(self._folder)[:1]
+            found = backup.ranked(self._folder, stop)
+            newest = [f.path for f in found[:1]]
             backup.tidy(self._path, *newest)
             partial.touch()  # the mark that _cut_off looks for; fails if nothing can be written
             if not self._confirmed and not is_missing(self._path):
@@ -489,15 +495,17 @@ class Keeper:
                 self._confirmed = True
             for path in newest:  # before the long check
                 backup.check_space(path, partial.parent)
-            source = backup.newest_good(self._folder, stop)
+            source = backup.first_good(found, stop)
             self._repairs.append(self._mono())
             backup.restore(self._path, source, stop, now=keep.now,
-                           fill=lambda store, aside: self._fill(store, aside, source, keep))
+                           fill=lambda store, aside: self._fill(
+                               store, aside, source, keep, found))
         finally:
             partial.unlink(missing_ok=True)
         return True
 
-    def _fill(self, store: Store, aside: Path, source: Path | None, keep: _Kept) -> None:
+    def _fill(self, store: Store, aside: Path, source: Path | None, keep: _Kept,
+              found: list[backup.Found]) -> None:
         """All that must be in the new database from its first moment on: whatever happens
         next, the cold rule holds and the owner is told."""
         own = keep.own if keep.own_known else _own_of(_saved_backup_state(store))
@@ -508,14 +516,14 @@ class Keeper:
         store.put({**replaced_state(self._devices, keep.state, keep.state_complete, saved),
                    BACKUP_KEY: _backup_text(source, own, restored)},
                   keep.rescued.changes, keep.rescued.outbox)
-        event = self._repaired_event(keep, source, aside, bool(restored["options"]))
+        event = self._repaired_event(keep, source, aside, bool(restored["options"]), found)
         Dispatcher(store, []).enqueue([event])
         store.add_event(event.wall, event.device, event.key, event.tier.value, event.kind,
                         event.message)
         log.warning("%s", event.message)
 
     def _repaired_event(self, keep: _Kept, source: Path | None, aside: Path,
-                        old_options: bool) -> AlertEvent:
+                        old_options: bool, found: list[backup.Found]) -> AlertEvent:
         if source is None:
             text = ("The database was damaged. There was no good backup, so the history starts "
                     f"again. Files in {self._folder} from before are not removed")
@@ -525,6 +533,10 @@ class Keeper:
                 f" ({(newest - taken) / backup.DAY_S:.1f} days)")
             text = (f"The database was damaged. It was replaced by the backup of "
                     f"{date_of(source)}; readings since then are missing{missing}")
+            newer = backup.passed_over(found, source)
+            if newer:
+                text += (f". The newer backup of {date_of(newer[0].path)} was not used, because "
+                         f"it has far fewer readings ({newer[0].readings}); it is still there")
             if old_options:
                 text += (". The saved mode and options are those of that backup, except what "
                          "was changed since the start")
@@ -763,7 +775,7 @@ class Keeper:
         """When the newest good backup of this database in the folder was made."""
         return next((backup.taken_at(p) for p in backup.existing(self._folder, now)
                      if not backup.from_future(p, now)
-                     and (self._own is None or p.name in self._own)), None)
+                     and p.name in self._own), None)
 
     async def _look_for_good(self, now: float) -> None:
         try:
@@ -784,8 +796,7 @@ class Keeper:
             self._service.stopping or self._store.damaged is not None))
         size = path.stat().st_size
         try:
-            if self._own is not None:
-                self._own = [*(n for n in self._own if (self._folder / n).is_file()), path.name]
+            self._own = [*(n for n in self._own if (self._folder / n).is_file()), path.name]
             backup.thin(self._folder, self._backups.keep, now, self._own)
         except OSError as exc:
             log.warning("old backups could not be removed: %s", exc)

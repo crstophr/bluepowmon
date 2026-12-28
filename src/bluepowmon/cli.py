@@ -348,6 +348,20 @@ async def _run(cfg: Config) -> int:
         store.close()
 
 
+def _tell_choice(found: list[backup.Found], source: Path) -> None:
+    """Why this one, and which others there are."""
+    if backup.passed_over(found, source):
+        print("It is not the newest: a newer one has far fewer readings, so it is probably of a "
+              "new database that was made after this one")
+    else:
+        print("It is the newest one that is good")
+    for f in sorted(found, key=lambda f: f.path.name, reverse=True):
+        count = "cannot be read" if f.readings is None else f"{f.readings} readings"
+        print(f"  {'taken' if f.path == source else 'other'}: {f.path.name}, {count}")
+    if len(found) > 1:
+        print("To take another one, stop the service and use --from FILE")
+
+
 def _restore(cfg: Config, chosen: str | None) -> int:
     """Put a backup in place of the database. The lock is held, so no service uses it."""
     def never() -> bool:
@@ -356,9 +370,11 @@ def _restore(cfg: Config, chosen: str | None) -> int:
     now, folder = time.time(), backup_folder(cfg)
     sidecar = Sidecar(cfg.db_path)
     kept = sidecar.read()
+    found: list[backup.Found] = []
     try:
         if chosen is None:
-            source = backup.newest_good(folder, never)
+            found = backup.ranked(folder, never)
+            source = backup.first_good(found, never)
             if source is None:
                 print(f"error: there is no good backup in {folder}; nothing was changed",
                       file=sys.stderr)
@@ -378,6 +394,8 @@ def _restore(cfg: Config, chosen: str | None) -> int:
         print(f"error: the backup was not restored: {exc}", file=sys.stderr)
         return 1
     print(f"The database is now the backup of {date_of(source)}: {source}")
+    if found:
+        _tell_choice(found, source)
     if aside.exists():
         print(f"The one from before is kept as {aside}")
     print("Charging is not switched on until each battery has been seen warm enough")

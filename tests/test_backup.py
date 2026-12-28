@@ -232,13 +232,13 @@ def test_thin_keeps_the_newest_two(tmp_path):
     folder = tmp_path / "backups"
     made = touch(folder, 0, 7, 14, 21, -400)
     (folder / "notes.txt").write_bytes(b"")
-    thin(folder, 2, NOW)
+    thin(folder, 2, NOW, own=[p.name for p in made])
     assert names(folder) == sorted([made[0].name, made[1].name, "notes.txt"])
 
 
 def test_thin_never_removes_the_last_one(tmp_path):
     [only] = touch(tmp_path / "backups", 30)
-    thin(tmp_path / "backups", 0, NOW)
+    thin(tmp_path / "backups", 0, NOW, own=[only.name])
     assert names(only.parent) == [only.name]
 
 
@@ -352,6 +352,53 @@ def test_a_backup_that_cannot_be_read_is_tried_twice_and_skipped(tmp_path, monke
     assert asked == [newer, newer, older]
     with pytest.raises(sqlite3.OperationalError):  # stopped, not unreadable
         backup.newest_good(tmp_path / "backups", lambda: True)
+
+
+def holding(path, readings, pruned=0):
+    """A database that has had so many readings, ``pruned`` of them removed since."""
+    path.unlink(missing_ok=True)
+    store = Store(str(path))
+    for n in range(readings):
+        store.add_battery("house", replace(demo_data.battery(NOW), ts=float(n)))
+    if pruned:
+        store.prune(40 * DAY_S, keep_days=1)
+        left = store._db.execute("SELECT COUNT(*) FROM battery").fetchone()[0]
+        assert left == readings - pruned
+    store.close()
+
+
+def test_one_as_good_as_empty_is_the_last_choice(tmp_path):
+    folder = tmp_path / "backups"
+    oldest, old, small, empty = made = touch(folder, 21, 14, 7, 0)
+    for path, readings in zip(made, (300, 290, 20, 0), strict=True):
+        holding(path, readings)
+    found = backup.ranked(folder, never)
+    assert [(f.path, f.readings) for f in found] == [
+        (old, 290), (oldest, 300), (empty, 0), (small, 20)]
+    assert backup.newest_good(folder, never) == old
+    assert [f.path for f in backup.passed_over(found, old)] == [empty, small]
+    for path in (old, oldest):  # better than nothing
+        path.write_bytes(b"no database " * 1000)
+    found = backup.ranked(folder, never)
+    assert backup.first_good(found, never) == small
+    assert [f.path for f in backup.passed_over(found, small)] == [empty]
+
+
+def test_readings_that_were_removed_still_count(tmp_path):
+    folder = tmp_path / "backups"
+    old, new = touch(folder, 7, 0)
+    holding(old, 300)
+    holding(new, 310, pruned=310)
+    assert backup.newest_good(folder, never) == new
+    assert backup.ranked(folder, never)[0].readings == 310
+
+
+def test_a_shorter_history_that_is_not_far_shorter_is_no_reason(tmp_path):
+    folder = tmp_path / "backups"
+    old, new = touch(folder, 7, 0)
+    holding(old, 300)
+    holding(new, 30)
+    assert backup.newest_good(folder, never) == new
 
 
 def restored(tmp_path):

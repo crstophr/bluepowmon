@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from bluepowmon import backup, cli, demo, lockfile
+from bluepowmon import backup, cli, demo, demo_data, lockfile
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, ConfigError, NotifyConfig, validate_config
 from bluepowmon.drivers import DriverError
@@ -517,6 +517,22 @@ def test_restore_takes_the_newest_good_backup(tmp_path, backups, capsys, monkeyp
         saved = json.loads(store.get_state("backup"))
     assert saved["last"] == [NOW - 86400, True, str(new)] and saved["alerts"] == {}
     assert len(list(new.parent.iterdir())) == 3
+
+
+def test_restore_says_why_it_does_not_take_the_newest(tmp_path, backups, capsys):
+    old, new = backups
+    old.unlink()
+    store = Store(str(tmp_path / "old.db"))
+    for n in range(20):
+        store.add_battery("house", dataclasses.replace(demo_data.battery(NOW), ts=float(n)))
+    store.close()
+    backup.make(str(tmp_path / "old.db"), old.parent, NOW - 7 * 86400, lambda: False)
+    assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
+    assert mark_of(tmp_path) == ["old"]
+    out = capsys.readouterr().out
+    assert "not the newest: a newer one has far fewer readings" in out and "--from" in out
+    assert f"taken: {old.name}, 20 readings" in out and f"other: {new.name}, 0 readings" in out
+    assert f"other: {backup.file_name(NOW)}, cannot be read" in out
 
 
 def test_restore_from_a_file(tmp_path, backups, capsys):

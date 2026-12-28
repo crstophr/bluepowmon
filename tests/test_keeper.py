@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from test_service import WALL0, Clock, Rig, bat, chg, config
 
-from bluepowmon import backup, control_api, rollup
+from bluepowmon import backup, control_api, demo_data, rollup
 from bluepowmon import keeper as keeper_module
 from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
@@ -947,10 +947,11 @@ class Backups(System):
         return sorted(p.name for p in self.dir.iterdir()) if self.dir.exists() else []
 
     def earlier(self, days):
-        """A backup made so many days ago."""
+        """A backup of this database made so many days ago."""
         self.dir.mkdir(exist_ok=True)
         path = self.dir / backup.file_name(self.clock.wall() - days * DAY_S)
         path.write_bytes(b"")
+        self.keeper._own.append(path.name)
         return path.name
 
 
@@ -1298,7 +1299,7 @@ async def test_the_end_of_the_service_ends_a_backup_without_an_alert(filed, monk
     assert await s.round() == [MADE]
 
 
-async def test_a_new_database_knows_the_backups_in_the_folder(filed, monkeypatch):
+async def test_a_database_that_was_never_told_finds_its_backups_in_the_folder(filed, monkeypatch):
     s = await filed()
     s.earlier(days=-30)
     s.earlier(days=5)
@@ -1587,6 +1588,73 @@ async def test_a_fresh_database_does_not_push_out_the_old_backups(filed):
     s.passes(7 * DAY_S)
     assert await s.round() == [MADE]
     assert len(s.files()) == 3 and set(old) < set(s.files()) and first not in s.files()
+
+
+class OnNewCard(Backups):
+    """A card without a database, but with two backups of the one that was lost."""
+
+    def __init__(self, tmp_path, file, **values):
+        super().__init__(tmp_path, **values)
+        self.file = file
+        lost = tmp_path / "lost.db"
+        demo_data.make(str(lost), 3, interval_s=600, end=self.clock.wall() - 9 * DAY_S)
+        self.dir.mkdir(parents=True)
+        self.lost = [self.dir / backup.file_name(self.clock.wall() - days * DAY_S)
+                     for days in (15, 8)]
+        for path in self.lost:
+            shutil.copy(lost, path)
+
+    def card(self):
+        if self.file == "empty":
+            open(self.path, "wb").close()
+        elif self.file is not None:  # a new one, of a version that kept no list
+            store = Store(self.prepared)
+            store.set_state("backup", self.file)
+            store.close()
+            shutil.copy(self.prepared, self.path)
+
+
+async def test_a_new_database_keeps_its_hands_off_older_backups(tmp_path):
+    s = await OnNewCard(tmp_path, None, keep=1).start()  # made by open_store
+    try:
+        assert s.keeper._own == [] and s.store.latest_battery("battery") is None
+        for _ in range(3):
+            await s.polls(3)
+            assert MADE in await s.round()
+            s.passes(7 * DAY_S)
+        assert all(p.exists() for p in s.lost) and len(s.files()) == 3
+        assert backup.newest_good(s.dir, lambda: False) == s.lost[1]
+        damage_live(s)
+        notice(s)
+        assert await s.round() == [REPAIRED]
+        assert s.svc.backup["restored"]["backup"] == backup.taken_at(s.lost[1])
+        [event] = [e for e in s.store.events(0) if e["key"] == "database_repaired"]
+        assert "The newer backup of 2027-01-" in event["message"]
+        assert "has far fewer readings (" in event["message"]
+    finally:
+        s.store.close()
+
+
+@pytest.mark.parametrize("state", ["{}", '{"own": null, "last_good": 1799000000.0}',
+                                   '{"last": [1, false, "x"]}'])
+async def test_a_database_without_a_list_removes_no_backup_that_it_did_not_make(tmp_path, state):
+    s = await OnNewCard(tmp_path, state, keep=1).start()
+    try:
+        for _ in range(3):
+            await s.round()
+            s.passes(7 * DAY_S)
+        assert all(p.exists() for p in s.lost) and len(s.files()) == 3
+    finally:
+        s.store.close()
+
+
+async def test_an_empty_file_is_replaced_by_the_backup(tmp_path):
+    s = await OnNewCard(tmp_path, "empty").start()
+    try:
+        assert s.store._db.execute("SELECT COUNT(*) FROM battery").fetchone()[0] > 100
+        assert s.keeper._own == [s.lost[1].name]
+    finally:
+        s.store.close()
 
 
 async def test_a_restored_backup_still_knows_which_are_its_own(broken):

@@ -245,7 +245,7 @@ The card holds the database, the config and the backups that are made by default
 
 On a new card:
 
-**Do not start the service before the backup is restored.** Until then it controls charging by the config file instead of your saved mode and options, and after an hour it puts a backup of the empty database in the folder, which is then the newest one there.
+**Do not start the service before the backup is restored.** Until then it controls charging by the config file instead of your saved mode and options, and after an hour it puts a backup of the nearly empty database in the folder, which is then the newest one there. The old backups stay, and `bluepowmon restore` without `--from` still prefers them while the new database has less than a tenth of their readings, but look at what it says it took.
 
 1. Go through sections 2 to 6, with your copy of the config in section 5.
 2. Do only the first part of section 7: copy the unit, then reload. Leave out `enable --now`. Add the drop-in again.
