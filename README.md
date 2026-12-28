@@ -29,7 +29,7 @@ Follow [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deplo
 1. On a Zero 2 W use 64-bit Raspberry Pi OS Lite: ready-made packages exist for all dependencies.
 2. Switch Wi-Fi power saving off (`sudo nmcli connection modify <name> 802-11-wireless.powersave 2`, then reboot), or the page and MCP can be slow to reach or not reachable.
 3. Switch the memory controller on, or the unit's memory limit does nothing: [section 2](docs/bench-setup.md#2-operating-system).
-4. Install with `uv sync --no-dev --compile-bytecode --python /usr/bin/python3`, write the config and install the unit. For a Renogy BT-2 module set `hold_open = true`: [why](docs/bench-setup.md#5-config).
+4. Install with `uv sync --no-dev --compile-bytecode --python /usr/bin/python3` and then `.venv/bin/python -m compileall -q src`, which makes each start faster ([why](docs/bench-setup.md#3-install-the-software)), write the config and install the unit. For a Renogy BT-2 module set `hold_open = true`: [why](docs/bench-setup.md#5-config).
 5. Set up the hardware watchdog and a dead-man ping (`deadman_url`): [section 8](docs/bench-setup.md#8-hardware-watchdog-and-dead-man-ping).
 6. Optionally, let the service restart Bluetooth or the Pi when Bluetooth is stuck. `recover` under `[bluetooth]` is on by default and switches the adapter off and on; `recovery_command` and `reboot_command` need the polkit rule `deploy/50-bluepowmon.rules` in `/etc/polkit-1/rules.d/`: [section 9](docs/bench-setup.md#9-bluetooth-that-gets-stuck).
 
@@ -52,6 +52,7 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
    cd /opt/bluepowmon
    git pull
    uv sync --no-dev --compile-bytecode --python /usr/bin/python3
+   .venv/bin/python -m compileall -q src
    sudo cp deploy/bluepowmon.service /etc/systemd/system/
    sudo systemctl daemon-reload
    ```
@@ -72,7 +73,7 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
 
 An install from before these steps were written does not have them yet: see the memory controller and Wi-Fi power saving in [section 2](docs/bench-setup.md#2-operating-system) of the bench setup, and `hold_open` in [section 5](docs/bench-setup.md#5-config).
 
-To go back, stop the service, restore the backup and the old code, run `uv sync` again and start the service. Delete the backup when you no longer need it.
+To go back, stop the service, restore the backup and the old code, run `uv sync` and the line after it again and start the service. Delete the backup when you no longer need it.
 
 ## Configuration
 
@@ -141,7 +142,7 @@ bluepowmon run --config /etc/bluepowmon/config.toml
 
 `check` only says whether `run` would accept the config: exit status 0 if so, otherwise 78 with the same message as `run`. It does not use Bluetooth, the database, its lock or the network, so it can be used while the service is running.
 
-`snapshot` reads every device once and prints the readings. It writes nothing to the devices or the database. A battery accepts only one Bluetooth connection at a time, so only one `snapshot` or `run` can use a database at a time: while the service is running, `snapshot` says so and ends with exit status 75. Stop the service first (`sudo systemctl stop bluepowmon`) and start it again afterwards. If the service is started during a `snapshot`, systemd tries again every 10 s until the `snapshot` has ended.
+`snapshot` reads every device once and prints the readings. It writes nothing to the devices or the database. A battery accepts only one Bluetooth connection at a time, so only one `snapshot` or `run` can use a database at a time: while the service is running, `snapshot` says so and ends with exit status 75, and so does `run` during a `snapshot`. Stop the service first (`sudo systemctl stop bluepowmon`) and start it again afterwards. If the service is started during a `snapshot`, systemd tries again every 10 s until the `snapshot` has ended.
 
 The lock is on the file `bluepowmon.db.lock` beside the database. The file stays there and does no harm: the lock itself ends with the process, also after a crash. This has not been tried on the Pi yet.
 

@@ -54,9 +54,10 @@ sudo chown "$USER" /opt/bluepowmon
 git clone <repository-url> /opt/bluepowmon
 cd /opt/bluepowmon
 uv sync --no-dev --compile-bytecode --python /usr/bin/python3
+.venv/bin/python -m compileall -q src
 ```
 
-`--compile-bytecode` compiles the installed packages now. The service user cannot write to `/opt`, so without it every start compiles them again. bluepowmon's own files are not covered by it and are compiled at each start.
+`--compile-bytecode` compiles the installed packages now. bluepowmon's own files, which stay in `/opt/bluepowmon/src`, are not covered by it; the last line compiles them. The service user cannot write to `/opt`, so what is not compiled here is compiled again at every start. Run both lines after every update of the code, as the user who owns `/opt/bluepowmon` (without `sudo`, or the next update of these files can fail). The service user can read the result as long as it can read the source: with the usual umask, 022, everyone can. If not, the service still works, it only starts more slowly. Not tried on the Pi yet.
 
 The unit runs `/opt/bluepowmon/.venv/bin/bluepowmon`, so the install must be in `/opt/bluepowmon` with the virtual environment inside it, and the interpreter the virtual environment points at must be readable by the `bluepowmon` user and not under `/home` (the unit sets `ProtectHome=yes`). The system Python (`/usr/bin/python3`) meets both; the project needs 3.11 or later, so check `python3 --version` first. If the system Python is older, install one under `/opt/bluepowmon` instead of the default location in your home directory, and sync against it:
 
@@ -65,6 +66,7 @@ cd /opt/bluepowmon
 export UV_PYTHON_INSTALL_DIR=/opt/bluepowmon/python
 uv python install 3.11
 uv sync --no-dev --compile-bytecode --python 3.11
+.venv/bin/python -m compileall -q src
 ```
 
 `--no-dev` leaves out the test and lint tools. On a 32-bit Pi 2 install `cffi` first, as described in [mcp.md](mcp.md#installing-on-a-32-bit-pi). If another dependency does not have a wheel for the platform, note it under Results.
