@@ -27,7 +27,8 @@ enabled = true
 [charger]
 # Which driver reads the charger. Built in: "renogy".
 driver = "renogy"
-# BLE address of the charger (required; may be disabled below).
+# BLE address of the charger (required; may be disabled below,
+# and is not checked then).
 address = "AA:BB:CC:DD:EE:02"
 # Set false to run without the charger.
 enabled = true
@@ -128,7 +129,8 @@ max_parallel = 4
 # be so in 3 polls in a row, over 15 minutes if the device was just missing before. If other
 # devices are heard, yours are out of range or off, and nothing is done.
 # The alert is sent at the first step, as urgent at the second, and then once a day at most;
-# urgent_repeat_s does not count for it.
+# urgent_repeat_s does not count for it. It ends when readings have lasted for 6 hours. If
+# Bluetooth sticks again before, the next step follows, and it stays one alert.
 # true = switch Bluetooth off and on after 15 minutes. If there is still no reading, again
 # 1, 2 and 4 hours later, then every 6 hours, also if the service is restarted meanwhile.
 # That takes no special right. Bluetooth that is

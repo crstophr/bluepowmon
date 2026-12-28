@@ -89,7 +89,7 @@ You do not need to know these to use the server.
 | `refresh` | Reads one device now, then returns the status. Can take a minute or more. A reading less than 10 s old is not repeated |
 | `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. See [Resolution of the history](#resolution-of-the-history) |
 | `get_events` | Past alerts and notes. They are kept for `keep_days`. The returns of an alert that keeps coming back are not in it, except those of an urgent one that were sent |
-| `get_device_settings` | The settings of one device, from the last daily copy or read now. What was read less than 10 s ago is not read again |
+| `get_device_settings` | The settings of one device, from the last daily copy or read now. What was read less than 10 s ago is not read again, also for a proposal |
 | `get_options` | The options of the service, their values, and where each value comes from |
 | `propose_change` | Step 1 of a change |
 | `apply_change` | Step 2 of a change |
@@ -223,7 +223,7 @@ In `get_status`, `first_reading` of a device is the time at which its history be
 
 `get_status` also has `bluetooth`, or null where the service has no adapter to look after. `state` is `ok`; `silent` if no device has given a reading for 15 minutes and Bluetooth may be to blame (`reason`), though it can take some more polls until that is certain enough to do something; or `away` if other Bluetooth devices are heard and only yours are missing. `steps` are those that can be tried, `count` how many were done since the service started, and `last` the last one: when (`at`), which (`step`), why (`reason`), what went wrong (`error`, null if nothing) and whether a reading has come since (`readings_back`). See [Bluetooth that gets stuck](bench-setup.md#9-bluetooth-that-gets-stuck).
 
-Each device in `get_status` also has `failures`, how many polls in a row have given no reading, and `poll_interval_s`, how often it is asked at present: a device that does not answer is asked less often. A battery has `limits_fresh`: true if its cold limits have been read from it since the service started, are not in doubt and are not older than about a day. It is false for a battery whose charging cannot be switched, because its limits are not read. It is only information; whether charging may be switched on is decided by stricter rules. `mode_unsure` is true for a battery whose mode in force may not be the one last set: because that may have been lost (`kept_options_unread`), because it could not be read (`options_unread`, `database_unavailable`), because it came from the file beside a database that cannot be opened now and may know a newer one, or because it changed without a request when the database opened (`mode_changed_back`). It ends when the mode is set, also to the one in force, and in the second and third case also when the saved mode applies again. A restart ends it too, unless its cause is still there, and also the warnings `kept_options_unread` and `mode_changed_back`, without a message that they have ended.
+Each device in `get_status` also has `failures`, how many polls in a row have given no reading. `miss` and `last_error` say why the last one gave none, and are null if it did. `miss` is one of four fixed texts: the device was not heard, though others were; no device at all is heard; scans fail; or a device is found but gives no reading. `last_error` is what the driver says, such as "implausible reading: cell 1 at 1.400 V". Until the serial number of the device is known, it only refers to the service log, because an error can contain one. There is also `poll_interval_s`, how often it is asked at present: a device that does not answer is asked less often. A battery has `limits_fresh`: true if its cold limits have been read from it since the service started, are not in doubt and are not older than about a day. It is false for a battery whose charging cannot be switched, because its limits are not read. It is only information; whether charging may be switched on is decided by stricter rules. `mode_unsure` is true for a battery whose mode in force may not be the one last set: because that may have been lost (`kept_options_unread`), because it could not be read (`options_unread`, `database_unavailable`), because it came from the file beside a database that cannot be opened now and may know a newer one, or because it changed without a request when the database opened (`mode_changed_back`). It ends when the mode is set, also to the one in force, and in the second and third case also when the saved mode applies again. A restart ends it too, unless its cause is still there, and also the warnings `kept_options_unread` and `mode_changed_back`, without a message that they have ended.
 
 So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
 
@@ -237,7 +237,7 @@ If you edit the config file so that an override no longer fits, the service igno
 |---|---|
 | any key in `alerts` beside the devices, such as `database_unavailable` or `backup_failed` | That alert about the service is active. It is in both places, and is one problem, not two |
 | `clock_jumped` | An alert as above: in the last 24 hours the clock of the Pi has jumped ahead by more than a day. That is normal if the Pi was off for so long and got the time from the network more than 5 minutes after the start. If it is wrong now, readings get a wrong time, and old ones are removed too early |
-| `internal_error` | A step of the service has failed three times in a row. The message names the step and the last error. Until the serial number of every device is known, it only refers to the service log, because an error can contain one |
+| `internal_error` | A step of the service has failed three times in a row. The message names the step and the last error; the one sent to your phone has only the kind of error. Until the serial number of every device is known, it only refers to the service log, because an error can contain one |
 | `alerts_waiting` | An alert has waited for more than 10 minutes to be sent |
 | `alerts_dropped` | In the last 24 hours the server for alerts refused one for good, for example because the token is wrong |
 | `dead_man` | No dead-man ping has got through for more than three intervals (`deadman_interval_s`, rounded up to a multiple of `poll.interval_s`, because the service looks only that often whether one is due) |
@@ -261,7 +261,7 @@ The other fields of `service`:
 | `database.in_memory` | True while the database cannot be used and what is recorded is only in memory. `database` beside the devices then says what that means |
 | `database.last_backup` | The last try to make a backup: `time`, whether it was `good`, and in `detail` why not. Null if there is none or backups are off. From the same source as `backup` |
 | `database.repaired` | When the database was last replaced, or null. The same as `backup.restored.at` |
-| `bluetooth.silent_s` | Seconds since any device last answered, or since the start. The same as in `bluetooth` beside the devices; `service.bluetooth` is null too where there is no adapter to look after |
+| `bluetooth.silent_s` | Seconds since any device last answered. If none has since the service started, it counts from the start, or from an earlier run if the silence began there. The same as in `bluetooth` beside the devices; `service.bluetooth` is null too where there is no adapter to look after |
 | `bluetooth.last_step` | The last step taken to get Bluetooth going again since the service started, or null |
 | `clock_trusted` | Whether the clock of the Pi can be trusted at present |
 
@@ -276,6 +276,8 @@ A device change is written to the log before anything is sent, because the chang
 ## Security
 
 **Without a token, everyone who can reach the port can use every tool.** That includes any phone, laptop or other device on the same Wi-Fi. They can read your data and change the options, including the charge band and the alert limits. With `allow_writes = true` they can also change battery and charger settings, and cut the battery's output.
+
+They can also be a nuisance on purpose: lock you out of changes by using up the 10 that are allowed in 10 minutes, flood your phone with the messages about them, wear out the card and keep the processor busy.
 
 **The confirmation in chat does not protect against this.** It is up to the program that connects. Another program can propose and apply without asking anyone.
 
@@ -296,7 +298,7 @@ A token has at least 16 characters, without spaces. Keep the config file readabl
 
 - **Never forward the port to the internet**, with or without a token. The connection is not encrypted, so the token can be read on the way. To reach the Pi from elsewhere, use Tailscale or another VPN.
 - To let only programs on the Pi itself connect, set `host = "127.0.0.1"` under `[server]`.
-- Web pages you visit cannot use the server. Requests are refused unless they use an IP address or a local name (without dots, or ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`). Add other names to `allowed_hosts`.
+- Web pages you visit cannot read or change anything here. Requests are refused unless they use an IP address or a local name (without dots, or ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`). Add other names to `allowed_hosts`. Requests that the browser marks as sent by another site are refused too. Browsers do that only over https or on the same computer, so without a token a page that knows the Pi's address can still make it read a device, but does not get the answer.
 - Serial numbers, Bluetooth addresses, notification URLs and tokens are left out of the answers. Everything else the tools return goes to your LLM provider if you use a hosted LLM.
 
 ## Turning it off
@@ -310,7 +312,7 @@ Restart the service. The port stays open for the web page unless `[web]` also ha
 
 ## Installing on a 32-bit Pi
 
-MCP needs a package called `cffi`, and PyPI has no ready-made version of it for 32-bit Raspberry Pi OS. The normal install then tries to compile it. You can take it from piwheels instead, before `uv sync`:
+MCP needs a package called `cffi`, and PyPI has no ready-made version of it for 32-bit Raspberry Pi OS. The normal install then tries to compile it. The same goes for `dbus-fast`, which Bluetooth needs; if that fails, install the compiler as below. You can take `cffi` from piwheels instead, before `uv sync`:
 
 ```
 cd /opt/bluepowmon
@@ -345,6 +347,7 @@ See what the service says with `journalctl -u bluepowmon`. Lines about the conne
 | The service stops with status 78 after you edited the config | The config has an error, and the log names the key. `token`, `host`, `port` and `allowed_hosts` belong under `[server]`, not `[mcp]` |
 | `is busy with another operation` | Another request is using this device. Wait for it to end |
 | `busy with other history requests` | Eight history requests are running or waiting, from all clients together. Try again in a moment |
+| `others wait for a new reading of it already` | Three requests wait for a reading of this device. Try again in a moment, or use the latest status |
 | `was not free within 60 s` | The device was being polled, or others were using Bluetooth. Try again |
 | `at most 10 changes can be made in 10 minutes` | Wait for the time given in the message. If you did not make these changes, look at the change log and set a token |
 | `allow_writes is false` | Device settings are locked. Only you can change that, in the config file |

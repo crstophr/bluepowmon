@@ -26,7 +26,7 @@ An alert that [keeps coming back](../README.md#configuration) stays among the ac
 
 The [faults of the service](mcp.md#faults-of-the-service), such as a failed backup or alerts that cannot be sent, are on the Overview, not on the screen of a device. While there is no connection, the list stays as it was last received.
 
-The page asks for the latest state every 15 seconds while it is visible, and every 2 seconds for half a minute after a change or "Read now". If two requests in a row fail, it says that there is no connection, so that can take about half a minute. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
+The page asks for the latest state every 15 seconds while it is visible, and every 2 seconds for half a minute after a change or "Read now". If two requests in a row fail, it says that there is no connection, or that the Pi answers with an error, so that can take about half a minute. If a device gives no reading twice in a row, its heading says why. Under the mode, the Overview says why it is not carried out at present, for example because the cells are too cold or `allow_writes` is false. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
 A chart of about three weeks or more (on a phone: about two) is drawn from the [hourly summaries](../README.md#what-is-recorded), apart from the newest hours; a shorter one from the readings. Up to the time at which readings were last removed (`keep_days`) it is drawn from the summaries only, so a short range there has one point an hour, and a reading that a wrong clock has dated before that is not a point of its own. Summaries from before the version that keeps them of every value lack most values, so some lines begin later than others.
 
@@ -62,7 +62,7 @@ The page cannot:
 
 ## Who can use it
 
-**Without a token, everyone who can reach the port can do everything the page does.** That includes any device on the same Wi-Fi: they can read your data and change options, and with `allow_writes = true` change battery and charger settings and cut the battery's output. The confirmation on the page does not protect against this, because another program can leave it out.
+**Without a token, everyone who can reach the port can do everything the page does.** That includes any device on the same Wi-Fi: they can read your data and change options, and with `allow_writes = true` change battery and charger settings and cut the battery's output. The confirmation on the page does not protect against this, because another program can leave it out. They can also lock you out of changes by using up the 10 that are allowed in 10 minutes, flood your phone with the messages about them, wear out the card and keep the processor busy.
 
 To set a token, make one with `openssl rand -hex 32`, add it to the config and restart the service:
 
@@ -77,7 +77,7 @@ token = "<token>"
 | Reading and changing through the page (`/api`) | open | needs the token |
 | MCP (`/mcp`) | open | needs the token |
 
-In all cases, requests are refused unless the address is an IP address or a local name (without dots, or ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`), so that web pages you visit cannot use it. Add other names to `allowed_hosts` under `[server]`.
+In all cases, requests are refused unless the address is an IP address or a local name (without dots, or ending in `.local`, `.lan`, `.home.arpa`, `.internal` or `.ts.net`), so that web pages you visit cannot read or change anything through it. Those that the browser marks as sent by another site are refused under `/api` and `/mcp` too; see [MCP security](mcp.md#security) for what is left. Add other names to `allowed_hosts` under `[server]`.
 
 The browser remembers the token in its local storage. "Forget token" under Settings removes it from that browser. To lock out a browser you no longer have, change the token in the config and restart the service.
 

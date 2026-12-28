@@ -40,12 +40,17 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
 
 ## Upgrading
 
-1. Stop the service and back up its database:
+1. Stop the service and back up its database, the config and the unit:
 
    ```
    sudo systemctl stop bluepowmon
-   sudo cp -a /var/lib/bluepowmon /var/lib/bluepowmon.backup
+   old=/var/lib/bluepowmon.backup-$(date +%Y%m%d-%H%M)
+   sudo cp -a /var/lib/bluepowmon "$old"
+   sudo cp -a /etc/bluepowmon/config.toml /etc/systemd/system/bluepowmon.service "$old"/
+   ls -d /var/lib/bluepowmon.backup*
    ```
+
+   The last line lists all such folders. The one with the present time is that of this upgrade. Older ones are from earlier upgrades and have an older database: do not take one of those by mistake when you go back.
 
 2. Get the new code and its packages. Upgrade to a whole release, not to single commits: the backups need the restore code and the safety file beside the database, and they come together. Use the same `uv sync` options as when you installed it. A 32-bit Pi needs [an extra step](docs/mcp.md#installing-on-a-32-bit-pi) first.
 
@@ -65,6 +70,8 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
    sudo -u bluepowmon /opt/bluepowmon/.venv/bin/bluepowmon check --config /etc/bluepowmon/config.toml
    ```
 
+   Some configs that worked before are refused now: see [the list](#configs-that-are-refused-now).
+
 5. Start it and look at the log:
 
    ```
@@ -72,9 +79,48 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
    journalctl -u bluepowmon -f
    ```
 
+   The first start converts the old database, which needs at least twice its size free on the disk and can take a while. Do not switch the Pi off meanwhile.
+
 An install from before these steps were written does not have them yet: see the memory controller and Wi-Fi power saving in [section 2](docs/bench-setup.md#2-operating-system) of the bench setup, and `hold_open` in [section 5](docs/bench-setup.md#5-config).
 
-To go back, stop the service, restore the backup and the old code, run `uv sync` and the line after it again and start the service. Delete the backup when you no longer need it.
+To go back, stop the service and restore all of it: the old code, then `uv sync` and the line after it again, the database, the old config and the old unit. The old code refuses `[bluetooth]`, `[backup]` and the new keys in `[control]` (`low_cell_v`, `discharge_guard_linger_s`) and stops with exit status 78, so a config with those does not work with it. `<time>` is that of the folder of this upgrade:
+
+```
+old=/var/lib/bluepowmon.backup-<time>
+sudo mv /var/lib/bluepowmon /var/lib/bluepowmon.new
+sudo cp -a "$old" /var/lib/bluepowmon
+sudo mv /var/lib/bluepowmon/config.toml /etc/bluepowmon/config.toml
+sudo mv /var/lib/bluepowmon/bluepowmon.service /etc/systemd/system/bluepowmon.service
+sudo systemctl daemon-reload
+sudo systemctl start bluepowmon
+```
+
+What was recorded or changed since the upgrade is then only in `/var/lib/bluepowmon.new`. Delete these folders when you no longer need them. None of this has been tried on a Pi yet.
+
+### What is on after an upgrade
+
+These are on without a line in your config:
+
+- `recover = true` under `[bluetooth]`: when no device gives a reading and Bluetooth may be stuck, the service switches the adapter off and on. It also switches on Bluetooth that you turned off by hand. `recover = false` ends both.
+- `low_cell_v = 3.10` under `[control]`: if a cell stays below that, a battery in storage mode is charged until it is full, and the option charging returns from "off" to "auto". 0 turns this off, except when the battery itself reports over-discharge protection.
+- `discharge_guard_linger_s = 21600`: after a large load, charging can stay allowed for 6 hours, also above the storage band.
+- `[backup]`: a copy of the database every 7 days, on the same card, and the last 2 are kept. `every_days = 0` turns it off. If the database file is missing and there are backups, the newest one takes its place, with its mode and options. To start with an empty database, move the backups away as well.
+- An alert that is raised for the third time within 6 hours counts as one alert until it has stayed away for 6 hours.
+- If the battery switches charging back on after each "off", you get the warning `charge_off_reversed`, and "off" is sent less and less often.
+- If the saved mode is damaged or gone, the mode in the config file applies, and that is a fault until you set the mode.
+
+`calibration_days` is 120 by default now, no longer 30. But a config that was copied from the old example file has `calibration_days = 30` in it, and keeps 30 unless you change it.
+
+As before: `keep_days` is 90, the mode is travel, `allow_writes` is false. `recovery_command` and `reboot_command` are empty, so nothing restarts the Bluetooth service or the Pi.
+
+### Configs that are refused now
+
+- An address that is no Bluetooth address or UUID, also one without separators, such as `AABBCCDDEE01`. That of a device with `enabled = false` is not checked.
+- The same device twice, once written with `:` and once with `-`.
+- `ntfy_url` or `deadman_url` without `http://` or `https://`, with a space in the host name, or with a port that is no number.
+- `deadman_url` with a `#`, or with a `?` while `deadman_fail_suffix` is not empty. It is `/fail` if the config does not set it.
+- `db_path` that is not a full path, for example one that starts with `~`, or that is a directory.
+- Times of alerts below 0.
 
 ## Configuration
 
@@ -85,10 +131,10 @@ More devices go in sections with names of their own, `[batteries.<name>]` and `[
 If you give a battery's section another name, the mode and the other options set on the web page or through MCP do not move with it: those of the config file apply, and only the log says so. Check the mode after the restart.
 
 - Every device is polled on its own, so one that is away or hangs does not hold up the others, unless as many as `poll.max_parallel` do. They share the Bluetooth adapter: at most `poll.max_parallel` devices (4) are talked to at a time. With `max_parallel = 1` each one that is away or hangs makes the others wait, for up to 45 s or longer each time it is asked. If your adapter handles fewer connections, lower it; with many devices on an adapter that handles more, raise it. More than two connections at once have not been tried on real hardware yet.
-- A device that does not answer is asked less often. After 5 polls in a row without a reading the time between polls doubles with each further failure, up to 15 minutes. The first answer ends that, and "Read now" on the page asks at once. A device that was out of range is also asked again as soon as it is heard while the service looks for another one; otherwise it can take up to 15 minutes until its return is noticed. The silence alerts still come on time. A battery is asked as often as ever while its charging is off or a command is not confirmed yet, and until its first reading after a start, but for no longer than 6 hours: then one that has never been read is asked less often too. As soon as it is found it is read and controlled in the same poll.
+- A device that does not answer is asked less often. After 5 polls in a row without a reading the time between polls doubles with each further failure, up to 15 minutes. The first answer ends that, and "Read now" on the page asks at once. A device that was out of range is also asked again as soon as it is heard while the service looks for another one; otherwise it can take up to 15 minutes until its return is noticed. The silence alerts still come on time, also if the service restarts meanwhile: it saves since when a device is silent, once this has lasted for 3 minutes. That does not count across a restart of the Pi. A battery is asked as often as ever while its charging is off or a command is not confirmed yet, and until its first reading after a start, but for no longer than 6 hours: then one that has never been read is asked less often too. As soon as it is found it is read and controlled in the same poll.
 - The BT-2 module of a Renogy charger sometimes hangs: it can be connected to, but does not answer. Only switching its power off and on helps, not the service. A phone app that is still connected to a device keeps the service out too; close it.
 - If the service was killed, Bluetooth can still be connected to a device, which then cannot be found. The service ends such connections when it starts and when a device is not found. It cannot tell whose they are: a connection that another program on the same Pi holds to a device in your config is ended too. This has been tested with a simulated adapter only, not on a Pi.
-- When no device has given a reading for 15 minutes and Bluetooth on the Pi may be stuck, the service switches it off and on, and on request also runs a command to restart the Bluetooth service, then one to restart the Pi. If that does not help it is repeated less and less often, in the end every 6 hours. These pauses go on when the service is restarted, and end with a reading or a restart of the Pi. One device that reads is enough for nothing to be done. The signs that Bluetooth is stuck must last: one failed connection is not enough. If other Bluetooth devices are heard and only yours are missing, they are out of range or off, and nothing is done either. What was heard counts for 5 minutes: with many devices, where the only other Bluetooth device nearby is heard every 20 minutes or less often, Bluetooth can be switched off and on, and `recovery_command` run, although nothing is wrong with it; the Pi is not restarted then. The Pi is not restarted if any Bluetooth device, yours or not, was heard in the last 2 hours; a reading counts too. It is restarted only when it has been up for 6 hours; 12, then 24 hours after restarts that did not help. So a Pi that hears devices but cannot connect to one is not restarted by itself; the alert still tells you. Where no Bluetooth device at all is heard, the service cannot tell the two apart, so it also happens when the devices are far away. You get the alert `bluetooth_recovery` at the first step, as urgent at the second, and then once a day at most, whatever `urgent_repeat_s` says. When the service has restarted the Pi and that did not help, it is sent once more, as urgent at once. If only the service is restarted while this goes on, the alert is shown again after 15 minutes, as urgent as it was, and no further message is sent before the day has passed. If you restart the Pi, it begins anew with the warning. Once a device has given a reading, the next time Bluetooth gets stuck is a new problem and is told without waiting for the day to pass. If the devices turn out to be away it is lowered to a warning that says so, and one failed connection does not raise it again. Every step is in the events. Bluetooth that is off is switched on when the service starts, and if that fails it is tried again every minute. This acts on the Pi only, never on a device, so it does not depend on `allow_writes`; turn it off with `recover = false` under `[bluetooth]`. See [Bluetooth that gets stuck](docs/bench-setup.md#9-bluetooth-that-gets-stuck). Not tried on a Pi yet.
+- When no device has given a reading for 15 minutes and Bluetooth on the Pi may be stuck, the service switches it off and on, and on request also runs a command to restart the Bluetooth service, then one to restart the Pi. If that does not help it is repeated less and less often, in the end every 6 hours. These pauses go on when the service is restarted, and end with a restart of the Pi or when readings have lasted for 6 hours. If Bluetooth sticks again before that, it is the same problem: the next step follows, but after a whole round no sooner than an hour after its last step. One device that reads is enough for nothing to be done. The signs that Bluetooth is stuck must last: one failed connection is not enough. If other Bluetooth devices are heard and only yours are missing, they are out of range or off, and nothing is done either. What was heard counts for 5 minutes: with many devices, where the only other Bluetooth device nearby is heard every 20 minutes or less often, Bluetooth can be switched off and on, and `recovery_command` run, although nothing is wrong with it; the Pi is not restarted then. The Pi is not restarted if any Bluetooth device, yours or not, was heard in the last 2 hours; a reading counts too. It is restarted only when it has been up for 6 hours; 12, then 24 hours after restarts that did not help. So a Pi that hears devices but cannot connect to one is not restarted by itself; the alert still tells you. Where no Bluetooth device at all is heard, the service cannot tell the two apart, so it also happens when the devices are far away. You get the alert `bluetooth_recovery` at the first step, as urgent at the second, and then once a day at most, whatever `urgent_repeat_s` says. When the service has restarted the Pi and that did not help, it is sent once more, as urgent at once. If only the service is restarted while this goes on, the alert is shown again after a few polls, as urgent as it was, and no further message is sent before the day has passed. If you restart the Pi, it begins anew with the warning. When readings are back, the alert stays, as a warning that says so, and ends when they have lasted for 6 hours. Only after that is the next time that Bluetooth gets stuck told as a new problem, without waiting for the day to pass. If the devices turn out to be away it is lowered to a warning that says so, and one failed connection does not raise it again. Every step is in the events. Bluetooth that is off is switched on when the service starts, and if that fails it is tried again every minute. This acts on the Pi only, never on a device, so it does not depend on `allow_writes`; turn it off with `recover = false` under `[bluetooth]`. See [Bluetooth that gets stuck](docs/bench-setup.md#9-bluetooth-that-gets-stuck). Not tried on a Pi yet.
 - Each battery is controlled by itself. Do not enable `allow_writes` for batteries wired in series: one of them switching charging off stops the whole string, and the service does not coordinate them.
 - `hold_open` keeps a charger's connection open all the time, and those connections come on top of `max_parallel`. It is refused for chargers that share one Bluetooth module.
 - With several devices of a kind, alerts start with the device's name.

@@ -35,4 +35,15 @@ Nothing in the hardening plan (docs/superpowers/plans/2026-12-27-hardening.md) h
 - How long the hourly catch-up, the removal of old readings and the long charts take on the Pi.
 - The clock the Pi has at boot (no real-time clock): whether the system restores a saved time at boot (fake-hwclock).
 - The page: what gzip costs on the Pi, and how it behaves over a slow real radio link.
+- The adapter after it was switched off and on, and after `bluetooth.service` was restarted, with the service running on in the same process: scan, connect, and a charger with `hold_open`.
+- More than one connection while a scan runs.
+- The limit of 10 s for a connect with a weak signal, and the copied connect.
+- How often BlueZ reports the same neighbour again during a long scan: what was heard counts for 5 minutes.
+- A call that timed out and whose disconnect still runs when the next connect begins.
+- SIGTERM with a stuck adapter: how long stopping takes, the requests for more time, and "charge on" for the warm batteries. Also during a reboot that the service has started.
+- The upgrade itself, with the real database and config, and going back.
+- The charge for a low cell, the discharge guard and the cold hold on a real battery.
+- ntfy and the dead-man service for real, with Wi-Fi off for some hours.
+- The lock file (`snapshot` while the service runs), `restore` as root, and a backup stick that is unplugged.
+- How long the largest history request takes on a Pi Zero 2 W, and whether it holds up the service.
 - The memory limit: that the memory controller can be switched on, and what the service uses on the Pi, also during a backup.
