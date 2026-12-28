@@ -781,7 +781,6 @@ class ChargerMonitor(DeviceMonitor):
             decision=NO_DECISION, limits=UNKNOWN_LIMITS, soc_24h_ago=None,
             cell_temp_rise_per_min=None, max_full_ah=None, charger_enabled=True,
             shore_power_in_storage=False, age_known=self.reading_at is not None,
-            clock_trusted=self._rt.clock.trusted,
         )
 
 
@@ -1541,7 +1540,6 @@ class BatteryMonitor(DeviceMonitor):
             limits_unread_s=self._limits_unread_s(mono),
             limits_refused=self.limits_refused,
             limits_refused_before=self._refused_before,
-            clock_trusted=self._rt.clock.trusted,
         )
 
     def _soc_24h_ago(self, wall: float) -> int | None:

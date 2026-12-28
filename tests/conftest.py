@@ -2,7 +2,7 @@
 import bleak
 import pytest
 
-from bluepowmon import adapter
+from bluepowmon import adapter, clock
 
 
 @pytest.fixture(autouse=True)
@@ -22,3 +22,9 @@ def no_bluetooth(monkeypatch):
     monkeypatch.setattr(adapter, "system_adapter", adapter.NoAdapter)
     yield
     assert reached == [], "the test reached for Bluetooth"
+
+
+@pytest.fixture(autouse=True)
+def made_up_boot(monkeypatch):
+    """The same on each computer. A test that needs another one gives it to the Service."""
+    monkeypatch.setattr(clock, "read_boot_id", lambda: "made-up-boot")

@@ -1288,43 +1288,37 @@ def test_an_alert_present_after_a_restart_is_sent_once_and_not_at_each_reading(w
     assert look(1920) == ["repeat"]
 
 
-@pytest.mark.parametrize("reboot, trusted, after, sent", [
-    # only the service has restarted: the monotonic clock goes on, and it needs no trust
-    (False, False, 300, False), (False, False, 3599, False), (False, False, 3600, True),
-    (False, True, 300, False), (False, True, 3 * HOUR, True),
-    # after a reboot only a clock that is trusted, now and at the message, can tell
-    (True, True, 600, False), (True, True, 3599, False), (True, True, 3600, True),
-    (True, True, -60, True), (True, False, 600, True)])
-def test_what_was_sent_within_an_hour_is_not_sent_again_after_a_restart(
-        reboot, trusted, after, sent):
+@pytest.mark.parametrize("reboot, after, sent", [
+    # only the service has restarted, so the monotonic clock goes on
+    (False, 300, False), (False, 3599, False), (False, 3600, True), (False, 3 * HOUR, True),
+    # after a reboot it is always sent
+    (True, 600, True), (True, 3599, True), (True, 3600, True), (True, -60, True)])
+def test_what_was_sent_within_an_hour_is_not_sent_again_after_a_restart(reboot, after, sent):
     eng = recurring(URGENT_LOW, LOW)  # it was sent at 2400, and here again at 4200
-    assert kinds(eng.evaluate(ctx(mono=4200, clock_trusted=True, **URGENT_LOW)),
-                 "soc_urgent") == ["repeat"]
+    assert kinds(run(eng, [4200], **URGENT_LOW), "soc_urgent") == ["repeat"]
     eng = engine(saved=json.loads(json.dumps(eng.snapshot())), soc_low_hold_s=0,
                  soc_urgent_hold_s=0, boot_id="boot-2" if reboot else "boot-1")
     at = 4200 + after
     mono, wall = 20 if reboot else at, WALL + at
 
     def look(later):
-        return kinds(eng.evaluate(ctx(mono=mono + later, wall=wall + later,
-                                      clock_trusted=trusted, **URGENT_LOW)), "soc_urgent")
+        return kinds(eng.evaluate(ctx(mono=mono + later, wall=wall + later, **URGENT_LOW)),
+                     "soc_urgent")
 
     assert look(0) == (["returned"] if sent else [])
     assert look(1799) == [] and look(1800) == ["repeat"]  # the usual repeat
 
 
-@pytest.mark.parametrize("trusted", [False, True])
-@pytest.mark.parametrize("sent_at, trusted_then", [(45, False), (400, True)])
-@pytest.mark.parametrize("first", [44, 45, 600, 3600, 3700])
-def test_an_alert_is_sent_after_a_reboot_with_the_same_restored_clock(
-        sent_at, trusted_then, first, trusted):
+@pytest.mark.parametrize("later", [0, 300, 1800, 2 * HOUR, 72 * HOUR])
+@pytest.mark.parametrize("sent_at", [45, 400])
+@pytest.mark.parametrize("first", [44, 45, 360, 600, 3600, 3700])
+def test_an_alert_is_sent_after_a_reboot_whatever_the_clocks_say(sent_at, first, later):
     """Without network and a clock of its own, the Pi can begin each time at the same moment,
-    however long it was off. A clock that goes on steadily is trusted then."""
+    however long it was off, and that can be soon after the message."""
     eng = recurring(URGENT_LOW, LOW, start=-2400 + sent_at - 1800)
-    assert kinds(eng.evaluate(ctx(mono=sent_at, clock_trusted=trusted_then, **URGENT_LOW)),
-                 "soc_urgent") == ["repeat"]
+    assert kinds(run(eng, [sent_at], **URGENT_LOW), "soc_urgent") == ["repeat"]
     eng = engine(saved=eng.snapshot(), boot_id="boot-2", soc_low_hold_s=0, soc_urgent_hold_s=0)
-    assert kinds(eng.evaluate(ctx(mono=first, clock_trusted=trusted, **URGENT_LOW)),
+    assert kinds(eng.evaluate(ctx(mono=first, wall=WALL + later + first, **URGENT_LOW)),
                  "soc_urgent") == ["returned"]
 
 
@@ -1338,15 +1332,18 @@ def test_a_run_whose_boot_is_not_known_counts_as_a_new_boot(before, now):
 def test_a_jump_of_the_wall_clock_does_not_matter_within_a_boot():
     eng = engine(saved=recurring(URGENT_LOW, LOW).snapshot(), soc_low_hold_s=0,
                  soc_urgent_hold_s=0)
-    assert eng.evaluate(ctx(mono=2700, wall=WALL + 1e7, clock_trusted=True, **URGENT_LOW)) == []
+    assert eng.evaluate(ctx(mono=2700, wall=WALL + 1e7, **URGENT_LOW)) == []
 
 
 @pytest.mark.parametrize("sent", [
-    None, [], {"soc_urgent": None}, {"soc_urgent": [1]}, {"soc_urgent": [WALL, 2400]},
-    {"soc_urgent": [WALL, "x", "boot-1"]}, {"soc_urgent": [WALL, 2400, 1]},
-    {"soc_urgent": ["x", 2400, "boot-1"]}, {"soc_urgent": [math.nan, math.nan, "boot-1"]},
-    {"soc_urgent": [math.inf, 0, "boot-1"]}, {"other": [1, 2, "boot-1"]}])
-def test_a_saved_time_that_makes_no_sense_does_not_hold_back_an_alert(sent):
+    None, [], {"soc_urgent": None}, {"soc_urgent": [2400]}, {"soc_urgent": ["x", "boot-1"]},
+    {"soc_urgent": [2400, 1]}, {"soc_urgent": [math.nan, "boot-1"]},
+    {"soc_urgent": [math.inf, "boot-1"]}, {"soc_urgent": [-1, "boot-1"]},
+    {"other": [2400, "boot-1"]},
+    # as earlier versions saved it, with the wall time
+    {"soc_urgent": [WALL + 2400, 2400]}, {"soc_urgent": [2400, 2400]},
+    {"soc_urgent": [WALL + 2400, 2400, "boot-1"]}, {"soc_urgent": [None, 2400, "boot-1"]}])
+def test_a_saved_time_that_cannot_be_used_does_not_hold_back_an_alert(sent):
     snap = {**recurring(URGENT_LOW, LOW).snapshot(), "sent": sent}
     eng = engine(saved=snap, soc_low_hold_s=0, soc_urgent_hold_s=0)
     assert kinds(run(eng, [2700], **URGENT_LOW), "soc_urgent") == ["returned"]
@@ -1359,13 +1356,12 @@ def test_the_time_of_a_message_is_saved_for_recurring_urgent_alerts_only():
     assert eng.snapshot()["sent"] == {}  # so nothing is written for the repeats
     eng = recurring(URGENT_LOW, LOW)
     before = eng.snapshot()
-    # without a wall time, because the clock was not trusted
-    assert before["sent"] == {"soc_urgent": [None, 2400, "boot-1"]}
+    assert before["sent"] == {"soc_urgent": [2400, "boot-1"]}
     run(eng, [2460, 2520], **URGENT_LOW)
     assert eng.snapshot() == before
     # a repeat counts too
-    assert kinds(run(eng, [4200], clock_trusted=True, **URGENT_LOW), "soc_urgent") == ["repeat"]
-    assert eng.snapshot()["sent"] == {"soc_urgent": [WALL + 4200, 4200, "boot-1"]}
+    assert kinds(run(eng, [4200], **URGENT_LOW), "soc_urgent") == ["repeat"]
+    assert eng.snapshot()["sent"] == {"soc_urgent": [4200, "boot-1"]}
 
 
 def test_a_recurring_warning_present_after_a_restart_is_not_sent_again():

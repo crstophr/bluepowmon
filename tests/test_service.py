@@ -4103,8 +4103,8 @@ async def test_a_stage_that_fails_twice_in_a_poll_counts_once(clock, store, monk
 @pytest.mark.parametrize("boot_id, messages", [("boot-1", 24), (None, 288)])
 async def test_a_service_that_restarts_all_day_does_not_send_an_alert_each_time(
         clock, store, boot_id, messages):
-    """The clock is not trusted in the first 5 minutes of each run. Without a boot id each run
-    could be that of a new boot, and then a message too many is better than none."""
+    """Without a boot id each run could be that of a new boot, and then a message too many is
+    better than none."""
     store.set_state("alerts", json.dumps({
         "active": {"soc_urgent": "urgent"}, "recurring": ["soc_urgent"]}))
 
@@ -4143,3 +4143,35 @@ async def test_a_reboot_with_the_same_restored_clock_sends_the_alert(store, firs
     assert sent[0] == [("returned", 45)] and sent[1][-1] == ("returned", first)
     # without a reading it is also repeated, 30 minutes after a start
     assert [kind for kind, _ in sent[1][:-1]] == (["repeat"] if first == 3600 else [])
+
+
+async def test_a_pi_that_keeps_rebooting_sends_the_alert_at_each_boot(store):
+    """Without network the clock begins each time at the same saved time, a few minutes after
+    the first message. The first reading comes after 6 minutes, when a steady clock is trusted,
+    and the Pi reboots before the next repeat."""
+    store.set_state("alerts", json.dumps({
+        "active": {"soc_urgent": "urgent"}, "recurring": ["soc_urgent"]}))
+
+    async def boot(name, wall, first):
+        clock = Clock()
+        clock.mono_t, clock.wall_t = 20.0, wall
+        b = FakeBattery([DriverError("away")])
+        rig = Rig(clock, store, config(mode="travel"), b, boot_id=lambda: name)
+        while clock.mono_t < first:
+            await rig.svc.poll_once()
+            clock.advance(min(60, first - clock.mono_t))
+        b._script._items[:] = [bat(14)]
+        await rig.polls(3)
+        assert rig.svc.clock_trusted
+        return [e.kind for e in rig.rec.events if e.key == "soc_urgent"]
+
+    assert await boot("first", WALL0, 400) == ["returned"]
+    sent = [await boot(f"boot-{n}", WALL0 + 400 + 180, 360) for n in range(300)]
+    assert sent == [["returned"]] * 300
+
+
+def test_no_test_reads_the_boot_id_of_this_computer(clock, store):
+    """See conftest.py."""
+    svc = Service(config(), {"battery": FakeBattery([bat()])}, store, Dispatcher(store, []),
+                  mono=clock.mono, wall=clock.wall)
+    assert svc._rt.boot_id == "made-up-boot"

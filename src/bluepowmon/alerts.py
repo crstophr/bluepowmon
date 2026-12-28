@@ -85,7 +85,6 @@ class Context:
     limits_refused: ColdLimits | None = None  # NaN: not known which
     # that was before the service restarted, and they have not been read since
     limits_refused_before: bool = False
-    clock_trusted: bool = False  # whether wall can be compared with times of an earlier run
 
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
@@ -686,11 +685,11 @@ class AlertEngine:
         self._unseen: set[str] = set()
         # likewise, and there has been no reading yet
         self._unread: set[str] = set()
-        # when the last message about each urgent alert was made: wall time, None if the clock
-        # was not trusted; monotonic time; and the boot that this one belongs to. Persisted
-        # for the recurring ones, so it changes the saved state only when one is sent
-        self._sent: dict[str, tuple[float | None, float, str | None]] = {}
-        self._sent_before: dict[str, tuple[float | None, float, str | None]] = {}  # last run
+        # the monotonic time of the last message about each urgent alert, and the boot that it
+        # belongs to. Persisted for the recurring ones, so it changes the saved state only
+        # when one is sent
+        self._sent: dict[str, tuple[float, str | None]] = {}
+        self._sent_before: dict[str, tuple[float, str | None]] = {}  # by an earlier run
         self._cold_warm_since: float | None = None
         self._messages: dict[str, str] = {}
         if saved:
@@ -765,12 +764,10 @@ class AlertEngine:
         sent = saved.get("sent")
         if isinstance(sent, dict):
             for key, at in sent.items():
-                if key not in self._recurring or not isinstance(at, list) or len(at) != 3:
-                    continue
-                wall, mono, boot_id = at
-                if ((wall is None or _is_time(wall)) and _is_time(mono)
-                        and (boot_id is None or isinstance(boot_id, str))):
-                    self._sent[key] = (wall, mono, boot_id)
+                # an earlier version also saved the wall time: such an entry does not count
+                if (key in self._recurring and isinstance(at, list) and len(at) == 2
+                        and _is_time(at[0]) and isinstance(at[1], str)):
+                    self._sent[key] = (at[0], at[1])
             self._sent_before = dict(self._sent)
         raises = saved.get("raises")
         if isinstance(raises, dict):
@@ -912,26 +909,17 @@ class AlertEngine:
 
     def _sent_lately(self, key: str, ctx: Context) -> bool:
         """Whether an earlier run is known to have sent it within RESTART_QUIET_S: a service
-        that restarts over and over would send it each time. If in doubt it is not."""
-        if key not in self._sent_before:
-            return False
-        wall, mono, boot_id = self._sent_before[key]
-        if boot_id is not None and boot_id == self._boot_id:
-            # Only the service has restarted: the monotonic clock goes on. The wall clock is
-            # not trusted yet in the first minutes of each run
-            return 0 <= ctx.mono - mono < RESTART_QUIET_S
-        if wall is None or not ctx.clock_trusted:
-            return False
-        # It is at least as long ago as this boot. If not by the wall clock, that was set back,
-        # as on a Pi that begins each time with the same saved time
-        return ctx.mono <= ctx.wall - wall < RESTART_QUIET_S
+        that restarts over and over would send it each time. Never after a reboot, or if that
+        is not known: no clock then tells for certain how long ago it was."""
+        mono, boot_id = self._sent_before.get(key, (0.0, None))
+        return (boot_id is not None and boot_id == self._boot_id
+                and 0 <= ctx.mono - mono < RESTART_QUIET_S)
 
     def _tell(self, rule: Rule, v: _View, kind: str, prefix: str = "") -> AlertEvent:
         """A message about an active alert. The time to its next repeat starts."""
         key = rule.key
         if self._active[key] is Tier.URGENT:
-            self._sent[key] = (v.ctx.wall if v.ctx.clock_trusted else None, v.ctx.mono,
-                               self._boot_id)
+            self._sent[key] = (v.ctx.mono, self._boot_id)
         self._last_repeat[key] = v.ctx.mono
         self._told.add(key)
         self._untold.discard(key)
