@@ -15,7 +15,7 @@ import httpx
 import pytest
 from test_renogy import held_charger
 
-from bluepowmon import backup, cli, delivery, keeper, monitor
+from bluepowmon import backup, cli, control_api, delivery, keeper, monitor
 from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import (
@@ -1506,6 +1506,31 @@ def test_a_new_database_begins_with_the_cold_mark(tmp_path, monkeypatch):
     """There is no way to tell a first start from a file that was lost."""
     assert run_once(tmp_path, monkeypatch, between()) == []
     assert run_once(tmp_path, monkeypatch, FakeBattery([bat(45, on=False, temp=2.0)])) == [True]
+
+
+def test_a_first_start_tells_nothing(tmp_path, monkeypatch, caplog):
+    seen = []
+
+    def look(svc):
+        api = control_api.ControlApi(svc, svc._store, svc._file.db_path)
+        seen.append(api.status()["service"]["faults"])
+        seen.append([e["key"] for e in svc._store.events(0)])
+
+    run_once(tmp_path, monkeypatch, FakeBattery([bat(55)]), look)
+    assert seen == [[], []] and "missing" not in caplog.text
+
+
+def test_the_mode_after_the_database_file_was_lost(tmp_path, monkeypatch):
+    taken = make_backup(tmp_path, {"battery": {"mode": "travel"}})
+    cold = between()
+    mode, facts = run_until_replaced(tmp_path, monkeypatch, cold)
+    assert mode == "travel" and cold.writes == []
+    assert facts["restored"] == {
+        "at": facts["restored"]["at"], "backup": backup.taken_at(taken), "kept": None,
+        "options": True, "from_backup": True}
+    with contextlib.closing(sqlite3.connect(tmp_path / "x.db")) as db:
+        [(told,)] = db.execute("SELECT message FROM events WHERE key = 'database_repaired'")
+    assert "file was missing" in told and "mode of battery: travel" in told
 
 
 @pytest.mark.parametrize("readable", [True, False])

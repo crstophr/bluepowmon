@@ -81,9 +81,12 @@ def date_of(source: Path) -> str:
     return datetime.fromtimestamp(taken, UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _restored(now: float, source: Path | None, aside: Path, options: bool) -> dict[str, object]:
-    """options: the saved options, such as the mode, are those of a backup."""
-    return {"at": now, "backup": source and backup.taken_at(source), "kept": str(aside),
+def _restored(now: float, source: Path | None, aside: Path | None,
+              options: bool) -> dict[str, object]:
+    """aside: see backup.kept_as. options: the saved options, such as the mode, are those of a
+    backup."""
+    return {"at": now, "backup": source and backup.taken_at(source),
+            "kept": None if aside is None else str(aside),
             "options": options and source is not None,
             # "backup" is None too if the name of the source does not tell its time
             "from_backup": source is not None}
@@ -143,7 +146,7 @@ def mode_text(devices: Iterable[Device], options: str | None) -> str:
                      for name, mode in modes_of(devices, options).items())
 
 
-def fill_restored(store: Store, source: Path, aside: Path, now: float,
+def fill_restored(store: Store, source: Path, aside: Path | None, now: float,
                   devices: Iterable[Device], kept: Kept | None = None) -> None:
     """For the command `restore`: what a backup must not bring back, and does not know.
     kept: what a run without the database left beside it, which is not to be used now."""
@@ -385,7 +388,8 @@ class Keeper:
         """The file, or why it cannot be used."""
         try:
             return open_store(self._path, convert=self._unconverted is None and not ending,
-                              new=cold_unknown(self._devices))
+                              new=cold_unknown(self._devices),
+                              backups=lambda: backup.any_in(self._folder))
         except NeedsConversion as exc:
             return self._unconverted or str(exc)
         except ConversionBrokenOff as exc:
@@ -577,7 +581,8 @@ class Keeper:
         in_backup = _own_of(_saved_backup_state(store.get_state(BACKUP_KEY)))
         own = [] if choice is None else _own_after(
             keep.own if choice.ours else in_backup, choice.source)
-        restored = _restored(keep.now, source, aside, options=keep.options_lost)
+        old = backup.kept_as(self._path, aside)
+        restored = _restored(keep.now, source, old, options=keep.options_lost)
         store.clear_outbox()  # what was waiting when the backup was made
         saved = [*store.states(), *(() if self._carried is None else self._carried.batteries)]
         # without any in keep.state there were none, or they are lost
@@ -585,23 +590,24 @@ class Keeper:
                    **replaced_state(self._devices, keep.state, keep.state_complete, saved),
                    BACKUP_KEY: _backup_text(source, own, restored)},
                   keep.rescued.changes, keep.rescued.outbox)
-        event = self._repaired_event(keep, choice, aside, *options)
+        event = self._repaired_event(keep, choice, old, *options)
         Dispatcher(store, []).enqueue([event])
         store.add_event(event.wall, event.device, event.key, event.tier.value, event.kind,
                         event.message)
         log.warning("%s", event.message)
 
-    def _repaired_event(self, keep: _Kept, choice: backup.Choice | None, aside: Path,
+    def _repaired_event(self, keep: _Kept, choice: backup.Choice | None, aside: Path | None,
                         options_from: Path | None, options: str | None) -> AlertEvent:
+        was = "The database file was missing" if aside is None else "The database was damaged"
         if choice is None:
-            text = ("The database was damaged. There was no good backup, so the history starts "
+            text = (f"{was}. There was no good backup, so the history starts "
                     f"again. Files in {self._folder} from before are not removed")
         else:
             source, newer = choice.source, choice.newer
             taken, newest = backup.taken_at(source), keep.rescued.newest
             missing = "" if taken is None or newest is None or newest <= taken else (
                 f" ({(newest - taken) / backup.DAY_S:.1f} days)")
-            text = (f"The database was damaged. It was replaced by the backup of "
+            text = (f"{was}. It was replaced by the backup of "
                     f"{date_of(source)}; readings since then are missing{missing}")
             if newer:
                 why = ("it is not one that the damaged database had made" if choice.ours else
@@ -613,8 +619,10 @@ class Keeper:
                 text += (". The mode and the other options are those of the backup of "
                          f"{date_of(options_from)} ({mode_text(self._devices, options)}), except "
                          "what was changed since the start")
+        if aside is not None:
+            text += f". The damaged file is kept as {aside}"
         return AlertEvent(wall=keep.now, key="database_repaired", tier=Tier.URGENT, kind="note",
-                          message=f"{text}. The damaged file is kept as {aside}")
+                          message=text)
 
     # --- hourly summaries ----------------------------------------------------------------
 

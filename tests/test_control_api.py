@@ -2122,6 +2122,10 @@ async def test_a_replaced_database_is_a_fault_for_a_week(rig):
     assert fault(rig, "database_repaired")["message"] == (
         "The database was damaged and there was no good backup, so the history starts again "
         "and earlier readings are missing")
+    restored["kept"] = None
+    assert fault(rig, "database_repaired")["message"] == (
+        "The database file was missing and there was no good backup, so the history starts "
+        "again and earlier readings are missing")
     del restored["from_backup"]  # by a version that did not save it
     assert fault(rig, "database_repaired")["message"] == (
         "The database was replaced, so readings may be missing")

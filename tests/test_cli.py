@@ -678,6 +678,8 @@ def test_restore_without_a_database(tmp_path, backups, capsys):
     (tmp_path / "x.db").unlink()
     assert cli.main(["restore", "--config", write_config(tmp_path)]) == 0
     assert mark_of(tmp_path) == ["new"] and "kept as" not in capsys.readouterr().out
+    with contextlib.closing(Store(str(tmp_path / "x.db"))) as store:
+        assert json.loads(store.get_state("backup"))["restored"]["kept"] is None
 
 
 # --- the demonstration ----------------------------------------------------------------

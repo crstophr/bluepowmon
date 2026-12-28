@@ -120,6 +120,11 @@ def by_name(folder: Path) -> list[Path]:
     return sorted(found, key=lambda p: p.name, reverse=True)
 
 
+def any_in(folder: Path) -> bool:
+    """OSError if the folder is there but cannot be read."""
+    return bool(by_name(folder))
+
+
 def existing(folder: Path, now: float) -> list[Path]:
     """The backups, the newest first, by name. Those from the future come last."""
     return sorted(by_name(folder), key=lambda p: from_future(p, now))
@@ -267,6 +272,11 @@ def _next_aside(db_path: str, now: float, label: str) -> Path:
     """Where put_aside will put the database, or has put it before it was cut off."""
     free = _free_name(db_path, now, label)
     return next(iter(files_put_aside(db_path)), free) if is_missing(db_path) else free
+
+
+def kept_as(db_path: str, aside: Path) -> Path | None:
+    """For ``fill`` of restore(): where the old database will be; None if it is missing."""
+    return None if is_missing(db_path) and is_missing(str(aside)) else aside
 
 
 def put_aside(db_path: str, now: float, label: str = "corrupt") -> Path:

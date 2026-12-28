@@ -194,7 +194,8 @@ def service_status(
             text = (f"The database was replaced by the backup of {source[:10]} {source[11:16]} "
                     "UTC, so readings since then may be missing")
         elif restored["from_backup"] is False:
-            text = ("The database was damaged and there was no good backup, so the history "
+            was = "file was missing" if restored["kept"] is None else "was damaged"
+            text = (f"The database {was} and there was no good backup, so the history "
                     "starts again and earlier readings are missing")
         else:  # None: not known
             by = " by a backup of unknown date" if restored["from_backup"] else ""

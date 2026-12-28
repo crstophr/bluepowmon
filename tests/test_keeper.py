@@ -1822,6 +1822,36 @@ async def test_an_empty_file_is_replaced_by_the_backup(tmp_path):
         s.store.close()
 
 
+async def test_a_missing_file_is_replaced_by_the_backup(tmp_path):
+    """The card comes back without it."""
+    s = await OnNewCard(tmp_path, None).start()
+    try:
+        assert s.store._db.execute("SELECT COUNT(*) FROM battery").fetchone()[0] > 100
+        assert s.keeper._own == [s.lost[1].name] and s.bat.mode.value == "storage"
+        assert s.repaired().startswith("The database file was missing. It was replaced by the ")
+        assert "(mode of battery: storage)" in s.repaired() and "kept as" not in s.repaired()
+        assert s.svc.backup["restored"]["kept"] is None and kept(s) == []
+    finally:
+        s.store.close()
+
+
+async def test_a_missing_file_without_a_good_backup_is_told_too(tmp_path):
+    s = OnNewCard(tmp_path, None)
+    for path in s.lost:
+        path.write_bytes(b"no database " * 1000)
+    await s.start()
+    try:
+        assert s.repaired() == (
+            "The database file was missing. There was no good backup, so the history starts "
+            f"again. Files in {s.dir} from before are not removed")
+        [found] = [f for f in ControlApi(s.svc, s.store, s.path, wall=s.clock.wall,
+                                         mono=s.clock.mono).status()["service"]["faults"]
+                   if f["key"] == "database_repaired"]
+        assert found["message"].startswith("The database file was missing and there was no good")
+    finally:
+        s.store.close()
+
+
 async def test_a_backup_finished_just_before_a_power_cut_is_its_own(tmp_path):
     """Its name was not on the list yet, only when it was begun."""
     s = await OnNewCard(tmp_path, NEW, keep=9).start()

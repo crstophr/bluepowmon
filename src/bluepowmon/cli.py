@@ -40,6 +40,7 @@ from bluepowmon.notify import HTTP_TIMEOUT_S
 from bluepowmon.safety import OPTIONS_KEY, Kept, Sidecar, take_over
 from bluepowmon.service import Service, build_dispatcher
 from bluepowmon.store import (
+    MISSING,
     ConversionBrokenOff,
     ConversionFailed,
     DatabaseDamaged,
@@ -266,7 +267,8 @@ async def _open_database(cfg: Config) -> _Opened:
     error: Exception
     for last in (False, True):
         try:
-            store = open_store(path, new=cold_unknown(cfg.devices))
+            store = open_store(path, new=cold_unknown(cfg.devices),
+                               backups=lambda: backup.any_in(backup_folder(cfg)))
             try:
                 if kept is not None:
                     take_over(store, sidecar, kept, unknown)
@@ -333,7 +335,8 @@ async def _run(cfg: Config) -> int:
         rescued is None or OPTIONS_KEY not in rescued.state) else set()
     database_error = None if fault is None else str(fault)
     if rescued is not None:
-        database_error = "it is damaged and is being replaced"
+        database_error = (f"{MISSING if str(fault) == MISSING else 'it is damaged'} and is being "
+                          "replaced")
     try:
         http = httpx.AsyncClient(timeout=HTTP_TIMEOUT_S)
         dispatcher = build_dispatcher(cfg, store, http)
@@ -436,7 +439,7 @@ def _restore(cfg: Config, chosen: str | None) -> int:
         aside = backup.restore(
             cfg.db_path, source, never, now=now, label="before-restore",
             fill=lambda store, aside: fill_restored(
-                store, source, aside, now, cfg.devices, kept))
+                store, source, backup.kept_as(cfg.db_path, aside), now, cfg.devices, kept))
         sidecar.remove()
     except (sqlite3.Error, OSError) as exc:
         print(f"error: the backup was not restored: {exc}", file=sys.stderr)

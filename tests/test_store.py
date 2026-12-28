@@ -291,6 +291,24 @@ def test_a_database_put_aside_without_another_in_its_place_is_no_new_start(tmp_p
     assert list(tmp_path.iterdir()) == [aside]
 
 
+def test_a_missing_file_beside_backups_is_no_new_start(tmp_path):
+    db = str(tmp_path / "bluepowmon.db")
+    with pytest.raises(DatabaseDamaged, match="it is missing"):
+        open_store(db, backups=lambda: True)
+    assert list(tmp_path.iterdir()) == []
+
+    def unreadable():
+        raise OSError(5, "Input/output error")
+
+    with pytest.raises(OSError):  # whether there are any is not known
+        open_store(db, backups=unreadable)
+    assert list(tmp_path.iterdir()) == []
+    with pytest.raises(sqlite3.OperationalError):  # the card is away: nothing to replace yet
+        open_store(str(tmp_path / "card" / "bluepowmon.db"), backups=lambda: True)
+    open_store(db, backups=lambda: False).close()
+    open_store(db, backups=unreadable).close()  # not asked when the file is there
+
+
 def test_a_file_that_cannot_be_looked_at_is_not_taken_for_missing(tmp_path, monkeypatch):
     db = str(tmp_path / "bluepowmon.db")
     open_store(db).close()

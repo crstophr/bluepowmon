@@ -962,9 +962,12 @@ def is_corrupt_code(code: int, extra: frozenset[int] = frozenset()) -> bool:
     return (code & 0xFF) in (_CORRUPT_CODES | extra)
 
 
+MISSING = "it is missing"
+
+
 class DatabaseDamaged(sqlite3.DatabaseError):
     """The file cannot be used and must be replaced; it is still there, or was put aside
-    without anything taking its place."""
+    without anything taking its place, or is MISSING although there are backups."""
 
 
 def _check_ours(db: sqlite3.Connection) -> None:
@@ -1044,14 +1047,20 @@ def _create(path: str, state: Mapping[str, str | None]) -> None:
 
 
 def open_store(path: str, convert: bool = True,
-               new: Mapping[str, str | None] | None = None) -> Store:
+               new: Mapping[str, str | None] | None = None,
+               backups: Callable[[], bool] = lambda: False) -> Store:
     """Open the database, or make one if there is none. ``new`` is the state that such a
     one has from its first moment on. DatabaseDamaged if the file must be replaced: see
     backup.restore. Without ``convert``, NeedsConversion for one in the old format.
+    ``backups``: whether there are any. Then a file that is not there was lost, and with it
+    the saved mode: it is no first start. An OSError of it is passed on.
     """
     if is_missing(path):
         if files_put_aside(path):
             raise DatabaseDamaged("it was put aside, and nothing has taken its place")
+        # without the folder the card is not there, and _create says so
+        if os.path.isdir(os.path.dirname(os.path.abspath(path))) and backups():
+            raise DatabaseDamaged(MISSING)
         _create(path, new or {})
     try:
         store = Store(path, convert, existing=True)
