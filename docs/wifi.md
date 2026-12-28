@@ -45,7 +45,7 @@ journalctl -u bluepowmon-net -f
 
 **Upgrading** from a version without this feature, in this order:
 
-1. Upgrade bluepowmon itself, following all the steps under [Upgrading](../README.md#upgrading) in the README. They stop the main service, run `uv sync` (needed, because the `bluepowmon` command itself changed) and start it again. Without that new start, the page has no Wi-Fi part.
+1. Upgrade bluepowmon itself, following all the steps under [Upgrading](upgrading.md). They stop the main service, run `uv sync` (needed, because the `bluepowmon` command itself changed) and start it again. Without that new start, the page has no Wi-Fi part.
 2. Install the packages and the unit as above.
 
 ## Who can use it

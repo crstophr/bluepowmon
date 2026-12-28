@@ -4,7 +4,32 @@ bluepowmon serves a web page that works on a phone and on a laptop. It shows the
 
 It is on by default, on port 8765, without a password. Read [Who can use it](#who-can-use-it) before you put the Pi on a network that other people use.
 
-**Not yet tried** on the Pi, with real devices, on a real phone, or in Safari or Firefox: see [Not tested yet](#not-tested-yet).
+It runs on a Raspberry Pi 2 with a real battery and charger, read only. **Not yet tried** on a real phone, in Safari or Firefox, or for changes to a real device: see [Not tested yet](#not-tested-yet).
+
+## Set a password or close the port
+
+The page and MCP are on by default, **on port 8765 without a password**, also if your config file does not mention them. Anyone who can reach that port, including any device on the same Wi-Fi, can then read your data and change options. If your config has `allow_writes = true`, they can also change battery and charger settings and cut the battery's output. The confirmation on the page or in chat does not stop them.
+
+So do one of these when you [upgrade](upgrading.md), before you start the new version:
+
+- Set a password. Make one with `openssl rand -hex 32` and add it to the config:
+
+  ```toml
+  [server]
+  token = "<token>"
+  ```
+
+- Or close the port, by turning off both:
+
+  ```toml
+  [mcp]
+  enabled = false
+
+  [web]
+  enabled = false
+  ```
+
+Then restart the service. Never forward the port to the internet; from outside your network, use a VPN such as Tailscale.
 
 ## Opening it
 
@@ -22,13 +47,13 @@ If a token is set, the page asks for it: it is the `token` under `[server]` in t
 | Events | Alerts, notes and changes, newest first. On a narrow screen it is not in the menu: tap an alert, or open a device's Events and follow "All events" |
 | Settings | Options of the service, [Wi-Fi](wifi.md), a link to the settings of each device, the unit for temperatures and the remembered token |
 
-An alert that [keeps coming back](../README.md#configuration) stays among the active alerts until it has been away for 6 hours. Its text says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Its later returns are not in Events, except those of an urgent one that were sent.
+An alert that [keeps coming back](configuration.md) stays among the active alerts until it has been away for 6 hours. Its text says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Its later returns are not in Events, except those of an urgent one that were sent.
 
 The [faults of the service](mcp.md#faults-of-the-service), such as a failed backup or alerts that cannot be sent, are on the Overview, not on the screen of a device. While there is no connection, the list stays as it was last received.
 
 The page asks for the latest state every 15 seconds while it is visible, and every 2 seconds for half a minute after a change or "Read now". If two requests in a row fail, it says that there is no connection, or that the Pi answers with an error, so that can take about half a minute. If a device gives no reading twice in a row, its heading says why. Under the mode, the Overview says why it is not carried out at present, for example because the cells are too cold or `allow_writes` is false. "Read now", at the top of a device, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
-A chart of about three weeks or more (on a phone: about two) is drawn from the [hourly summaries](../README.md#what-is-recorded), apart from the newest hours; a shorter one from the readings. Up to the time at which readings were last removed (`keep_days`) it is drawn from the summaries only, so a short range there has one point an hour, and a reading that a wrong clock has dated before that is not a point of its own. Summaries from before the version that keeps them of every value lack most values, so some lines begin later than others.
+A chart of about three weeks or more (on a phone: about two) is drawn from the [hourly summaries](database.md), apart from the newest hours; a shorter one from the readings. Up to the time at which readings were last removed (`keep_days`) it is drawn from the summaries only, so a short range there has one point an hour, and a reading that a wrong clock has dated before that is not a point of its own. Summaries from before the version that keeps them of every value lack most values, so some lines begin later than others.
 
 After an update from a version without these summaries they are made in the background, which can take hours. Until a time is summarised, a long chart leaves it out, except for its last 31 days, and a note below the chart says from when to when. If the summaries of a device cannot be made, the note says that instead.
 
@@ -66,12 +91,7 @@ The page cannot:
 
 The [Wi-Fi service](wifi.md#who-can-use-it) adds to this: its hotspot is open by default, and whoever can use the page can also change Wi-Fi. On an open hotspot others nearby can read the token as your browser sends it, so set a hotspot password too.
 
-To set a token, make one with `openssl rand -hex 32`, add it to the config and restart the service:
-
-```toml
-[server]
-token = "<token>"
-```
+To set a token, see [Set a password or close the port](#set-a-password-or-close-the-port).
 
 | | Without a token | With a token |
 |---|---|---|
@@ -112,9 +132,10 @@ Then open `http://127.0.0.1:8765/`. The demo has two made-up batteries (`house`,
 
 ## Not tested yet
 
-So far the page has been tried only against made-up devices on a PC. Still to be checked:
+The page has been tried against made-up devices on a PC and, read only, on a Raspberry Pi 2 with a real battery and charger, opened from a PC. With 5 days of readings the Pi answered in 0.07 s for the page, 0.27 s for the status and 0.43 s for a chart of 24 hours. Still to be checked:
 
-- the Pi itself: how long an "All" chart takes (`scripts/time_history.py`; on a PC a year of one value of one battery takes about 10 ms) and what the status read costs
+- a change to a setting of a real device
+- the Pi after months of readings: how long an "All" chart takes (`scripts/time_history.py`; on a PC a year of one value of one battery takes about 10 ms)
 - a real phone, including touch and pinch zoom
 - Safari and Firefox
 - keyboard and screen reader use

@@ -1,8 +1,23 @@
 # Bench setup
 
-How to put bluepowmon on a Raspberry Pi for the first bench run. The bench run is the acceptance test described in section 12 of the design spec (`docs/superpowers/specs/2026-12-20-bluepowmon-design.md`). The commands assume a Debian-based Raspberry Pi OS and a user with `sudo`. Nothing here has been tried on hardware for this version of the software.
+How to put bluepowmon on a Raspberry Pi for the first bench run. The bench run is the acceptance test described in section 12 of the design spec (`docs/superpowers/specs/2026-12-20-bluepowmon-design.md`). The commands assume a Debian-based Raspberry Pi OS and a user with `sudo`. A Raspberry Pi 2 was set up this way with an earlier version; not every step has been tried again on hardware for this version of the software.
 
 Keep `allow_writes = false` in the config for the first runs. With it false the service logs what it would send and writes nothing to any device.
+
+## In short
+
+In short, and none of it tried on hardware for this version:
+
+1. On a Zero 2 W use 64-bit Raspberry Pi OS Lite: ready-made packages exist for all dependencies.
+2. Switch Wi-Fi power saving off (`sudo nmcli connection modify <name> 802-11-wireless.powersave 2`, then reboot), or the page and MCP can be slow to reach or not reachable.
+3. Switch the memory controller on, or the unit's memory limit does nothing: [section 2](#2-operating-system).
+4. Install with `uv sync --no-dev --compile-bytecode --python /usr/bin/python3` and then `.venv/bin/python -m compileall -q src`, which makes each start faster ([why](#3-install-the-software)), write the config and install the unit. For a Renogy BT-2 module set `hold_open = true`: [why](#5-config).
+5. Set up the hardware watchdog and a dead-man ping (`deadman_url`): [section 8](#8-hardware-watchdog-and-dead-man-ping).
+6. Optionally, let the service restart Bluetooth or the Pi when Bluetooth is stuck. `recover` under `[bluetooth]` is on by default and switches the adapter off and on; `recovery_command` and `reboot_command` need the polkit rule `deploy/50-bluepowmon.rules` in `/etc/polkit-1/rules.d/`: [section 9](#9-bluetooth-that-gets-stuck).
+
+What goes wrong with the service itself, such as a failed backup or a dead-man ping that does not get through, is listed at the top of the page's Overview, and in `get_status` under [`service.faults`](mcp.md#faults-of-the-service).
+
+The database is checked and backed up every week, and `bluepowmon restore` puts a backup back: see [What is recorded](database.md). To be ready for a dead card, keep the backups on another disk and a copy of the config elsewhere: [Replace a dead SD card](#11-replace-a-dead-sd-card).
 
 ## 1. Hardware
 
@@ -51,7 +66,7 @@ Install `uv` (see https://docs.astral.sh/uv/ for the current method), then clone
 ```
 sudo mkdir -p /opt/bluepowmon
 sudo chown "$USER" /opt/bluepowmon
-git clone <repository-url> /opt/bluepowmon
+git clone https://github.com/crstophr/bluepowmon /opt/bluepowmon
 cd /opt/bluepowmon
 uv sync --no-dev --compile-bytecode --python /usr/bin/python3
 .venv/bin/python -m compileall -q src
