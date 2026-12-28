@@ -190,6 +190,7 @@ class Runtime:
     sleep: Callable[[float], Awaitable[None]]
     driver_timeout_s: float = DRIVER_TIMEOUT_S
     save_options: Callable[[], None] = lambda: None  # write all present overrides
+    keep_safe: Callable[[], None] = lambda: None  # see Service.keep_safe
     # what earlier runs saved could not be read, or was lost, when this one started
     saved_state_lost: bool = False
     # set when the service is stopping: no operation starts any more
@@ -241,6 +242,7 @@ class DeviceMonitor(ABC):
         self._settings_at: float | None = None  # last good settings copy
         self._settings_failed_at: float | None = None  # last failed attempt
         self._saved_state: dict[str, str] = {}  # last text written per state key
+        self.unsaved: set[str] = set()  # the keys that could not be written last time
         self.engine = self._make_engine()
 
     @abstractmethod
@@ -456,14 +458,18 @@ class DeviceMonitor(ABC):
         """Write a state value only when it differs from the last one written
         (a failed write is not recorded, so it is retried next poll).
         durable: see Store.set_state."""
+        self.unsaved.discard(key)
         if self._saved_state.get(key) == text:
             return
+        self.unsaved.add(key)
         self._rt.store.set_state(key, text, durable=durable)
         self._saved_state[key] = text
+        self.unsaved.discard(key)
 
     def state_lost(self) -> None:
         """The store has another database now: write every state again."""
         self._saved_state.clear()
+        self.unsaved.clear()
 
     def save_known(self) -> None:
         """Write the state as it is in this run, whatever is in the store, for a store in
@@ -625,6 +631,9 @@ class BatteryMonitor(DeviceMonitor):
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
+        self._controller_text: str | None = None  # its state as last saved, or tried to
+        # what the database says about refused limits has been read, or is overruled
+        self._refusal_known = not rt.saved_state_lost
         self._latch_synced = False  # a set cold latch is on the disk, by a synced write
         self._latch_clear_at: float | None = None  # clear since then, but not on the disk
         self._limits_warned = False  # that the saved limits cannot be used
@@ -640,7 +649,7 @@ class BatteryMonitor(DeviceMonitor):
         # discharge was switched off on purpose: no alert about it until a reading
         # shows it on again. Set it before the write.
         self.discharge_off_requested = False
-        self._options_unsaved = False  # the return to "auto" is not in the database yet
+        self.options_unsaved = False  # the return to "auto" is not in the database yet
 
     @property
     def allow_writes(self) -> bool:  # type: ignore[override]
@@ -691,7 +700,7 @@ class BatteryMonitor(DeviceMonitor):
         with self.stages.stage("store"):
             if new is not None:
                 self._rt.store.add_battery(self.name, new)
-        if self._options_unsaved:
+        if self.options_unsaved:
             self.save_options()
         if new is not None and new.soc <= max(self.control.low_soc, CHARGING_OFF_MIN_SOC):
             self._end_charging_off(f"at {new.soc}% state of charge")
@@ -758,7 +767,7 @@ class BatteryMonitor(DeviceMonitor):
         self._post([AlertEvent(
             wall=self._rt.wall(), key="charging_resumed", tier=Tier.WARNING, kind="note",
             message=f'Charging option returned from "off" to "auto" {reason}')])
-        self._options_unsaved = True
+        self.options_unsaved = True
         self.save_options()
 
     def save_options(self) -> None:
@@ -768,9 +777,10 @@ class BatteryMonitor(DeviceMonitor):
         except Exception:
             log.warning("%s: options not saved, trying again at the next poll", self.name,
                         exc_info=True)
-            self._options_unsaved = True
+            self.options_unsaved = True
         else:
-            self._options_unsaved = False
+            self.options_unsaved = False
+        self._rt.keep_safe()
 
     # --- what the cold rule must not forget -------------------------------------
 
@@ -779,6 +789,40 @@ class BatteryMonitor(DeviceMonitor):
         look to the next run like limits that have not changed."""
         self._save_controller(stopping)
         self._save_limits()
+        self._rt.keep_safe()
+
+    def safety_state(self) -> dict[str, str]:
+        """What the cold rule needs of this run, as rows of the state for the next one.
+        What this run does not know is left out."""
+        if not self.driver.controls_charge:
+            return {}
+        state = {}
+        if self.controller is not None:
+            state["controller"] = self._controller_text or json.dumps(self.controller.snapshot())
+            state["cold_seen"] = ENDED
+        elif self._load_controller()[1] is not None:  # there may have been a latch
+            state["cold_seen"] = COLD_UNKNOWN
+        else:
+            state["cold_seen"] = self._cold_text(self._coldest_before)
+        if self.limits is not None:
+            state["limits"] = self._limits_text(self.limits)
+        if self.limits_refused is not None:
+            state["limits_refused"] = self._limits_text(self.limits_refused)
+        elif self._refusal_known or self._limits_at is not None:
+            state["limits_refused"] = ENDED
+        return {self._state_key(what): text for what, text in state.items()}
+
+    @property
+    def safety_unsaved(self) -> bool:
+        """The database did not take the last change of what the cold rule needs."""
+        return any(self._state_key(what) in self.unsaved
+                   for what in ("controller", "cold_seen", "limits", "limits_refused"))
+
+    @staticmethod
+    def _cold_text(coldest: float) -> str:
+        if coldest >= COLD_TRIP_RANGE_C[1]:
+            return ENDED
+        return COLD_UNKNOWN if coldest == -math.inf else str(math.floor(coldest))
 
     def _save_controller(self, stopping: bool) -> None:
         """Save the state of the controller or, while there is none, how cold it was.
@@ -802,7 +846,8 @@ class BatteryMonitor(DeviceMonitor):
                 if not stopping and mono - self._latch_clear_at < LATCH_CLEAR_S:
                     latched = True
                     snapshot["cold_latched"] = "1"
-            self._save_state(self._state_key("controller"), json.dumps(snapshot),
+            self._controller_text = json.dumps(snapshot)
+            self._save_state(self._state_key("controller"), self._controller_text,
                              durable=latched and not self._latch_synced)
             self._latch_synced = latched
 
@@ -879,7 +924,7 @@ class BatteryMonitor(DeviceMonitor):
         except Exception:
             log.warning("%s: saved refusal of the cold limits not read", self.name, exc_info=True)
             refused = UNKNOWN_LIMITS
-        self._refused_saved = refused is not None
+        self._refused_saved, self._refusal_known = refused is not None, True
         # limits accepted or refused in this run are newer than that
         if refused is not None and self.limits_refused is None and self._limits_at is None:
             self.limits_refused, self._refused_before = refused, True
@@ -928,13 +973,8 @@ class BatteryMonitor(DeviceMonitor):
         if (not self.driver.controls_charge or coldest >= COLD_TRIP_RANGE_C[1]
                 or coldest >= self._cold_saved):
             return
-        if coldest == -math.inf:
-            text = COLD_UNKNOWN
-        else:
-            coldest = math.floor(coldest)
-            text = str(coldest)
-        self._save_state(self._state_key("cold_seen"), text, durable=True)
-        self._cold_saved = coldest
+        self._save_state(self._state_key("cold_seen"), self._cold_text(coldest), durable=True)
+        self._cold_saved = coldest if coldest == -math.inf else math.floor(coldest)
 
     def _end_cold_seen(self) -> None:
         """The controller has taken over what _save_cold_seen saved. That may go once the
@@ -1000,6 +1040,7 @@ class BatteryMonitor(DeviceMonitor):
         if self.controller is not None:
             self.controller.refuse_limits()
         self._save_limits()  # at once: a restart must not forget it
+        self._rt.keep_safe()
 
     def _start_control(self, limits: ColdLimits, limits_saved: bool) -> None:
         saved, fault = self._load_controller()

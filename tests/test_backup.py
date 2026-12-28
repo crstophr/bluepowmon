@@ -481,5 +481,54 @@ def test_tidy_removes_damaged_files_only_when_space_is_short(tmp_path, monkeypat
     assert "x.db.partial" not in names(tmp_path) and "x.db.corrupt-9" in names(tmp_path)
     monkeypatch.setattr(backup.shutil, "disk_usage", lambda p: usage(0, 0, 499_999_999))
     backup.tidy(str(db))
-    assert names(tmp_path) == ["x.db", "x.db.before-restore-1", "x.db.corrupt-11",
-                               "x.db.corrupt-12", "x.db.corrupt-notes"]
+    assert names(tmp_path) == ["x.db", "x.db.before-restore-1", "x.db.corrupt-12",
+                               "x.db.corrupt-notes"]
+
+
+def test_tidy_makes_the_space_that_a_copy_needs(tmp_path, monkeypatch):
+    """The oldest first, and only as many as that takes."""
+    db = tmp_path / "x.db"
+    db.write_bytes(b"")
+    for n in (9, 10, 11, 12):
+        (tmp_path / f"x.db.corrupt-{n}").write_bytes(b"")
+    usage = namedtuple("usage", "total used free")
+    needs = 2_600_000_000
+
+    def free(_path):
+        gone = 4 - len(list(tmp_path.glob("*.corrupt-*")))
+        return usage(0, 0, 1_000_000_000 + 800_000_000 * gone)
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", free)
+    backup.tidy(str(db))
+    assert len(names(tmp_path)) == 5
+    monkeypatch.setattr(backup, "_space_needed", lambda path: needs)
+    backup.tidy(str(db), db, tmp_path / "backups")
+    assert names(tmp_path) == ["x.db", "x.db.corrupt-11", "x.db.corrupt-12"]
+    needs = 10**12
+    backup.tidy(str(db), db)
+    assert names(tmp_path) == ["x.db", "x.db.corrupt-12"]  # the newest, whatever is needed
+
+
+def test_tidy_deletes_nothing_for_a_copy_on_another_disk(tmp_path, monkeypatch):
+    db, folder = tmp_path / "x.db", tmp_path / "stick"
+    db.write_bytes(b"")
+    folder.mkdir()
+    for n in (9, 10):
+        (tmp_path / f"x.db.corrupt-{n}").write_bytes(b"")
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(backup.shutil, "disk_usage", lambda p: usage(0, 0, 10**9))
+    monkeypatch.setattr(backup, "_space_needed", lambda path: 10**10)
+    real = backup.Path.stat
+    monkeypatch.setattr(backup.Path, "stat", lambda self, **kw: (
+        namedtuple("stat", "st_dev st_mode")(-1, real(self, **kw).st_mode)
+        if self == folder else real(self, **kw)))
+    backup.tidy(str(db), db, folder)
+    assert len(list(tmp_path.glob("*.corrupt-*"))) == 2
+
+
+def test_a_file_put_aside_with_a_clock_that_went_back_is_the_newest(tmp_path):
+    db = tmp_path / "x.db"
+    (tmp_path / f"x.db.corrupt-{int(NOW) + 500}").write_bytes(b"old")
+    db.write_bytes(b"new")
+    aside = backup.put_aside(str(db), NOW)
+    assert backup.files_put_aside(str(db))[0] == aside and aside.read_bytes() == b"new"

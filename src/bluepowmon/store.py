@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS hourly_progress (
 """
 
 HOUR_S = 3600
+BACKUP_KEY = "backup"  # state key; see keeper.py
 DROP_ROWS = 2000  # summaries deleted at a time
 
 
@@ -106,6 +107,11 @@ def _columns(db: sqlite3.Connection, table: str) -> list[str]:
 
 class NeedsConversion(sqlite3.OperationalError):
     """The database has the old format, and converting it was not allowed."""
+
+
+class ConversionBrokenOff(sqlite3.OperationalError):
+    """The disk failed during the conversion; the database is unchanged. That can pass, but
+    each try rewrites most of the file."""
 
 
 class ConversionFailed(sqlite3.OperationalError):
@@ -134,6 +140,11 @@ def _migrate(db: sqlite3.Connection, convert: bool) -> None:
     except BaseException as exc:
         if db.in_transaction:
             db.rollback()  # the renames must not survive a failed rebuild
+        if isinstance(exc, sqlite3.DatabaseError) and is_corrupt(exc, _DISK_CODES):
+            if not is_corrupt(exc):
+                raise ConversionBrokenOff(
+                    f"its conversion to the present format was broken off: {exc}") from exc
+            raise
         # these can pass, so that is tried again
         if isinstance(exc, sqlite3.DatabaseError) and not is_corrupt(exc, _PASSING_CODES):
             raise ConversionFailed(
@@ -249,7 +260,9 @@ class _Connection(sqlite3.Connection):
 
 
 class Store:
-    def __init__(self, path: str, convert: bool = True) -> None:
+    def __init__(self, path: str, convert: bool = True, existing: bool = False) -> None:
+        """existing: DatabaseDamaged if the file is not a database of this program. Without
+        it such a file, also an empty one, is made into one."""
         self.in_memory = path == ":memory:"
         # the first error that says the file is damaged; the caller got it as well
         self.damaged: sqlite3.DatabaseError | None = None
@@ -262,6 +275,8 @@ class Store:
         self._db.on_damage = self.note_damage
         try:
             self._db.execute("PRAGMA busy_timeout=2000")
+            if existing:
+                _check_ours(self._db)
             if path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
                 # NORMAL is safe in WAL mode (a power cut can lose the last
@@ -820,9 +835,9 @@ class Store:
 # Only these mean the file itself is damaged; locked, full or I/O errors must
 # not cost the owner their state and history.
 _CORRUPT_CODES = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+_DISK_CODES = frozenset({sqlite3.SQLITE_IOERR})
 _PASSING_CODES = frozenset({
-    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_IOERR,
-    sqlite3.SQLITE_CANTOPEN})
+    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN})
 
 
 def is_corrupt(exc: sqlite3.DatabaseError, extra: frozenset[int] = frozenset()) -> bool:
@@ -837,6 +852,17 @@ def is_corrupt_code(code: int, extra: frozenset[int] = frozenset()) -> bool:
 class DatabaseDamaged(sqlite3.DatabaseError):
     """The file cannot be used and must be replaced; it is still there, or was put aside
     without anything taking its place."""
+
+
+def _check_ours(db: sqlite3.Connection) -> None:
+    """An empty file is a sound database to SQLite, but to us one that was lost: with new
+    tables in it, it would look as if there had never been a cold cell. Every version of
+    this program has made the table ``state``."""
+    found = {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "state" not in found and not any(
+            t in found and "device" not in _columns(db, t) for t in _TABLES):
+        raise DatabaseDamaged("it is empty" if not found else
+                              "it does not have the tables of this program")
 
 
 def files_put_aside(path: str, labels: str = "corrupt|before-restore") -> list[Path]:
@@ -892,7 +918,8 @@ def _create(path: str, state: Mapping[str, str | None]) -> None:
     partial = path + ".partial"
     try:
         remove_partial(partial)
-        complete(partial, lambda store: store.put(state))
+        # the backups in the folder, if there are any, are of another database
+        complete(partial, lambda store: store.put({BACKUP_KEY: '{"own": []}', **state}))
         for suffix in ("-wal", "-shm"):  # never let a stale WAL meet the new file
             with contextlib.suppress(FileNotFoundError):
                 os.remove(path + suffix)
@@ -914,7 +941,7 @@ def open_store(path: str, convert: bool = True,
             raise DatabaseDamaged("it was put aside, and nothing has taken its place")
         _create(path, new or {})
     try:
-        store = Store(path, convert)
+        store = Store(path, convert, existing=True)
     except sqlite3.DatabaseError as exc:
         if is_corrupt(exc):
             raise DatabaseDamaged(str(exc)) from exc

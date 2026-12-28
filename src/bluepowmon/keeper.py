@@ -23,9 +23,12 @@ from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, Device
 from bluepowmon.monitor import DeviceMonitor, cold_unknown, replaced_state, state_key, wait_first
 from bluepowmon.notify import Dispatcher
-from bluepowmon.service import OPTIONS_KEY, Service
+from bluepowmon.safety import DONE_KEY, OPTIONS_KEY, Kept, Sidecar
+from bluepowmon.service import Service
 from bluepowmon.store import (
+    BACKUP_KEY,
     HOUR_S,
+    ConversionBrokenOff,
     ConversionFailed,
     DatabaseDamaged,
     NeedsConversion,
@@ -47,16 +50,17 @@ FIRST_BACKUP_S = 3600  # after the start, if there is no backup yet
 BACKUP_RETRY_S = 86400  # after a failure
 REPAIRS_MAX = 3  # in REPAIRS_S; more would only wear out a card that is failing
 REPAIRS_S = 86400
+REPAIR_LONG_S = 3600  # then the owner is told that it is still going on
+CONVERSIONS_MAX = 3  # in a run, if the disk fails during each
 CUT_OFF_WAIT_S = 3600  # after the start, if a repair did not end in an earlier run
 DOUBT_S = 3600  # after damage that a second look did not confirm, before the next one
 SUMMARY_WAIT_S = 5  # at least, between two pieces of the hourly summaries...
 SUMMARY_WAIT_TIMES = 4  # ...and as many times as long as the last piece took
 CHECKPOINT_PIECES = 4  # that many add about 750 pages to the WAL; see store.checkpoint
-# state key: {"last": last_backup, "last_good": time, "started": time while one is being made,
+# BACKUP_KEY: {"last": last_backup, "last_good": time, "started": time while one is being made,
 # "alerts": the texts of those active, by key, "own": the names of the backups of this
 # database, if there are others that it must not remove, else null, "restored": the last
 # time that a backup took the place of the database, see _restored}
-BACKUP_KEY = "backup"
 FAILED_KEY = "backup_failed"
 _ALERTS = {FAILED_KEY: (Tier.WARNING, "backup failed")}
 _ERROR_MAX = 300  # characters of an error in an alert
@@ -89,12 +93,14 @@ def _in_own(own: list[str] | None, source: Path) -> list[str] | None:
 
 
 def fill_restored(store: Store, source: Path, aside: Path, now: float,
-                  devices: Iterable[Device]) -> None:
-    """For the command `restore`: what a backup must not bring back, and does not know."""
+                  devices: Iterable[Device], kept: Kept | None = None) -> None:
+    """For the command `restore`: what a backup must not bring back, and does not know.
+    kept: what a run without the database left beside it, which is not to be used now."""
     store.clear_outbox()  # sent long ago
     own = _in_own(_own_of(_saved_backup_state(store)), source)
     store.put({**replaced_state(devices, {}, False), BACKUP_KEY: _backup_text(
-        source, own, _restored(now, source, aside, options=True))})
+        source, own, _restored(now, source, aside, options=True)),
+        **({} if kept is None else {DONE_KEY: kept.mark})})
 
 
 def _saved_backup_state(store: Store) -> dict:
@@ -145,16 +151,20 @@ class Keeper:
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
                  mono: Callable[[], float] = time.monotonic,
                  unconverted: str | None = None, damage: str | None = None,
-                 rescued: backup.Salvaged | None = None) -> None:
+                 rescued: backup.Salvaged | None = None, conversions: int = 0,
+                 sidecar: Sidecar | None = None, carried: Kept | None = None) -> None:
         """store: the one that the service and everything else uses. unconverted: the
         database has the old format, and this is how converting it failed. damage: what is
         wrong with a damaged one; then ``rescued`` is what could be saved of it, and its
-        state was in the store, in memory, when the service was made."""
+        state was in the store, in memory, when the service was made. conversions: how often
+        that was broken off by the disk. sidecar: another place for what must not be forgotten
+        than beside the database. carried: see Service.keep_in."""
         self._service = service
         self._store = store
         self._path = cfg.db_path
         self._devices = cfg.devices
         self._unconverted = unconverted
+        self._conversions = conversions
         self._sleep = sleep
         self._mono = mono
         self._backups = cfg.backup
@@ -178,6 +188,7 @@ class Keeper:
         self._restored: dict[str, object] | None = None
         self._own: list[str] | None = None
         store.on_damage = self._wake.set
+        service.keep_in(sidecar or Sidecar(self._path), carried)
         # --- hourly summaries: the signature of the fields of each device that has any
         self._signatures = {m.name: rollup.signature(m.driver.fields)
                             for m in service.devices.values() if m.driver.fields}
@@ -211,6 +222,7 @@ class Keeper:
 
     async def round(self) -> None:
         """One look at the database."""
+        self._service.keep_safe(again=True)
         if self._service.database_error is None:
             self._service.retry_saved_options()
             if self._store.damaged is None:
@@ -230,8 +242,9 @@ class Keeper:
             self._store.trim(self._service.now() - MEMORY_KEEP_S)
 
     async def last_try(self) -> None:
-        """After the service has shut down: save what is only in memory, such as a cold
-        latch or a changed mode, if the file can be opened now. Never raises. Takes little
+        """After the service has shut down: save what is only in memory, such as readings, if
+        the file can be opened now. The cold state and the options do not depend on this: see
+        Service.keep_safe. Never raises. Takes little
         longer than LAST_TRY_S: a database in the old format is not converted here."""
         if self._service.database_error is None:
             return
@@ -241,8 +254,8 @@ class Keeper:
         except Exception as exc:
             error = repr(exc)
         if error is not None:
-            log.error("the database could not be used until the end; what was only in memory "
-                      "is lost: %s", error)
+            log.error("the database could not be used until the end; the readings that were "
+                      "only in memory are lost: %s", error)
 
     async def _take_back(self, ending: bool = False) -> str | None:
         """Go on with the file, with what is in memory added to it. If that does not
@@ -292,6 +305,13 @@ class Keeper:
                               new=cold_unknown(self._devices))
         except NeedsConversion as exc:
             return self._unconverted or str(exc)
+        except ConversionBrokenOff as exc:
+            self._conversions += 1
+            if self._conversions >= CONVERSIONS_MAX:
+                self._unconverted = (f"{exc}. That was tried {self._conversions} times; the next "
+                                     "try is after a restart of the service")
+                return self._unconverted
+            return str(exc)
         except ConversionFailed as exc:
             log.error("the database cannot be used: %s", exc)
             self._unconverted = str(exc)
@@ -358,6 +378,7 @@ class Keeper:
                 asyncio.to_thread(self._replace, self._to_keep()))
         try:
             # a cancelled keeper leaves it to last_try: nobody may open the file meanwhile
+            await self._tell_if_long(self._working)
             replaced = await asyncio.shield(self._working)
         except asyncio.CancelledError:
             raise
@@ -375,14 +396,27 @@ class Keeper:
         self._damage = None
         return None
 
+    async def _tell_if_long(self, working: asyncio.Task[bool]) -> None:
+        """Wait for the repair, but not for long without a word. After a try that failed the
+        alert is active already, so there only the first one can be without it."""
+        if self._service.database_alert:
+            return
+        timer = asyncio.ensure_future(self._sleep(REPAIR_LONG_S))
+        try:
+            await asyncio.wait({working, timer}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            timer.cancel()
+        if not working.done():
+            self._service.database_unavailable(
+                "it is damaged, and replacing it has taken more than an hour until now")
+
     def _no_repair(self) -> str | None:
         """Why there must be none now."""
         mono, now = self._mono(), self._service.now()
         if self._cut_off and not self._repairs and mono - self._started < CUT_OFF_WAIT_S:
             return ("the service or the Pi ended while it was being replaced, so that is tried "
                     "again an hour after the start")
-        earlier = [p for p in self._earlier
-                   if abs(now - int(p.name.rpartition("-")[2])) < REPAIRS_S]
+        earlier = [p for p in self._earlier if abs(now - backup.put_aside_at(p)) < REPAIRS_S]
         if len(earlier) + sum(mono - at < REPAIRS_S for at in self._repairs) >= REPAIRS_MAX:
             return (f"it has been replaced, or that was tried, {REPAIRS_MAX} times within a day. "
                     f"The card is probably failing{self._last_error}")
@@ -409,13 +443,14 @@ class Keeper:
 
         partial = Path(self._path + ".partial")
         try:
-            backup.tidy(self._path)
+            newest = backup.candidates(self._folder)[:1]
+            backup.tidy(self._path, *newest)
             partial.touch()  # the mark that _cut_off looks for; fails if nothing can be written
             if not self._confirmed and not is_missing(self._path):
                 if backup.second_look(self._path, stop) is None:
                     return False
                 self._confirmed = True
-            for path in backup.candidates(self._folder)[:1]:  # before the long check
+            for path in newest:  # before the long check
                 backup.check_space(path, partial.parent)
             source = backup.newest_good(self._folder, stop)
             self._repairs.append(self._mono())
@@ -646,7 +681,7 @@ class Keeper:
         return now - taken >= self._backups.every_days * backup.DAY_S
 
     def _make(self, now: float) -> tuple[Path, int]:
-        backup.tidy(self._path)
+        backup.tidy(self._path, Path(self._path), self._folder)
         path = backup.make(self._path, self._folder, now, lambda: (
             self._service.stopping or self._store.damaged is not None))
         size = path.stat().st_size

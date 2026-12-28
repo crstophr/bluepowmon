@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +28,16 @@ from bluepowmon.keeper import Keeper, backup_folder, date_of, fill_restored
 from bluepowmon.listener import serve, unless_stopped
 from bluepowmon.monitor import cold_unknown, replaced_state
 from bluepowmon.notify import HTTP_TIMEOUT_S
+from bluepowmon.safety import DONE_KEY, OPTIONS_KEY, Kept, Sidecar, take_over
 from bluepowmon.service import Service, build_dispatcher
-from bluepowmon.store import ConversionFailed, DatabaseDamaged, Store, open_store
+from bluepowmon.store import (
+    ConversionBrokenOff,
+    ConversionFailed,
+    DatabaseDamaged,
+    Store,
+    is_corrupt,
+    open_store,
+)
 
 # sysexits EX_CONFIG: the unit has RestartPreventExitStatus=78, so a bad
 # config stops the service instead of restarting it every 10 s for ever
@@ -222,32 +230,64 @@ def warn_insecure(cfg: Config) -> None:
                         "the address and what is sent to it", key)
 
 
-async def _open_database(
-        cfg: Config) -> tuple[Store, Exception | None, backup.Salvaged | None]:
-    """The store, why it is one in memory, and what could be saved of a damaged file, which
-    is in the store too: the batteries must be looked after also without a database."""
+@dataclass(frozen=True)
+class _Opened:
+    """fault: why the store is one in memory. rescued: what could be saved of a damaged file.
+    carried: what an earlier run kept beside the database, which could not take it. Both are
+    in the store too."""
+
+    store: Store
+    fault: Exception | None = None
+    rescued: backup.Salvaged | None = None
+    carried: Kept | None = None
+
+
+async def _open_database(cfg: Config) -> _Opened:
+    """The batteries must be looked after also without a database. What the last run kept
+    beside it comes before anything else."""
     path = cfg.db_path
+    sidecar = Sidecar(path)
+    kept = sidecar.read(cold_unknown(cfg.devices))
     error: Exception
     for last in (False, True):
         try:
-            return open_store(path, new=cold_unknown(cfg.devices)), None, None
-        except DatabaseDamaged as exc:
-            log.error("the database %s is damaged: %s; going on in memory while it is replaced",
-                      path, exc)
-            found = backup.salvage(path)
-            store = Store(":memory:")
-            store.put(replaced_state(cfg.devices, found.state, found.state_complete),
-                      found.changes, found.outbox)
-            return store, exc, found
+            store = open_store(path, new=cold_unknown(cfg.devices))
+            try:
+                if kept is not None:
+                    take_over(store, sidecar, kept)
+            except BaseException:
+                store.close()
+                raise
+            return _Opened(store)
         except (sqlite3.Error, OSError) as exc:
             error = exc
-            log.error("cannot open database %s: %s", path, error)
-        if isinstance(error, ConversionFailed):
+        if isinstance(error, DatabaseDamaged) or (
+                isinstance(error, sqlite3.DatabaseError) and is_corrupt(error)):
+            log.error("the database %s is damaged: %s; going on in memory while it is replaced",
+                      path, error)
+            found = backup.salvage(path)
+            store = Store(":memory:")
+            state = replaced_state(cfg.devices, found.state, found.state_complete)
+            if kept is not None and found.state.get(DONE_KEY) == kept.mark:
+                kept = None  # it could not be removed, and the database was newer
+            if kept is not None:
+                rows = kept.over(found.state)
+                state |= rows
+                if kept.options is None and OPTIONS_KEY not in found.state:
+                    rows.pop(OPTIONS_KEY, None)  # only a part of them: see Service, changed
+                found.state |= rows
+            store.put(state, found.changes, found.outbox)
+            return _Opened(store, error, found, kept)
+        log.error("cannot open database %s: %s", path, error)
+        if isinstance(error, ConversionFailed | ConversionBrokenOff):
             break  # it would rewrite the whole file once more
         if not last:
             await asyncio.sleep(DATABASE_RETRY_S)
     log.error("going on without the database; it is tried again while the service runs")
-    return Store(":memory:"), error, None
+    store = Store(":memory:")
+    if kept is not None:
+        store.put(kept.over({}))
+    return _Opened(store, error, None, kept)
 
 
 async def _run(cfg: Config) -> int:
@@ -256,7 +296,11 @@ async def _run(cfg: Config) -> int:
               file=sys.stderr)
         return EXIT_CONFIG
     warn_insecure(cfg)
-    store, fault, rescued = await _open_database(cfg)
+    opened = await _open_database(cfg)
+    store, fault, rescued = opened.store, opened.fault, opened.rescued
+    # the options in the store of which the run before knew no others
+    changed = opened.carried.changed if opened.carried is not None and (
+        rescued is None or OPTIONS_KEY not in rescued.state) else set()
     database_error = None if fault is None else str(fault)
     if rescued is not None:
         database_error = "it is damaged and is being replaced"
@@ -266,7 +310,8 @@ async def _run(cfg: Config) -> int:
         try:
             drivers = build_drivers(cfg)
             service = Service(cfg, drivers, store, dispatcher, http=http,
-                              database_error=database_error, being_replaced=rescued is not None)
+                              database_error=database_error, being_replaced=rescued is not None,
+                              changed=changed)
         except Exception as exc:  # a damaged database stays as it is, for the next start
             await http.aclose()
             if not isinstance(exc, ValueError):
@@ -286,7 +331,8 @@ async def _run(cfg: Config) -> int:
         await _run_service(cfg, service, store, keeper=Keeper(
             service, store, cfg,
             unconverted=database_error if isinstance(fault, ConversionFailed) else None,
-            damage=None if rescued is None else str(fault), rescued=rescued))
+            damage=None if rescued is None else str(fault), rescued=rescued,
+            conversions=int(isinstance(fault, ConversionBrokenOff)), carried=opened.carried))
         return 0
     finally:
         store.close()
@@ -298,6 +344,8 @@ def _restore(cfg: Config, chosen: str | None) -> int:
         return False
 
     now, folder = time.time(), backup_folder(cfg)
+    sidecar = Sidecar(cfg.db_path)
+    kept = sidecar.read({})
     try:
         if chosen is None:
             source = backup.newest_good(folder, never)
@@ -313,7 +361,9 @@ def _restore(cfg: Config, chosen: str | None) -> int:
                 raise OSError(f"{source} is damaged: {wrong}")
         aside = backup.restore(
             cfg.db_path, source, never, now=now, label="before-restore",
-            fill=lambda store, aside: fill_restored(store, source, aside, now, cfg.devices))
+            fill=lambda store, aside: fill_restored(
+                store, source, aside, now, cfg.devices, kept))
+        sidecar.remove()
     except (sqlite3.Error, OSError) as exc:
         print(f"error: the backup was not restored: {exc}", file=sys.stderr)
         return 1

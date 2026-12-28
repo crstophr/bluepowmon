@@ -24,6 +24,7 @@ from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.keeper import MEMORY_KEEP_S, ROUND_S, Keeper
 from bluepowmon.monitor import ENDED
 from bluepowmon.readings import ColdLimits
+from bluepowmon.safety import Sidecar
 from bluepowmon.store import Store
 
 CONTROLLER = {"cold_latched": "0", "calibrating": "0", "calibration_retry": "0", "mode": "storage",
@@ -51,7 +52,9 @@ class System:
         self.rig = Rig(self.clock, self.store, cfg, battery, charger=charger,
                        database_error="card gone")
         self.svc, self.bat = self.rig.svc, self.rig.bat
-        self.keeper = Keeper(self.svc, self.store, cfg, mono=self.clock.mono)
+        # the folder is missing, and that this cannot be written there is tested elsewhere
+        self.keeper = Keeper(self.svc, self.store, cfg, mono=self.clock.mono,
+                             sidecar=Sidecar(str(tmp_path / "beside")))
 
     def card(self):
         self.folder.mkdir()
@@ -575,7 +578,7 @@ async def test_a_good_controller_state_in_the_file_is_not_unknown(system):
                state={"controller": CONTROLLER})
     await s.polls()
     await s.back()
-    assert s.saved("cold_seen") is None
+    assert s.saved("cold_seen") == ENDED
     assert await next_start(s) == [True]
 
 
@@ -664,6 +667,62 @@ async def test_a_conversion_that_failed_is_not_tried_again(system, monkeypatch, 
     assert s.store.in_memory
     os.remove(s.path)
     await s.keeper.round()
+    assert not s.store.in_memory
+
+
+async def test_a_conversion_that_the_disk_breaks_off_is_tried_three_times(system, monkeypatch):
+    s = system(FakeBattery([bat(55)]))
+    old_format(s.prepared)
+    s.card()
+    tries = []
+
+    def broken_off(table):
+        tries.append(table)
+        error = sqlite3.OperationalError("disk I/O error")
+        error.sqlite_errorcode = sqlite3.SQLITE_IOERR_READ
+        raise error
+
+    monkeypatch.setattr(store_module, "_columns_of", broken_off)
+    await s.keeper.round()
+    assert "disk I/O error" in s.svc.database_note and "restart of" not in s.svc.database_note
+    for _ in range(5):
+        await s.keeper.round()
+    assert s.store.in_memory and len(tries) == 3
+    note = s.svc.database_note
+    assert "disk I/O error" in note and "3 times" in note and "after a restart" in note
+
+
+async def test_a_repair_that_takes_more_than_an_hour_is_told_once(broken, monkeypatch):
+    s = await broken()
+    notice(s)
+    waits, real, begun, go = [], backup.restore, threading.Event(), threading.Event()
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        while not begun.is_set():
+            await asyncio.sleep(0.001)
+
+    def slow(*args, **kwargs):
+        begun.set()
+        assert go.wait(20)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(backup, "restore", slow)
+    s.keeper._sleep = sleep
+    s.rig.rec.events.clear()
+    repair = asyncio.create_task(s.keeper.round())
+    try:
+        async with asyncio.timeout(20):
+            while not s.svc.alerts.active():
+                await asyncio.sleep(0.001)
+        [alert] = s.svc.alerts.active()
+        assert alert["key"] == "database_unavailable" and "more than an hour" in alert["message"]
+        assert waits == [3600]
+    finally:
+        go.set()
+    await repair
+    await s.svc.deliver()
+    assert s.events("database_unavailable") == ["raised", "cleared"]
     assert not s.store.in_memory
 
 
@@ -826,6 +885,7 @@ class Backups(System):
 
     async def start(self):
         await self.back()
+        self.svc.keep_in(Sidecar(self.path))  # there is a folder now
         self.passes(3600)
         return self
 
@@ -1630,7 +1690,8 @@ async def test_without_space_the_damaged_file_stays(broken, monkeypatch):
         for _ in range(5):  # not counted: nothing was written
             await s.keeper.round()
     assert s.store.in_memory and "1 MB free" in s.svc.alerts.active()[0]["message"]
-    assert sorted(p.name for p in s.folder.iterdir() if "-" not in p.name) == before
+    assert sorted(p.name for p in s.folder.iterdir() if "-" not in p.name) == [
+        *before, "x.db.safety"]
     assert await s.round() == [REPAIRED]
 
 

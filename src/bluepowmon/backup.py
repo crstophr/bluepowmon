@@ -36,8 +36,7 @@ log = logging.getLogger(__name__)
 
 DAY_S = 86400
 SPARE_BYTES = 200_000_000  # to leave free beside the copy
-LOW_SPACE_BYTES = 500_000_000  # only below this damaged files are deleted...
-DAMAGED_KEPT = 2  # ...and then the newest ones stay
+LOW_SPACE_BYTES = 500_000_000  # damaged files are deleted below this, or what a copy needs
 STOP_CHECK_STEPS = 10_000  # SQLite instructions between two looks at ``stop``
 _NAME = re.compile(r"bluepowmon-(\d{8}-\d{6})\.db")
 _TIME = "%Y%m%d-%H%M%S"
@@ -145,12 +144,17 @@ def _sync(path: Path, flags: int, forget: bool = False) -> None:
         os.close(fd)
 
 
-def check_space(db_path: str | Path, folder: Path) -> None:
-    """OSError if there is not enough for a copy of the database in the folder."""
+def _space_needed(db_path: str | Path) -> int:
+    """For a copy of the database."""
     size = os.path.getsize(db_path)
     with contextlib.suppress(FileNotFoundError):
         size += os.path.getsize(f"{db_path}-wal")
-    needed, free = int(size * 1.2) + SPARE_BYTES, shutil.disk_usage(folder).free
+    return int(size * 1.2) + SPARE_BYTES
+
+
+def check_space(db_path: str | Path, folder: Path) -> None:
+    """OSError if there is not enough for a copy of the database in the folder."""
+    needed, free = _space_needed(db_path), shutil.disk_usage(folder).free
     if free < needed:
         raise OSError(f"{folder} has {free / 1e6:.0f} MB free, a copy needs {needed / 1e6:.0f}")
 
@@ -245,10 +249,16 @@ def salvage(path: str | Path) -> Salvaged:
 
 
 def _free_name(db_path: str, now: float, label: str) -> Path:
-    stamp = int(now)
+    # later than the others, whatever the clock says: by this the newest is known
+    stamp = max([int(now), *(put_aside_at(p) + 1 for p in files_put_aside(db_path)[:1])])
     while any(os.path.exists(f"{db_path}.{label}-{stamp}{end}") for end in ("", "-wal", "-shm")):
         stamp += 1
     return Path(f"{db_path}.{label}-{stamp}")
+
+
+def put_aside_at(path: Path) -> int:
+    """The time in the name of one of files_put_aside()."""
+    return int(path.name.rpartition("-")[2])
 
 
 def _next_aside(db_path: str, now: float, label: str) -> Path:
@@ -346,13 +356,20 @@ def _give_to_owner(path: Path) -> None:
         os.chown(path, owner.st_uid, owner.st_gid)
 
 
-def tidy(db_path: str) -> None:
-    """Remove what a restore that was cut off left, and the older ones of the damaged files
-    if the disk is nearly full."""
+def tidy(db_path: str, source: Path | None = None, folder: Path | None = None) -> None:
+    """Remove what a restore that was cut off left, and the oldest of the damaged files until
+    the disk has LOW_SPACE_BYTES and, if a copy of ``source`` is to be made in ``folder``, the
+    space for that. Never the newest: it can be the only one with the last readings."""
     remove_partial(db_path + ".partial")
-    if shutil.disk_usage(Path(db_path).parent).free >= LOW_SPACE_BYTES:
-        return
-    for path in files_put_aside(db_path, "corrupt")[DAMAGED_KEPT:]:
+    parent, needed = Path(db_path).parent, LOW_SPACE_BYTES
+    if source is not None:
+        folder = parent if folder is None or not folder.is_dir() else folder
+        with contextlib.suppress(FileNotFoundError):
+            if folder.stat().st_dev == parent.stat().st_dev:  # or it would not help
+                needed = max(needed, _space_needed(source))
+    for path in reversed(files_put_aside(db_path, "corrupt")[1:]):
+        if shutil.disk_usage(parent).free >= needed:
+            return
         for suffix in ("", "-wal", "-shm"):
             Path(f"{path}{suffix}").unlink(missing_ok=True)
         log.warning("little space is left; old damaged database removed: %s", path)

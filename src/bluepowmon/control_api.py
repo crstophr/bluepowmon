@@ -74,8 +74,6 @@ NEXT_STEP = (
     "and call apply_change only after they explicitly say yes.")
 _NO_DATABASE = "the database cannot be used at the moment; see the service log"
 _EXCHANGED = "the database was replaced meanwhile; try again in a moment"
-_ONLY_IN_MEMORY = ("the database cannot be opened at the moment: the change is kept in memory and "
-                   "saved when the database is back, but a restart before that loses it")
 _RECORD_IN_MEMORY = (
     "The database cannot be opened at the moment: the record of this change is only in memory, "
     "and a power cut or restart before the database is back loses it.")
@@ -792,7 +790,10 @@ class ControlApi:
                           [*setting.warnings(new, None), *self._memory_note()])
 
     def _memory_note(self) -> list[str]:
-        return [] if self._service.database_error is None else [_ONLY_IN_MEMORY]
+        if self._service.database_error is None:
+            return []
+        return ["the database cannot be opened at the moment: the change is "
+                + self._service.change_note]
 
     def _expiry(self) -> float:
         return self._mono() + self._proposal_s

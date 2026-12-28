@@ -263,7 +263,8 @@ def test_a_new_database_has_its_state_from_the_first_moment(tmp_path, monkeypatc
 
     monkeypatch.setattr(os, "replace", looked)
     s = open_store(db, new={"cold_seen": "unknown"})
-    assert s.get_state("cold_seen") == "unknown" and seen == [[("cold_seen", "unknown")]]
+    assert s.get_state("cold_seen") == "unknown" and seen == [[
+        ("backup", '{"own": []}'), ("cold_seen", "unknown")]]
     s.set_state("cold_seen", "none")
     s.close()
     s = open_store(db, new={"cold_seen": "unknown"})
@@ -1220,3 +1221,40 @@ def test_summaries_of_fields_that_are_gone_are_dropped_in_pieces(store, monkeypa
     store.drop_hourly("battery", "a")
     assert store.hourly_fields("battery") == ["b", "c", "d"] and len(hourly(store)) == 9
     assert store.hourly_fields("other") == ["a"] and store.hourly_fields("none") == []
+
+
+# --- a new file is complete and on the disk before it gets its name ----------------------------
+
+def test_a_new_database_is_synced_before_it_gets_its_name(tmp_path, monkeypatch):
+    path, done = str(tmp_path / "x.db"), []
+    fsync, replace_, opened = os.fsync, os.replace, os.open
+    names = {}
+
+    def open_(name, *args, **kwargs):
+        fd = opened(name, *args, **kwargs)
+        names[fd] = os.path.basename(name)
+        return fd
+
+    monkeypatch.setattr(store_module.os, "open", open_)
+    monkeypatch.setattr(store_module.os, "fsync", lambda fd: (
+        done.append(("sync", names.get(fd))), fsync(fd)))
+    monkeypatch.setattr(store_module.os, "replace", lambda a, b: (
+        done.append(("name", os.path.basename(b))), replace_(a, b)))
+    open_store(path).close()
+    assert done == [("sync", "x.db.partial"), ("name", "x.db")]
+
+
+def test_a_new_database_whose_wal_stays_is_not_used(tmp_path, monkeypatch):
+    """Closing takes the WAL into the file, or fails without a word. The file alone would then
+    be without its state."""
+    path = tmp_path / "x.db"
+    close = Store.close
+
+    def left_over(self):
+        close(self)
+        (tmp_path / "x.db.partial-wal").write_bytes(b"rows")
+
+    monkeypatch.setattr(Store, "close", left_over)
+    with pytest.raises(OSError, match="could not be completed"):
+        open_store(str(path))
+    assert not path.exists() and not list(tmp_path.glob("x.db.partial*"))

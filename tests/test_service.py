@@ -963,7 +963,8 @@ def test_the_service_runs_without_its_database(tmp_path, monkeypatch, caplog):
         f.write(text)
     assert cli.main(["run", "--config", path]) == 0
     assert len(tries) == 2
-    alert, soc = seen
+    alert, not_kept, soc = seen
+    assert (not_kept["key"], not_kept["tier"]) == ("state_not_kept", "warning")
     assert (alert["key"], alert["tier"], alert["kind"], alert["device"]) == (
         "database_unavailable", "urgent", "raised", "")
     assert alert["message"] == (
