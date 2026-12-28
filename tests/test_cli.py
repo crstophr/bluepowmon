@@ -170,7 +170,7 @@ async def test_a_send_does_not_log_the_url(library_loggers, caplog):
     transport = httpx.MockTransport(lambda _request: httpx.Response(200))
     async with httpx.AsyncClient(transport=transport) as client:
         assert await NtfyNotifier(url, client=client).send(event) is True
-        assert await deadman_ping(url, client) is True
+        assert await deadman_ping(url, client) is None
     assert "made-up-topic" not in caplog.text
 
 

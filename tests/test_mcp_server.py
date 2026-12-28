@@ -10,8 +10,10 @@ from contextlib import asynccontextmanager
 import httpx
 import pytest
 from mcp import Client
+from test_control_api import Rig
 
 from bluepowmon import mcp_server
+from bluepowmon.alerts import Tier
 from bluepowmon.config import ServerConfig
 from bluepowmon.control_api import ApiError
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
@@ -308,6 +310,19 @@ async def test_nan_arguments_are_refused(arguments):
         result = (await client.post(url, headers=headers, content=body)).json()["result"]
     assert result["isError"] and "finite" in result["content"][0]["text"]
     assert api.calls == []
+
+
+async def test_the_status_has_the_faults_of_the_service(tmp_path):
+    rig = Rig(tmp_path)
+    rig.svc.alerts.set("k", Tier.WARNING, "t", "Something is wrong")
+    async with running(rig.api) as (url, _, _), Client(url) as client:
+        tools = {t.name: t.description for t in (await client.list_tools()).tools}
+        assert "service.faults" in tools["get_status"] and "user" in tools["get_status"]
+        assert "service.faults" in client.instructions
+        service = answer(await client.call_tool("get_status", {}))["service"]
+    assert [(f["key"], f["message"]) for f in service["faults"]] == [("k", "Something is wrong")]
+    assert service["delivery"]["waiting"] == 1
+    rig.store.close()
 
 
 # --- the app ------------------------------------------------------------------

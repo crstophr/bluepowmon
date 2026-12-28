@@ -85,7 +85,7 @@ You do not need to know these to use the server.
 
 | Tool | Does |
 |---|---|
-| `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed. An alert that [keeps coming back](../README.md#configuration) stays active until it has been away for 6 hours; its message says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Also alerts about the service itself, and whether the database can be used |
+| `get_status` | Latest values and their age, the charging decision and its reason, mode, active alerts, whether device settings may be changed. An alert that [keeps coming back](../README.md#configuration) stays active until it has been away for 6 hours; its message says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Also what is [wrong with the service itself](#faults-of-the-service), which an LLM is asked to mention first, and whether the database can be used |
 | `refresh` | Reads one device now, then returns the status. Can take a minute or more. A reading less than 10 s old is not repeated |
 | `get_history` | Values over a time range as at most 500 points, each with average, lowest and highest. See [Resolution of the history](#resolution-of-the-history) |
 | `get_events` | Past alerts and notes. They are kept for `keep_days`. The returns of an alert that keeps coming back are not in it, except those of an urgent one that were sent |
@@ -220,6 +220,41 @@ In `get_status`, `first_reading` of a device is the time at which its history be
 `get_status` also has `backup`: when the last good backup of the database was made, and, if the last try failed, when and why. `restored` is null, or tells of the last time that the database was replaced: when (`at`), the time of the backup that took its place (`backup`, null for an empty database), where the old file is (`kept`), and whether the saved mode and options come from that backup (`saved_options`). `backup` is null if backups are off and nothing was replaced. While a damaged database is being replaced, `database` says so; see [What is recorded](../README.md#what-is-recorded).
 
 `get_status` also has `bluetooth`, or null where the service has no adapter to look after. `state` is `ok`; `silent` if no device has given a reading for 15 minutes and Bluetooth may be to blame (`reason`), though it can take some more polls until that is certain enough to do something; or `away` if other Bluetooth devices are heard and only yours are missing. `steps` are those that can be tried, `count` how many were done since the service started, and `last` the last one: when (`at`), which (`step`), why (`reason`), what went wrong (`error`, null if nothing) and whether a reading has come since (`readings_back`). See [Bluetooth that gets stuck](bench-setup.md#9-bluetooth-that-gets-stuck).
+
+Each device in `get_status` also has `failures`, how many polls in a row have given no reading, and `poll_interval_s`, how often it is asked at present: a device that does not answer is asked less often. A battery has `limits_fresh`: true if its cold limits have been read from it since the service started, are not in doubt and are not older than about a day. It is false for a battery whose charging cannot be switched, because its limits are not read. It is only information; whether charging may be switched on is decided by stricter rules.
+
+### Faults of the service
+
+`service` in `get_status` gathers what is known about the service itself. `service.faults` is what is wrong with it, most urgent first, then the oldest first. The list is empty if all is well. Each fault has `key`, `tier` (`urgent` or `warning`), `message`, a sentence to be shown as it is, and `since`, or null if that is not known. Faults of a device are not repeated here: they are in the `alerts` of that device.
+
+| `key` | Means |
+|---|---|
+| any key in `alerts` beside the devices, such as `database_unavailable` or `backup_failed` | That alert about the service is active |
+| `internal_error` | A step of the service has failed three times in a row. The message names the step and the last error. Until the serial number of every device is known, it only refers to the service log, because an error can contain one |
+| `alerts_waiting` | An alert has waited for more than 10 minutes to be sent |
+| `alerts_dropped` | In the last 24 hours the server for alerts refused one for good, for example because the token is wrong |
+| `dead_man` | No dead-man ping has got through for more than three intervals (`deadman_interval_s`, or `poll.interval_s` if that is longer) |
+| `clock` | The clock of the Pi has not been trusted for more than 10 minutes. After a start or a jump this normally takes 5 |
+| `status_incomplete` | A part of the status could not be made. The message names it, and it is null or empty below |
+
+The other fields of `service`:
+
+| Field | Is |
+|---|---|
+| `delivery.waiting` | How many alerts wait to be sent, in the database or in memory. Notes that are not sent to the phone do not count |
+| `delivery.oldest_age_s` | For how many seconds the oldest of them has waited, or null. The time before a restart counts once the clock is trusted |
+| `delivery.last_failure` | When (`time`) and why (`reason`) sending last failed since the service started, or null. It stays when sending works again. The reason is an HTTP status or the kind of error, never its text, which can contain the URL |
+| `dead_man.configured` | Whether `deadman_url` is set |
+| `dead_man.last_ok` | When a ping last got through since the service started, or null |
+| `dead_man.working` | False if the last ping failed or there has been none for too long. Null if none is configured or none has been sent yet |
+| `database.in_memory` | True while the database cannot be used and what is recorded is only in memory. `database` beside the devices then says what that means |
+| `database.last_backup` | The last try to make a backup: `time`, whether it was `good`, and in `detail` why not. Null if there is none or backups are off. From the same source as `backup` |
+| `database.repaired` | When the database was last replaced because it was damaged, or null. The same as `backup.restored.at` |
+| `bluetooth.silent_s` | Seconds since any device last answered, or since the start. The same as in `bluetooth` beside the devices; `service.bluetooth` is null too where there is no adapter to look after |
+| `bluetooth.last_step` | The last step taken to get Bluetooth going again since the service started, or null |
+| `clock_trusted` | Whether the clock of the Pi can be trusted at present |
+
+This has been tried only with made-up devices and servers, not on a Pi.
 
 So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
 

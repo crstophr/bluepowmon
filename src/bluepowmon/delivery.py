@@ -32,6 +32,7 @@ class Delivery:
         self._mono = mono
         self.wake = asyncio.Event()  # set when there is something to deliver
         self._unqueued: list[AlertEvent] = []  # events whose enqueue failed, oldest first
+        self._posted: dict[int, float] = {}  # monotonic, by id() of those events
         self._unqueued_since: float | None = None  # monotonic; first held a non-INFO event
         self._backlog_since: float | None = None  # monotonic; outbox first left non-empty
         self._direct_sends_left = DIRECT_SENDS_PER_ROUND
@@ -42,6 +43,7 @@ class Delivery:
         if not events:
             return
         self._unqueued += events
+        self._posted.update((id(e), self._mono()) for e in events)
         try:
             self._queue_held()
         except Exception:
@@ -57,7 +59,8 @@ class Delivery:
         """Move the held events to the outbox, oldest first, one at a time."""
         try:
             while self._unqueued:
-                self._dispatcher.enqueue([self._unqueued[0]])
+                event = self._unqueued[0]
+                self._dispatcher.enqueue([event], self._held_s(event))
                 del self._unqueued[0]
         except Exception:
             del self._unqueued[:-UNQUEUED_MAX]
@@ -65,8 +68,20 @@ class Delivery:
         finally:
             self._note_held()
 
+    def _held_s(self, event: AlertEvent) -> float:
+        now = self._mono()
+        return now - self._posted.get(id(event), now)
+
+    def waiting(self, clock_trusted: bool) -> list[float]:
+        """For how long each alert has waited to be sent, in the outbox or in memory; INFO
+        events do not count. clock_trusted: see Dispatcher.waiting."""
+        return [*self._dispatcher.waiting(clock_trusted),
+                *(self._held_s(e) for e in self._unqueued if e.tier is not Tier.INFO)]
+
     def _note_held(self) -> None:
         """How long an alert has been held in memory, for the dead-man check."""
+        now = self._mono()
+        self._posted = {id(e): self._posted.get(id(e), now) for e in self._unqueued}
         if not any(e.tier is not Tier.INFO for e in self._unqueued):
             self._unqueued_since = None
         elif self._unqueued_since is None:

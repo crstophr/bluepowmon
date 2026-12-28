@@ -20,7 +20,7 @@ import sqlite3
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import httpx
@@ -80,6 +80,7 @@ STUCK_KEY = "kept_file_not_removed"
 HEARTBEAT_S = 30
 EXTEND_S = 180
 STALL_MARGIN_S = 60
+DEADMAN_MISSED = 3  # without a ping that got through for so many intervals, that is a fault
 DELIVERY_END_S = 60  # at shutdown, for the delivery round in progress and for the last one
 
 SERVICE = "service"  # target of the options that belong to no device
@@ -125,6 +126,15 @@ def build_dispatcher(
 
 def _controllable(driver: Driver) -> bool:
     return isinstance(driver, BatteryDriver) and driver.controls_charge
+
+
+@dataclass(frozen=True)
+class Failing:
+    """A stage that has failed INTERNAL_ERROR_AFTER times in a row."""
+
+    stage: str  # with the device, if there are several
+    error: BaseException  # the last one
+    age_s: float  # since the first one
 
 
 class Service:
@@ -218,13 +228,16 @@ class Service:
                 d, cast(ChargerDriver, drivers[d.name]), self._rt, len(chargers) > 1,
                 battery=cast("BatteryMonitor | None", self.devices.get(d.battery)),
                 options=options[d.name], allow_writes=cfg.control.allow_writes)
-        self.stages = Stages()
+        self.stages = Stages(mono=mono)
         self._tasks: dict[str, asyncio.Task] = {}  # the loop of each device
         self._operations: set[asyncio.Task] = set()  # see run_operation
         self._delivering: asyncio.Task | None = None
         self._dispatcher = dispatcher
         self._delivered_at = mono()  # when the last delivery round ended
         self._deadman_at: float | None = None
+        self._deadman_ok_at: float | None = None  # the last one that got through
+        self._deadman_failure: str | None = None  # why the last one did not
+        self._begun = mono()
         self._internal_sent_at: float | None = None  # internal_error active since/last repeat
         self._stalled: frozenset[str] = frozenset()  # as last logged
         self.alerts = ServiceAlerts(
@@ -670,6 +683,27 @@ class Service:
     def clock_trusted(self) -> bool:
         return self._rt.clock.trusted
 
+    @property
+    def clock_untrusted_s(self) -> float | None:
+        """For how long the wall clock has not been trusted; None if it is."""
+        return self._rt.clock.untrusted_s
+
+    @property
+    def in_memory(self) -> bool:
+        """The database cannot be used: what is recorded is only in memory."""
+        return self._store.in_memory
+
+    @property
+    def last_failure(self) -> tuple[float, str] | None:
+        """When and why an alert last could not be sent."""
+        return self._dispatcher.last_failure
+
+    def failure_within(self, seconds: float) -> str | None:
+        return self._dispatcher.failure_within(seconds)
+
+    def last_drop(self) -> tuple[float, str] | None:
+        return self._dispatcher.last_drop()
+
     def look_at_clock(self) -> bool:
         """Whether the wall clock can be trusted now, not only at the last heartbeat."""
         return self._rt.clock.observe()
@@ -754,21 +788,22 @@ class Service:
         with self.stages.stage("dead-man"):
             await self._deadman(mono)
 
-    def _failing(self) -> tuple[str, BaseException] | None:
+    def failing(self) -> Failing | None:
         """A stage that has failed INTERNAL_ERROR_AFTER times in a row."""
         owners = [*((f"{m.name} " if len(self.devices) > 1 else "", m.stages)
                     for m in self.devices.values()), ("", self.stages)]
         for owner, stages in owners:
             for name, count in stages.failures.items():
                 if count >= INTERNAL_ERROR_AFTER:
-                    return owner + name, stages.errors[name]
+                    return Failing(owner + name, stages.errors[name],
+                                   self._mono() - stages.since[name])
         return None
 
     def _internal_error_event(self, mono: float, wall: float) -> AlertEvent | None:
         """internal_error, built here rather than in the alert engine: raised when
         a stage has failed INTERNAL_ERROR_AFTER polls in a row, repeated while
         any stage still has, cleared when none has."""
-        failing = self._failing()
+        failing = self.failing()
         if failing is None:
             if self._internal_sent_at is None:
                 return None
@@ -782,9 +817,8 @@ class Service:
         else:
             return None
         self._internal_sent_at = mono
-        name, error = failing
         return AlertEvent(wall=wall, key=INTERNAL_ERROR_KEY, tier=Tier.URGENT, kind=kind,
-                          message=f"Internal error in {name}: {error!r}")
+                          message=f"Internal error in {failing.stage}: {failing.error!r}")
 
     async def _deadman(self, mono: float) -> None:
         cfg = self.config.notify
@@ -796,7 +830,28 @@ class Service:
         url = cfg.deadman_url
         if cfg.deadman_fail_suffix and self.delivery.lost(mono, cfg.deadman_fail_after_s):
             url += cfg.deadman_fail_suffix
-        await deadman_ping(url, self._http)
+        self._deadman_failure = await deadman_ping(url, self._http)
+        if self._deadman_failure is None:
+            self._deadman_ok_at = self._mono()
+
+    def dead_man(self) -> dict[str, Any]:
+        """``ok_age_s``: seconds since a ping last got through, None if none has.
+        ``silent_s``: likewise, or else since the start. ``overdue``: that is more than
+        DEADMAN_MISSED intervals. ``working``: None if there are no pings, or none has been
+        due yet. ``failure``: why the last one failed."""
+        cfg, mono = self.config, self._mono()
+        ok_at = self._deadman_ok_at
+        silent = mono - (self._begun if ok_at is None else ok_at)
+        configured = bool(cfg.notify.deadman_url)
+        # one is only sent in a delivery round
+        interval = max(cfg.notify.deadman_interval_s, cfg.poll.interval_s)
+        overdue = configured and silent > DEADMAN_MISSED * interval
+        tried = ok_at is not None or self._deadman_failure is not None
+        return {"configured": configured, "overdue": overdue, "silent_s": silent,
+                "ok_age_s": None if ok_at is None else mono - ok_at,
+                "failure": self._deadman_failure,
+                "working": (self._deadman_failure is None and not overdue)
+                if configured and (tried or overdue) else None}
 
     # --- loops -------------------------------------------------------------------
 

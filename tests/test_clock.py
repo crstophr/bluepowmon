@@ -59,3 +59,15 @@ def test_the_first_time_that_can_be_right():
     c = Clocks(wall=MIN_PLAUSIBLE_WALL - 301)
     assert not c.look(300)
     assert c.look(1)
+
+
+def test_for_how_long_it_has_not_been_trusted():
+    c = Clocks()
+    c.looks(270)
+    assert c.watch.untrusted_s == 270
+    c.look(30)
+    assert c.watch.untrusted_s is None
+    c.look(30, jump=1000)
+    assert c.watch.untrusted_s == 0  # from that look on
+    c.look(30)
+    assert c.watch.untrusted_s == 30

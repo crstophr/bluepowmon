@@ -19,7 +19,6 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -51,6 +50,8 @@ from bluepowmon.options import (
     service_settings,
 )
 from bluepowmon.service import INTERNAL_ERROR_KEY, SERVICE, Service
+from bluepowmon.service_status import Parts, service_status
+from bluepowmon.service_status import iso as _iso
 from bluepowmon.settings import Setting, Value, same
 from bluepowmon.store import Store, is_corrupt
 
@@ -77,6 +78,7 @@ _EXCHANGED = "the database was replaced meanwhile; try again in a moment"
 _RECORD_IN_MEMORY = (
     "The database cannot be opened at the moment: the record of this change is only in memory, "
     "and a power cut or restart before the database is back loses it.")
+_INTERNAL_ERROR = "Internal error; see the service log"
 _NO_DETAILS = "the device did not answer as expected; see the service log"
 _NO_WRITES = ("{}: changes are not allowed, because allow_writes is false; only the owner can "
               "set it, in the config file")
@@ -191,12 +193,6 @@ class _Redactor:
 
 
 # --- small helpers ------------------------------------------------------------
-
-def _iso(ts: float | None) -> str | None:
-    if ts is None:
-        return None
-    return datetime.fromtimestamp(ts, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-
 
 def _with_time(row: Mapping[str, Any]) -> dict[str, Any]:
     """A row with its ``ts`` as a readable ``time``."""
@@ -354,6 +350,7 @@ class ControlApi:
         self._learned_at: dict[str, float] = {}  # time of the settings copy last looked at
         self._known: set[_Secret] = set()  # what _redactor was made from
         self._redactor = _Redactor(())
+        self._parts_failed: set[str] = set()  # of the last status, see Parts
 
     # --- what leaves ------------------------------------------------------------
 
@@ -381,6 +378,18 @@ class ControlApi:
 
     def _identity_known(self, m: DeviceMonitor) -> bool:
         return m.driver.private_settings <= self._identities.get(m.name, {}).keys()
+
+    def _all_known(self) -> bool:
+        """The identity of every device; until then a text about internal errors, which can
+        quote any driver, is not given: see _driver_text."""
+        self._learn_stored()
+        return all(map(self._identity_known, self._service.devices.values()))
+
+    def _internal_error(self, stage: str, error: BaseException) -> str:
+        if not self._all_known():
+            return _INTERNAL_ERROR
+        text = self._clean(repr(error))[:MAX_ERROR_TEXT]
+        return f"Internal error in {stage}: {text}; see the service log"
 
     def _driver_text(self, m: DeviceMonitor, exc: Exception) -> str:
         """What may be said about a driver's error. It can hold the serial number, for
@@ -489,17 +498,22 @@ class ControlApi:
         since when and why its hourly summaries cannot be made: until that works none of its
         readings is removed, whatever ``keep_days`` says. ``first_reading`` of a device is
         when its history begins, or None. ``bluetooth`` is what Restarter.status gives, or
-        None where there is no adapter to look after."""
+        None where there is no adapter to look after. ``service`` gathers what is wrong
+        with the service itself, see service_status.py."""
         with self._errors():
+            parts, service = Parts(self._parts_failed), self._service
+            alerts = parts.get("alerts", service.alerts.active, [])
+            backup = parts.get("backup", self._backup_status, None)
+            bluetooth = parts.get("bluetooth", self._bluetooth_status, None)
             return self._clean({
                 "time": _iso(self._wall()), "run_id": self._run_id,
                 "stale_after_s": READING_MAX_AGE_S,
-                "alerts": self._service.alerts.active(),
-                "database": self._service.database_note,
-                "backup": self._backup_status(),
-                "bluetooth": self._bluetooth_status(),
+                "service": service_status(
+                    service, parts, alerts, backup, bluetooth, self._internal_error),
+                "alerts": alerts,
+                "database": service.database_note, "backup": backup, "bluetooth": bluetooth,
                 "devices": {name: self._device_status(self._monitor(name), state)
-                            for name, state in self._service.snapshot().items()}})
+                            for name, state in service.snapshot().items()}})
 
     def _backup_status(self) -> dict[str, Any] | None:
         """The last good backup, the last try if it failed, and the last time that a backup
@@ -543,6 +557,7 @@ class ControlApi:
             "values": values, "estimate": found, "stale": stale,
             "age_s": None if age is None else round(age, 1),
             "last_poll_ok": state["last_poll_ok"], "allow_writes": state["allow_writes"],
+            "failures": state["failures"], "poll_interval_s": state["interval_s"],
             "first_reading": _iso(self._begins(m)),
             "alerts": state["alerts"], "summaries_failing": failing and {
                 "since": _iso(failing["since"]), "error": failing["error"]}}
@@ -554,7 +569,8 @@ class ControlApi:
                 decision = {**asdict(decision), "command": decision.command.name.lower(),
                             "reason": _reason(decision, m)}
             out |= {"mode": state["mode"], "charging": state["charging"], "decision": decision,
-                    "cold_limits": None if limits is None else asdict(limits)}
+                    "cold_limits": None if limits is None else asdict(limits),
+                    "limits_fresh": state["limits_fresh"]}
         return out
 
     def _begins(self, m: DeviceMonitor) -> float | None:
@@ -673,10 +689,8 @@ class ControlApi:
             if device:
                 self._monitor(device)  # an unknown name is an error, not an empty list
             rows = self._store.events(self._wall() - hours * 3600, int(limit), device)
-            self._learn_stored()
-            if not all(map(self._identity_known, self._service.devices.values())):
-                # these quote an error, which can be a driver's: see _driver_text
-                rows = [{**row, "message": "Internal error; see the service log"}
+            if not self._all_known():
+                rows = [{**row, "message": _INTERNAL_ERROR}
                         if row["key"] == INTERNAL_ERROR_KEY else row for row in rows]
             return self._clean([_with_time(row) for row in rows])
 

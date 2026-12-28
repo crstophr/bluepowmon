@@ -10,16 +10,25 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from test_service import WALL0, Clock, Recorder, bat, chg
 
-from bluepowmon import control_api
-from bluepowmon.config import Config, ControlConfig, Device, NotifyConfig, ServerConfig
+from bluepowmon import control_api, monitor
+from bluepowmon.alerts import AlertEvent, Tier
+from bluepowmon.config import (
+    Config,
+    ControlConfig,
+    Device,
+    NotifyConfig,
+    PollConfig,
+    ServerConfig,
+)
 from bluepowmon.control_api import ApiError, ControlApi
 from bluepowmon.controller import ChargeController
 from bluepowmon.drivers import DeviceConfig, DriverError, WriteRejected
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
-from bluepowmon.notify import Dispatcher
+from bluepowmon.notify import Dispatcher, NtfyNotifier
 from bluepowmon.options import CHARGING
 from bluepowmon.readings import ColdLimits
 from bluepowmon.service import Service
@@ -1760,3 +1769,358 @@ async def test_status_tells_about_bluetooth(rig):
     assert found["silent_s"] == 1000.1 and found["last"]["at"] == "2027-01-15T08:00:00Z"
     assert ADDRESS not in found["last"]["error"]
     json.dumps(found)
+
+
+# --- the faults of the service itself -------------------------------------------------
+
+def service_of(rig):
+    found = rig.api.status()["service"]
+    json.dumps(found, allow_nan=False)
+    return found
+
+
+def faults(rig):
+    return [f["key"] for f in service_of(rig)["faults"]]
+
+
+def fault(rig, key):
+    [found] = [f for f in service_of(rig)["faults"] if f["key"] == key]
+    assert set(found) == {"key", "tier", "message", "since"}
+    return found
+
+
+def pass_time(rig, seconds):
+    """With the looks at the clock that the heartbeat makes, and no loop that is stuck."""
+    for _ in range(int(seconds // 30)):
+        rig.clock.advance(30)
+        rig.svc.look_at_clock()
+    for m in rig.svc.devices.values():
+        m.progress_at = rig.clock.mono()
+
+
+class Refusing:
+    """A notifier whose server does not take anything, in a way that a test chooses."""
+
+    name = "rec"
+
+    def __init__(self, status=500, error=None):
+        self.status, self.error = status, error
+
+    def handler(self, request):
+        if self.error is not None:
+            raise self.error
+        return httpx.Response(self.status)
+
+    def notifier(self):
+        return NtfyNotifier(NTFY, NTFY_TOKEN, client=self.client())
+
+    def client(self):
+        return httpx.AsyncClient(transport=httpx.MockTransport(self.handler))
+
+
+def with_server(rig, **how):
+    """The rig with a real notifier and dead-man ping, both to this server."""
+    server = Refusing(**how)
+    rig.svc._dispatcher._notifiers = [server.notifier()]
+    rig.svc._http = server.client()
+    return server
+
+
+def warning(rig, key="soc_low", tier=Tier.WARNING):
+    return AlertEvent(rig.clock.wall(), key, tier, "raised", "m")
+
+
+async def test_a_healthy_service_has_no_faults(rig):
+    with_server(rig, status=200)
+    for _ in range(61):
+        pass_time(rig, 60)
+        await rig.svc.deliver()
+    found = service_of(rig)
+    assert found == {
+        "faults": [],
+        "delivery": {"waiting": 0, "oldest_age_s": None, "last_failure": None},
+        "dead_man": {"configured": True, "last_ok": "2027-01-15T09:01:00Z", "working": True},
+        "database": {"in_memory": False, "last_backup": None, "repaired": None},
+        "bluetooth": None, "clock_trusted": True}
+
+
+async def test_the_alerts_of_the_service_are_faults(rig):
+    pass_time(rig, 300)
+    rig.svc.alerts.set("backup_failed", Tier.WARNING, "t", "The backup failed")
+    assert fault(rig, "backup_failed") == {
+        "key": "backup_failed", "tier": "warning", "message": "The backup failed",
+        "since": "2027-01-15T08:05:00Z"}
+    rig.svc.alerts.set("backup_failed", Tier.WARNING, "t", None)
+    assert faults(rig) == []
+
+
+def fail_stage(rig, error, times=3, stages=None):
+    for i in range(times):
+        if i:
+            rig.clock.advance(60)
+        with (stages or rig.svc.devices["house"].stages).stage("poll"):
+            if error is not None:
+                raise error
+
+
+async def test_an_internal_error_is_a_fault(rig):
+    rig.clock.advance(60)
+    fail_stage(rig, RuntimeError("boom"), times=2)
+    assert faults(rig) == []
+    rig.clock.advance(60)
+    fail_stage(rig, RuntimeError(f"bang {SERIAL} {NTFY} {ADDRESS}1"), times=1)
+    found = fault(rig, "internal_error")
+    assert found["tier"] == "urgent" and found["since"] == "2027-01-15T08:01:00Z"
+    assert "house poll" in found["message"] and "bang" in found["message"]
+    assert_clean(found)
+    fail_stage(rig, None, times=1)
+    assert faults(rig) == []
+    fail_stage(rig, RuntimeError("boom"), stages=rig.svc.stages)
+    assert fault(rig, "internal_error")["since"] == "2027-01-15T08:03:00Z"
+
+
+async def test_an_internal_error_is_hidden_until_identities_are_known(rig):
+    rig.store._db.execute("DELETE FROM device_settings")
+    rig.build()
+    fail_stage(rig, DriverError(f"{SERIAL} away"))
+    assert fault(rig, "internal_error")["message"] == "Internal error; see the service log"
+    assert_clean(rig.api.status())
+    for name in rig.svc.devices:
+        await rig.api.device_settings(name, True)
+    assert "[removed] away" in fault(rig, "internal_error")["message"]
+
+
+async def test_alerts_that_wait_are_a_fault_after_ten_minutes(rig):
+    server = with_server(rig, status=500)
+    rig.svc.post(warning(rig))
+    rig.svc.post(warning(rig, "note", Tier.INFO))  # nobody waits for that
+    await rig.svc.delivery.flush(rig.clock.mono())
+    pass_time(rig, 570)
+    rig.svc.post(warning(rig, "cell_high"))
+    assert service_of(rig)["delivery"] == {
+        "waiting": 2, "oldest_age_s": 570.0,
+        "last_failure": {"time": "2027-01-15T08:00:00Z", "reason": "HTTP 500"}}
+    assert "alerts_waiting" not in faults(rig)
+    pass_time(rig, 60)
+    found = fault(rig, "alerts_waiting")
+    assert found["tier"] == "warning" and found["since"] == "2027-01-15T08:00:00Z"
+    assert "2 alerts" in found["message"] and "HTTP 500" in found["message"]
+    server.status = 200
+    await rig.svc.delivery.flush(rig.clock.mono())
+    assert "alerts_waiting" not in faults(rig)
+    assert service_of(rig)["delivery"]["waiting"] == 0
+
+
+async def test_alerts_of_an_earlier_run_have_waited_since_then(rig):
+    with_server(rig, status=500)
+    rig.svc.post(warning(rig))
+    rig.clock.advance(3600)
+    rig.build()
+    with_server(rig, status=500)
+    await rig.svc.delivery.flush(rig.clock.mono())
+    # by the wall clock, so not before that can be trusted
+    assert service_of(rig)["delivery"]["oldest_age_s"] == 0
+    pass_time(rig, 300)
+    assert service_of(rig)["delivery"]["oldest_age_s"] == 3900
+    assert "1 alert " in fault(rig, "alerts_waiting")["message"]
+
+
+async def test_alerts_held_in_memory_wait_too(rig, monkeypatch):
+    def broken(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(rig.store, "outbox_add", broken)
+    rig.svc.post(warning(rig))
+    pass_time(rig, 660)
+    found = fault(rig, "alerts_waiting")
+    assert "failed" not in found["message"]  # no try to send it
+    assert service_of(rig)["delivery"]["oldest_age_s"] == 660
+    monkeypatch.undo()
+    rig.svc.post(warning(rig, "cell_high"))  # now both go to the outbox
+    assert service_of(rig)["delivery"] == {
+        "waiting": 2, "oldest_age_s": 660.0, "last_failure": None}
+
+
+async def test_a_refused_alert_is_a_fault_for_a_day(rig):
+    server = with_server(rig, status=403)
+    pass_time(rig, 300)
+    rig.svc.post(warning(rig))
+    await rig.svc.delivery.flush(rig.clock.mono())
+    server.error = httpx.ConnectTimeout(NTFY)
+    rig.svc.post(warning(rig))
+    await rig.svc.delivery.flush(rig.clock.mono())  # another reason, for another alert
+    found = fault(rig, "alerts_dropped")
+    assert found["tier"] == "warning" and found["since"] == "2027-01-15T08:05:00Z"
+    assert "HTTP 403" in found["message"]
+    pass_time(rig, 86400 - 30)
+    assert "alerts_dropped" in faults(rig)
+    pass_time(rig, 60)
+    assert "alerts_dropped" not in faults(rig)
+
+
+async def test_a_dead_man_ping_that_does_not_work_is_a_fault(rig):
+    server = with_server(rig, status=200)
+    assert service_of(rig)["dead_man"] == {"configured": True, "last_ok": None, "working": None}
+    await rig.svc._deadman(rig.clock.mono())
+    server.status = 503
+    for _ in range(3):
+        pass_time(rig, 300)
+        await rig.svc._deadman(rig.clock.mono())
+    assert "dead_man" not in faults(rig)
+    assert service_of(rig)["dead_man"] == {
+        "configured": True, "last_ok": "2027-01-15T08:00:00Z", "working": False}
+    pass_time(rig, 30)
+    found = fault(rig, "dead_man")
+    assert found["tier"] == "warning" and found["since"] == "2027-01-15T08:00:00Z"
+    assert "HTTP 503" in found["message"]
+    server.status = 200
+    pass_time(rig, 300)
+    await rig.svc._deadman(rig.clock.mono())
+    assert "dead_man" not in faults(rig)
+
+
+async def test_a_dead_man_ping_that_never_worked(rig):
+    with_server(rig, error=httpx.ConnectTimeout(DEADMAN))
+    pass_time(rig, 930)
+    assert service_of(rig)["dead_man"]["working"] is False  # none was even tried
+    await rig.svc._deadman(rig.clock.mono())
+    found = fault(rig, "dead_man")
+    assert found["since"] == "2027-01-15T08:00:00Z" and "ConnectTimeout" in found["message"]
+    rig.cfg = replace(rig.cfg, notify=NotifyConfig(ntfy_url=NTFY))
+    rig.build()
+    pass_time(rig, 3600)
+    assert "dead_man" not in faults(rig)
+    assert service_of(rig)["dead_man"] == {
+        "configured": False, "last_ok": None, "working": None}
+
+
+async def test_pings_as_rare_as_the_polls_are_no_fault(rig):
+    """They are only sent in a delivery round, so an interval below that counts as that."""
+    rig.cfg = replace(rig.cfg, poll=PollConfig(interval_s=110), notify=NotifyConfig(
+        deadman_url=DEADMAN, deadman_interval_s=30))
+    rig.build()
+    with_server(rig, status=200)
+    await rig.svc._deadman(rig.clock.mono())
+    pass_time(rig, 330)
+    assert "dead_man" not in faults(rig)
+    pass_time(rig, 30)
+    assert "dead_man" in faults(rig)
+
+
+async def test_a_clock_that_is_not_set_is_a_fault(rig):
+    rig.clock.wall_t = 1000.0
+    pass_time(rig, 600)
+    assert "clock" not in faults(rig) and service_of(rig)["clock_trusted"] is False
+    pass_time(rig, 30)
+    assert fault(rig, "clock") == {
+        "key": "clock", "tier": "warning", "since": None,
+        "message": "The clock of the Pi is not set; times and calibration are affected"}
+    rig.clock.wall_t = WALL0
+    pass_time(rig, 360)
+    assert "clock" not in faults(rig) and service_of(rig)["clock_trusted"] is True
+
+
+async def test_the_order_of_the_faults(rig):
+    with_server(rig, status=403)
+    pass_time(rig, 300)
+    rig.svc.alerts.set("a", Tier.WARNING, "t", "oldest")
+    rig.clock.advance(60)
+    rig.svc.post(warning(rig))
+    await rig.svc.delivery.flush(rig.clock.mono())
+    rig.clock.advance(60)
+    rig.svc.alerts.set("b", Tier.WARNING, "t", "younger")
+    fail_stage(rig, RuntimeError("boom"))
+    rig.svc.alerts.set("c", Tier.URGENT, "t", "urgent")
+    assert faults(rig) == ["internal_error", "c", "a", "alerts_dropped", "b"]
+
+
+async def test_no_url_topic_or_address_is_in_the_status(rig):
+    with_server(rig, error=httpx.ConnectTimeout(LEAK))
+    rig.svc.post(warning(rig))
+    for _ in range(20):
+        pass_time(rig, 60)
+        await rig.svc.deliver()
+    status = rig.api.status()
+    assert_clean(status)
+    assert status["service"]["delivery"]["last_failure"]["reason"] == "ConnectTimeout"
+    assert {"alerts_waiting", "dead_man"} <= set(faults(rig))
+    # not only because it is cleaned: a URL that is not known could not be
+    assert "removed" not in json.dumps(status["service"])
+
+
+@pytest.mark.parametrize("name", ["delivery", "dead_man", "alerts", "backup", "bluetooth"])
+async def test_one_broken_part_does_not_lose_the_rest(rig, monkeypatch, name):
+    def broken(*args):
+        raise RuntimeError(LEAK)
+
+    pass_time(rig, 300)
+    rig.svc.alerts.set("k", Tier.WARNING, "t", "m")
+    if name == "delivery":
+        monkeypatch.setattr(rig.svc.delivery, "waiting", broken)
+    elif name == "dead_man":
+        monkeypatch.setattr(rig.svc, "dead_man", broken)
+    elif name == "alerts":
+        monkeypatch.setattr(rig.svc.alerts, "active", broken)
+    elif name == "backup":
+        rig.svc.backup = {"last_good": float("nan")}
+    else:
+        rig.svc._restarter = SimpleNamespace(status=broken)
+    status = rig.api.status()
+    found = fault(rig, "status_incomplete")
+    assert found["tier"] == "warning" and found["since"] is None
+    assert name.replace("_", " ") in found["message"]
+    assert_clean(status)
+    assert status["devices"]["house"]["values"]["soc"] == 55
+    assert ("k" in faults(rig)) is (name != "alerts")
+    assert set(status["service"]) == {
+        "faults", "delivery", "dead_man", "database", "bluetooth", "clock_trusted"}
+    if name in ("delivery", "dead_man"):
+        assert status["service"][name] is None
+
+
+async def test_the_service_block_agrees_with_the_rest_of_the_status(rig):
+    rig.svc.backup = {"last_good": WALL0, "last_failed": None, "error": None, "restored": {
+        "at": WALL0 + 60, "backup": WALL0, "kept": "x", "options": True}}
+    rig.svc._restarter = SimpleNamespace(status=lambda: {
+        "silent_s": 1000.123, "last": {"at": WALL0, "step": "power"}})
+    status = rig.api.status()
+    service = status["service"]
+    assert service["database"] == {
+        "in_memory": False, "repaired": status["backup"]["restored"]["at"],
+        "last_backup": {"time": status["backup"]["last_good"], "good": True, "detail": None}}
+    assert service["bluetooth"] == {"silent_s": 1000.1, "last_step": "power"}
+    rig.svc.backup |= {"last_failed": WALL0 + 90, "error": f"no space for {NTFY}"}
+    rig.svc._restarter = SimpleNamespace(status=lambda: {"silent_s": float("inf"), "last": None})
+    service = service_of(rig)
+    assert service["database"]["last_backup"] == {
+        "time": "2027-01-15T08:01:30Z", "good": False, "detail": "no space for [removed]"}
+    assert service["bluetooth"] == {"silent_s": None, "last_step": None}
+
+
+async def test_status_of_a_device_that_does_not_answer(rig):
+    house = rig.api.status()["devices"]["house"]
+    assert house["failures"] == 0 and house["poll_interval_s"] == 60
+    assert house["limits_fresh"] is True
+    assert "limits_fresh" not in rig.api.status()["devices"]["dcdc"]
+
+    def leak(what):
+        raise DriverError(LEAK)
+
+    rig.dcdc._script._items = [DriverError(LEAK)]
+    rig.house.hook = leak
+    for _ in range(6):
+        await rig.poll()
+    status = rig.api.status()
+    assert status["devices"]["dcdc"]["failures"] == 6
+    assert status["devices"]["dcdc"]["poll_interval_s"] == 240
+    assert_clean(status)
+    rig.svc.devices["house"].forget_cold_limits()
+    assert rig.api.status()["devices"]["house"]["limits_fresh"] is False
+
+
+async def test_limits_that_could_not_be_read_for_a_day_are_not_fresh(rig):
+    m = rig.svc.devices["house"]
+    rig.clock.advance(monitor.LIMITS_REFRESH_S + monitor.LIMITS_RETRY_S)
+    assert m.limits_fresh
+    rig.clock.advance(1)
+    assert not m.limits_fresh

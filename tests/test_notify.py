@@ -12,6 +12,7 @@ from bluepowmon.notify import (
     Dispatcher,
     LogNotifier,
     NtfyNotifier,
+    PermanentRejection,
     _to_json,
     deadman_ping,
 )
@@ -105,7 +106,7 @@ async def test_a_redirect_is_not_a_delivery(store, code, caplog):
 ])
 async def test_a_failure_is_logged_without_the_url(error, caplog):
     assert await NtfyNotifier(URL, client=make_client(error=error)).send(ev()) is False
-    assert await deadman_ping(URL, make_client(error=error)) is False
+    assert await deadman_ping(URL, make_client(error=error)) == type(error).__name__
     ours = [r.getMessage() for r in caplog.records if r.name == "bluepowmon.notify"]
     assert len(ours) == 2
     assert all(type(error).__name__ in m and "ntfy.example" not in m for m in ours)
@@ -188,17 +189,18 @@ async def test_log_notifier_true(caplog):
     assert "soc_urgent" in caplog.text
 
 
-@pytest.mark.parametrize("code, taken", [(204, True), (302, False), (404, False)])
-async def test_deadman_ping_needs_a_2xx(code, taken, caplog):
-    assert await deadman_ping(URL, make_client(status=code)) is taken
+@pytest.mark.parametrize("code, failure", [
+    (204, None), (302, "HTTP 302"), (404, "HTTP 404")])
+async def test_deadman_ping_needs_a_2xx(code, failure, caplog):
+    assert await deadman_ping(URL, make_client(status=code)) == failure
     ours = [r.getMessage() for r in caplog.records if r.name == "bluepowmon.notify"]
-    assert ours == ([] if taken else [f"dead-man ping failed: HTTP {code}"])
+    assert ours == ([f"dead-man ping failed: {failure}"] if failure else [])
 
 
 async def test_deadman_ping():
-    assert await deadman_ping(URL, make_client(status=200)) is True
-    assert await deadman_ping(URL, make_client(status=503)) is False
-    assert await deadman_ping(URL, make_client(error=httpx.ConnectError("x"))) is False
+    assert await deadman_ping(URL, make_client(status=200)) is None
+    assert await deadman_ping(URL, make_client(status=503)) == "HTTP 503"
+    assert await deadman_ping(URL, make_client(error=httpx.ConnectError(URL))) == "ConnectError"
 
 
 class BrokenStore:
@@ -654,3 +656,53 @@ async def test_forget_queue_reads_the_queue_again(store):
     assert d._sent == {} and not d._added
     d.enqueue([repeat("r2")])
     assert queued(store) == ["raised", "r2"]
+
+
+# --- what waits, and why ------------------------------------------------------------------
+
+async def test_waiting_follows_the_outbox(store):
+    now = {"t": 100.0}
+    status = {"code": 500}
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(status["code"])))
+    d = Dispatcher(store, [NtfyNotifier(URL, client=client)], wall=lambda: NOW,
+                   mono=lambda: now["t"])
+    d.enqueue([ev(), ev(Tier.INFO, "note", "n")])
+    d.enqueue([ev(Tier.WARNING, "returned", "k")], waited_s=40)
+    now["t"] += 10
+    assert d.waiting(False) == [10, 50]
+    d.enqueue([ev(Tier.WARNING, "returned", "k")])  # news of an alert that waits already
+    assert d.waiting(False) == [10, 50]
+    await d.flush()
+    assert d.waiting(True) == [10, 50] and d.last_failure == (NOW, "HTTP 500")
+    now["t"] += 5
+    assert d.failure_within(5) == "HTTP 500" and d.failure_within(4) is None
+    status["code"] = 200
+    await d.flush()
+    assert d.waiting(True) == [] and d.last_drop() is None
+    d.enqueue([ev()])
+    d.forget_queue()  # another database
+    assert d.waiting(True) == []
+
+
+async def test_waiting_does_not_believe_a_time_from_before_the_clock_was_set(store):
+    Dispatcher(store, [], wall=lambda: 5.0).enqueue([ev(wall=5.0)])
+    d = Dispatcher(store, [NtfyNotifier(URL, client=make_client(status=500))],
+                   wall=lambda: NOW, mono=lambda: 1.0)
+    await d.flush()
+    assert d.waiting(True) == [0]
+
+
+@pytest.mark.parametrize("error, reason", [
+    (PermanentRejection("HTTP 404"), "HTTP 404"),
+    (PermanentRejection(f"no {URL}"), "PermanentRejection"), (OSError(URL), "OSError")])
+async def test_the_reason_never_has_the_text_of_an_error(store, error, reason):
+    class Broken:
+        name = "x"
+
+        async def send(self, event):
+            raise error
+
+    d = Dispatcher(store, [Broken()], wall=lambda: NOW)
+    await d.send_now(ev())
+    assert d.last_failure == (NOW, reason)

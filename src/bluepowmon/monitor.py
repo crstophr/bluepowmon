@@ -13,6 +13,7 @@ import contextlib
 import json
 import logging
 import math
+import time
 from abc import ABC, abstractmethod
 from collections.abc import (
     AsyncIterator,
@@ -193,10 +194,13 @@ class Stages:
     """Isolates the steps of a poll: a failure is logged and counted, and the
     next step runs all the same."""
 
-    def __init__(self, owner: str = "") -> None:
+    def __init__(self, owner: str = "", mono: Callable[[], float] = time.monotonic) -> None:
+        self._mono = mono
         self._owner = f"{owner} " if owner else ""
         self.failures: dict[str, int] = {}  # consecutive ones
         self.errors: dict[str, BaseException] = {}  # the last of each stage
+        # monotonic; the first failure of those in a row
+        self.since: dict[str, float] = {}
 
     @contextlib.contextmanager
     def stage(self, name: str) -> Iterator[None]:
@@ -206,8 +210,10 @@ class Stages:
             log.exception("%s%s failed", self._owner, name)
             self.failures[name] = self.failures.get(name, 0) + 1
             self.errors[name] = exc
+            self.since.setdefault(name, self._mono())
         else:
             self.failures[name] = 0
+            self.since.pop(name, None)
 
 
 @dataclass
@@ -267,7 +273,7 @@ class DeviceMonitor(ABC):
         driver.name = device.name
         self._rt = rt
         self._label = f"{device.name}: " if labelled else ""
-        self.stages = Stages(device.name if labelled else "")
+        self.stages = Stages(device.name if labelled else "", rt.mono)
         # held for a whole poll; anything else that talks to the device takes it
         # through operation()
         self.lock = asyncio.Lock()
@@ -832,7 +838,7 @@ class BatteryMonitor(DeviceMonitor):
 
     def status(self) -> dict[str, object]:
         return {
-            **super().status(), "limits": self.limits,
+            **super().status(), "limits": self.limits, "limits_fresh": self.limits_fresh,
             "decision": None if self.decision is None else self._masked(self.decision),
             "mode": self.mode.value, "charging": self.charging,
         }
@@ -1346,6 +1352,13 @@ class BatteryMonitor(DeviceMonitor):
         if not self._limits_young() and not await self._refresh_limits():
             self._doubt_limits()
         return self._on_allowed()
+
+    @property
+    def limits_fresh(self) -> bool:
+        """For the status only: this run has read the limits in use from the battery, they
+        are not in doubt, and the daily re-read is not overdue."""
+        at = self._limits_at
+        return at is not None and self._rt.mono() - at <= LIMITS_REFRESH_S + LIMITS_RETRY_S
 
     def _limits_young(self) -> bool:
         """Whether the limits were read recently enough to send "charge on" by them."""

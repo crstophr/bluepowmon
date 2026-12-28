@@ -23,6 +23,7 @@ class ClockWatch:
         self._offset = wall() - mono()
         self._steady_since = mono()  # starting up counts as a jump
         self._trusted = False
+        self._untrusted_since: float | None = mono()
 
     def observe(self) -> bool:
         """Look at both clocks now; whether the wall clock is trusted."""
@@ -32,9 +33,18 @@ class ClockWatch:
             self._steady_since = mono
         self._offset = offset
         self._trusted = wall >= MIN_PLAUSIBLE_WALL and mono - self._steady_since >= STEADY_S
+        if self._trusted:
+            self._untrusted_since = None
+        elif self._untrusted_since is None:
+            self._untrusted_since = mono
         return self._trusted
 
     @property
     def trusted(self) -> bool:
         """The answer of the last look."""
         return self._trusted
+
+    @property
+    def untrusted_s(self) -> float | None:
+        """For how long it has not been trusted; None if it is."""
+        return None if self._untrusted_since is None else self._mono() - self._untrusted_since
