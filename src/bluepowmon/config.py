@@ -215,7 +215,9 @@ def _driver_config(kind: str, name: str, raw: Any) -> tuple[DeviceConfig, type[D
     try:
         cfg.validate()
     except ValueError as exc:
-        raise ConfigError(f"{name}.{exc}") from exc
+        # nothing uses that of a disabled device, so it can be a placeholder
+        if cfg.enabled or not str(exc).startswith("address:"):
+            raise ConfigError(f"{name}.{exc}") from exc
     except Exception as exc:
         raise ConfigError(f"{name}: the {driver} driver's check failed: {exc!r}") from exc
     return cfg, cls

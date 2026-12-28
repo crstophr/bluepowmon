@@ -656,3 +656,15 @@ def test_commands_are_lists_of_texts(tmp_path):
 def test_a_command_that_is_no_list_of_texts_is_refused(tmp_path, value):
     with pytest.raises(ConfigError, match=r"bluetooth\.reboot_command"):
         load_config(write(tmp_path, BASE + f"\n[bluetooth]\nreboot_command = {value}\n"))
+
+
+@pytest.mark.parametrize("address", ["none", "AABBCCDDEE02", "TODO"])
+def test_a_disabled_device_can_have_a_placeholder_for_its_address(tmp_path, address):
+    text = BASE + f'\n[chargers.old]\naddress = "{address}"\nenabled = '
+    cfg = load_config(write(tmp_path, text + "false\n"))
+    assert [d.name for d in cfg.enabled("charger")] == ["charger"]
+    with pytest.raises(ConfigError, match="chargers.old.address"):
+        load_config(write(tmp_path, text + "true\n"))
+    with pytest.raises(ConfigError, match="device_id"):  # the rest is checked as ever
+        load_config(write(tmp_path, BASE + '\n[chargers.old]\naddress = "AA:BB:CC:DD:EE:03"\n'
+                                    "enabled = false\ndevice_id = 0\n"))

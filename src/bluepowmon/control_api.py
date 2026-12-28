@@ -130,7 +130,9 @@ def _config_secrets(cfg: Config) -> set[_Secret]:
     found = set()
     for device in cfg.devices:
         address = device.config.address.strip()
-        texts.add(address)
+        # the word in place of the address of a disabled one is no secret, but may be common
+        if device.config.enabled or re.search(r"\d", address):
+            texts.add(address)
         digits = re.sub(r"[:_-]", "", address)
         if re.fullmatch(r"[0-9A-Fa-f]{12}", digits):
             found.add(_hex_secret(digits))
