@@ -7,6 +7,7 @@ import pytest
 from bluepowmon import config as config_module
 from bluepowmon.config import (
     BackupConfig,
+    BluetoothConfig,
     Config,
     ConfigError,
     ControlConfig,
@@ -59,7 +60,8 @@ def test_example_config_shows_the_defaults():
     raw = tomllib.loads(EXAMPLE.read_text(encoding="utf-8"))
     for name, cls in (("control", ControlConfig), ("poll", PollConfig),
                       ("notify", NotifyConfig), ("mcp", McpConfig), ("web", WebConfig),
-                      ("server", ServerConfig), ("backup", BackupConfig)):
+                      ("server", ServerConfig), ("backup", BackupConfig),
+                      ("bluetooth", BluetoothConfig)):
         assert getattr(cfg, name) == cls()
         assert set(raw[name]) == {f.name for f in fields(cls)}  # none left out
     assert cfg.alerts == {}
@@ -617,3 +619,16 @@ def test_a_charger_is_not_required(tmp_path):
 def test_device_errors(tmp_path, extra, message):
     with pytest.raises(ConfigError, match=message):
         load_config(write(tmp_path, BASE + extra))
+
+
+def test_commands_are_lists_of_texts(tmp_path):
+    text = BASE + '\n[bluetooth]\nrecovery_command = ["systemctl", "restart", "bluetooth"]\n'
+    cfg = load_config(write(tmp_path, text)).bluetooth
+    assert cfg == BluetoothConfig(recovery_command=("systemctl", "restart", "bluetooth"))
+
+
+@pytest.mark.parametrize("value", [
+    '"systemctl reboot"', '["systemctl", ""]', '["systemctl", 1]', '["a\\u0000b"]', "true"])
+def test_a_command_that_is_no_list_of_texts_is_refused(tmp_path, value):
+    with pytest.raises(ConfigError, match=r"bluetooth\.reboot_command"):
+        load_config(write(tmp_path, BASE + f"\n[bluetooth]\nreboot_command = {value}\n"))

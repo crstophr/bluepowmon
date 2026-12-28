@@ -14,15 +14,24 @@ import pytest
 from bluepowmon import notify, service
 from bluepowmon.adapter import NoAdapter
 from bluepowmon.alerts import Tier
-from bluepowmon.config import Config, ControlConfig, Device, NotifyConfig, PollConfig
+from bluepowmon.config import (
+    BluetoothConfig,
+    Config,
+    ControlConfig,
+    Device,
+    NotifyConfig,
+    PollConfig,
+)
 from bluepowmon.drivers import DeviceConfig, DeviceNotFound, DriverError, normal_address
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.notify import Dispatcher
+from bluepowmon.radio import Radio
 from bluepowmon.readings import BatteryReading, ChargerReading
 from bluepowmon.service import Service
 from bluepowmon.store import Store
 
 WALL0 = 1_800_000_000.0
+DEAF = "no Bluetooth device at all is heard"
 
 
 class VirtualTime:
@@ -139,6 +148,8 @@ class Fleet:
         self.requests = []
         self.devices, self.drivers = [], {}
         self.adapter = NoAdapter()
+        self.bluetooth = BluetoothConfig()
+        self.scan_trouble = lambda: DEAF
 
     def battery(self, name, script=None, control=STORAGE, address=None, seconds=5.0, **kw):
         return self._add("battery", SlowBattery, name, script or [bat()], address, seconds,
@@ -161,13 +172,13 @@ class Fleet:
             return httpx.Response(200)
 
         cfg = Config(devices=tuple(self.devices), poll=self.poll, notify=self.notify,
-                     control=self.control)
+                     control=self.control, bluetooth=self.bluetooth)
         self.svc = Service(
             cfg, self.drivers, self.store,
             Dispatcher(self.store, [self.rec], wall=self.vt.wall, mono=self.vt.mono),
             mono=self.vt.mono, wall=self.vt.wall, sleep=self.vt.sleep,
             http=httpx.AsyncClient(transport=httpx.MockTransport(answer)),
-            adapter=self.adapter)
+            adapter=self.adapter, scan_trouble=lambda: self.scan_trouble())
         return self.svc
 
     async def run(self, seconds, shutdown=True):
@@ -848,3 +859,381 @@ async def test_devices_that_do_not_answer_hardly_delay_one_that_does(store, max_
     # with a single turn it can come behind the three, 20 s each
     assert max(gaps) <= (60 if max_parallel == 4 else 60 + 3 * 20)
     assert sum(g > 60 for g in gaps) <= 0.1 * len(gaps)
+
+
+# --- Bluetooth that is stuck ---------------------------------------------------------------
+
+class Stuck:
+    """An adapter that takes ``seconds`` to be switched off and on. cures: that helps."""
+
+    release_failed = False
+
+    def __init__(self, fleet, cures=(), seconds=5.0):
+        self.fleet, self.cures, self.seconds = fleet, cures, seconds
+        self.cycles = []  # (begin, end), in seconds since the start
+
+    async def release(self, addresses):
+        return []
+
+    async def cycle_power(self):
+        vt, began = self.fleet.vt, self.fleet.vt.now - 1000
+        assert self.fleet.traffic.busy == 0
+        await vt.sleep(self.seconds)
+        self.cycles.append((began, vt.now - 1000))
+        for device in self.cures:
+            device.away = False
+        return True
+
+
+def stuck_fleet(store, cured, names=("a", "b", "c"), **kw):
+    fleet = Fleet(store, **kw)
+    devices = [Scripted(fleet, fleet.charger(n) if n == "c" else fleet.battery(
+        n, [bat(45, on=False)])) for n in names]
+    fleet.adapter = Stuck(fleet, devices if cured else ())
+    return fleet, devices
+
+
+async def test_a_stuck_adapter_is_restarted_once_and_the_devices_are_asked_at_once(store):
+    fleet, devices = stuck_fleet(store, cured=True)
+    await fleet.run(2 * 3600, shutdown=False)
+    [(began, ended)] = fleet.adapter.cycles
+    # the second is the time that a poll in progress may still need
+    assert 900 <= began <= 900 + 60 and ended == began + 5
+    for d in devices:
+        assert not [t for t in d.asked if began <= t - 1000 < ended]
+        assert 0 <= d.good[0] - 1000 - ended <= 30
+        assert len(d.good) > 90  # once a minute again
+    alerts = [e for e in fleet.rec.events if e.key == "bluetooth_recovery"]
+    assert [(e.tier, e.kind) for e in alerts] == [
+        (Tier.WARNING, "raised"), (Tier.WARNING, "cleared")]
+    notes = [e.message for e in fleet.rec.events if e.key == "bluetooth_restart"]
+    assert notes == [
+        f"No reading from any device for 15 min ({DEAF}): Bluetooth switched off and on",
+        "Readings are back 0 min after the last step"]
+    [raised] = fleet.raised("bluetooth_recovery")
+    assert raised.message == (
+        "No device has been heard for 15 min. Tried: Bluetooth switched off and on")
+    status = fleet.svc.bluetooth
+    assert (status["state"], status["reason"], status["count"]) == ("ok", None, 1)
+    last = status["last"]
+    assert last.pop("at") == pytest.approx(WALL0 + 1000 + began, abs=1)
+    assert last == {"step": "power", "reason": DEAF, "error": None, "readings_back": True}
+    # charging was wanted all the time, and is switched on only by a reading taken after that
+    assert all(fleet.drivers[n].writes == [True] for n in ("a", "b"))
+
+
+async def test_a_restart_that_does_not_help_is_repeated_less_and_less(store, notified):
+    fleet, _ = stuck_fleet(store, cured=False)
+    await fleet.run(DAY, shutdown=False)
+    minutes = [round(b / 60) for b, _ in fleet.adapter.cycles]
+    assert len(minutes) == 6 and minutes == pytest.approx([15, 75, 195, 435, 795, 1155], abs=6)
+    alerts = [e for e in fleet.rec.events if e.key == "bluetooth_recovery"]
+    assert [(e.tier, e.kind) for e in alerts[:2]] == [
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
+    assert {e.kind for e in alerts[2:]} == {"repeat"}
+    assert alerts[1].message.endswith("Tried: Bluetooth switched off and on (2 times)")
+    last = fleet.svc.bluetooth
+    assert last["state"] == "silent" and last["last"]["readings_back"] is False
+    assert notified.count("WATCHDOG=1") >= DAY / 30 - 5
+
+
+async def test_devices_that_are_away_do_not_restart_anything(store, monkeypatch, caplog):
+    fleet, _ = stuck_fleet(store, cured=False)
+    fleet.scan_trouble = lambda: None  # other devices are heard
+
+    def paused(_radio, _timeout_s):
+        raise AssertionError("the radio was closed for nothing")
+
+    monkeypatch.setattr(Radio, "paused", paused)
+    await fleet.run(DAY, shutdown=False)
+    assert "the check of Bluetooth failed" not in caplog.text
+    assert fleet.adapter.cycles == [] and fleet.raised("bluetooth_recovery") == []
+    status = fleet.svc.bluetooth
+    assert (status["state"], status["reason"], status["last"]) == ("away", None, None)
+
+
+@pytest.mark.parametrize(("error", "held", "reason"), [
+    (DriverError("connect failed"), False, "a device is found but gives no reading"),
+    (AWAY, True, "a connection left over cannot be ended"),
+])
+async def test_what_points_at_the_adapter_though_others_are_heard(store, error, held, reason):
+    fleet = Fleet(store)
+    Scripted(fleet, fleet.battery("a"), error=error)
+    Scripted(fleet, fleet.battery("b"))
+    fleet.adapter, fleet.scan_trouble = Stuck(fleet), lambda: None
+    fleet.adapter.release_failed = held
+    await fleet.run(1200, shutdown=False)
+    assert len(fleet.adapter.cycles) == 1
+    assert fleet.svc.bluetooth["last"]["reason"] == reason
+    [raised] = fleet.raised("bluetooth_recovery")
+    assert raised.message.startswith("No device has answered for 15 min")
+
+
+async def test_one_device_that_reads_is_enough(store):
+    fleet, devices = stuck_fleet(store, cured=False)
+    devices[1].away = False
+    await fleet.run(DAY, shutdown=False)
+    assert fleet.adapter.cycles == [] and fleet.svc.bluetooth["state"] == "ok"
+
+
+async def test_a_device_that_does_what_an_operation_asks_is_enough(store):
+    fleet, _ = stuck_fleet(store, cured=False, names=("a",))
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        m = svc.devices["a"]
+        for _ in range(12):
+            await fleet.vt.sleep(600)
+            async with m.operation():
+                await m.call(m.driver.read_settings())
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+    assert fleet.adapter.cycles == []
+
+
+async def test_nothing_is_restarted_while_a_device_is_being_talked_to(store):
+    fleet, _ = stuck_fleet(store, cured=False, names=("a",))
+    svc, stop, held = fleet.build(), asyncio.Event(), []
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(850)
+        async with svc._rt.radio.slot("other"):
+            await fleet.vt.sleep(500)
+            assert fleet.adapter.cycles == []
+            held.append(fleet.vt.now - 1000)
+        await fleet.vt.sleep(300)
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+    [(began, _)] = fleet.adapter.cycles
+    assert held[0] <= began <= held[0] + 180
+
+
+async def test_sessions_are_ended_before_the_restart(store):
+    fleet, _ = stuck_fleet(store, cured=False)
+    closed = []
+    for name, driver in fleet.drivers.items():
+        async def close(name=name):
+            assert fleet.adapter.cycles == []
+            closed.append(name)
+        driver.close = close
+    await fleet.run(1000, shutdown=False)
+    assert closed == ["a", "b", "c"] and len(fleet.adapter.cycles) == 1
+
+
+async def test_the_pause_is_not_taken_for_a_stuck_loop_but_an_endless_one_is(store):
+    fleet, _ = stuck_fleet(store, cured=False, names=("a",))
+    fleet.adapter.seconds = 1e6
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        while not svc._restarter.pausing:
+            await fleet.vt.sleep(10)
+        await fleet.vt.sleep(svc.stall_after_s())
+        assert not svc._any_stalled()
+        await fleet.vt.sleep(400)
+        assert svc._any_stalled()
+        stop.set()  # ends the restart, too
+        await task
+
+    await fleet.vt.drive(body(), DAY)
+    assert not svc._restarter.pausing
+
+
+async def test_a_stop_during_the_restart_lets_the_batteries_go_first(store):
+    fleet, devices = stuck_fleet(store, cured=False, names=("a",))
+    fleet.adapter.seconds = 60
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        while not svc._restarter.pausing:
+            await fleet.vt.sleep(1)
+        await fleet.vt.sleep(30)
+        devices[0].away, asked, began = False, len(devices[0].asked), fleet.vt.now
+        stop.set()
+        await task
+        await svc.shutdown()
+        assert len(devices[0].asked) == asked + 1 and fleet.vt.now - began <= 10
+
+    await fleet.vt.drive(body(), DAY)
+    assert fleet.adapter.cycles == []
+
+
+async def test_it_can_be_switched_off(store):
+    fleet, _ = stuck_fleet(store, cured=False)
+    fleet.bluetooth = BluetoothConfig(recover=False, recovery_command=("x",))
+    await fleet.run(7200, shutdown=False)
+    assert fleet.adapter.cycles == [] and fleet.svc.bluetooth["enabled"] is False
+
+
+async def test_without_an_adapter_there_is_nothing_to_do(store):
+    fleet, _ = stuck_fleet(store, cured=False)
+    fleet.adapter = NoAdapter()
+    await fleet.run(7200, shutdown=False)
+    assert fleet.svc.bluetooth is None and fleet.raised("bluetooth_recovery") == []
+
+
+class Process:
+    """What a command does: ends with ``status``, or never if that is None."""
+
+    def __init__(self, status, output=b""):
+        self.returncode, self._status, self._output = None, status, output
+        self.stdout, self.killed = self, False
+
+    async def read(self, _n):
+        output, self._output = self._output, b""
+        return output
+
+    async def wait(self):
+        if self._status is None and not self.killed:
+            await asyncio.Event().wait()
+        self.returncode = self._status if not self.killed else -9
+
+    def kill(self):
+        self.killed = True
+
+
+def commands(svc, vt, make):
+    ran = []
+
+    async def start(*command, **_kw):
+        ran.append((round((vt.now - 1000) / 60), command, make()))
+        return ran[-1][2]
+
+    svc._restarter._start_process = start
+    return ran
+
+
+async def run_for(fleet, svc, seconds):
+    stop = asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(seconds)
+        stop.set()
+        await task
+
+    await fleet.vt.drive(body(), seconds + 3600)
+
+
+async def test_the_command_comes_second_and_says_so_when_it_is_not_allowed(store):
+    fleet, _ = stuck_fleet(store, cured=False)
+    fleet.bluetooth = BluetoothConfig(recovery_command=("systemctl", "restart", "bluetooth"))
+    svc = fleet.build()
+    ran = commands(svc, fleet.vt, lambda: Process(
+        1, b"Failed to restart: Interactive authentication required. AA:BB:CC:DD:EE:01"))
+    await run_for(fleet, svc, DAY)
+    assert len(ran) == 6 and len(fleet.adapter.cycles) == 6  # a day
+    assert ran[0][0] == pytest.approx(30, abs=3)
+    assert ran[0][1] == ("systemctl", "restart", "bluetooth")
+    last = svc.bluetooth["last"]
+    assert last["step"] == "command" and "polkit rule is not installed" in last["error"]
+    second = fleet.raised("bluetooth_recovery")[1]
+    assert second.tier is Tier.URGENT and second.message.endswith(
+        "Tried: Bluetooth switched off and on, command failed")
+    told = [e.message for e in fleet.rec.events if e.key.startswith("bluetooth")]
+    assert any("polkit" in m for m in told) and not any("AA:BB" in m for m in told)
+
+
+async def test_a_command_that_hangs_is_ended_and_the_service_goes_on(store):
+    fleet, devices = stuck_fleet(store, cured=False)
+    fleet.bluetooth = BluetoothConfig(recovery_command=("x",))
+    svc = fleet.build()
+    ran = commands(svc, fleet.vt, lambda: Process(None))
+    await run_for(fleet, svc, 2400)
+    [(at, _, process)] = ran
+    assert process.killed and svc.bluetooth["last"]["error"] == "it was ended after 60 s"
+    assert devices[0].since(1000 + at * 60 + 60)
+
+
+async def test_a_command_that_cannot_be_started_is_only_reported(store):
+    fleet, _ = stuck_fleet(store, cured=False)
+    fleet.bluetooth = BluetoothConfig(recovery_command=("no such program",))
+    svc = fleet.build()
+
+    async def start(*_command, **_kw):
+        raise FileNotFoundError("no such program")
+
+    svc._restarter._start_process = start
+    await run_for(fleet, svc, 2400)
+    assert "could not be started" in svc.bluetooth["last"]["error"]
+
+
+async def test_reboots_are_counted_before_they_are_done(tmp_path):
+    path, waits = str(tmp_path / "x.db"), []
+    for _ in range(3):
+        store = Store(path)
+        fleet, _ = stuck_fleet(store, cured=False)
+        fleet.vt.now = 1000.0  # the Pi has just booted
+        fleet.bluetooth = BluetoothConfig(reboot_command=("systemctl", "reboot"))
+        svc, seen = fleet.build(), []
+
+        def make(store=store, fleet=fleet, seen=seen):
+            seen.append((fleet.vt.now / 3600, store.get_state("recovery")))
+            return Process(0)
+
+        commands(svc, fleet.vt, make)
+        await run_for(fleet, svc, 40 * 3600)
+        waits.append(seen[0])
+        store.close()
+        # as if the reboot had happened at once
+        with Store(path)._db as db:
+            db.execute("UPDATE state SET value = ? WHERE key = 'recovery'", (seen[0][1],))
+    assert [n for _, n in waits] == ["1", "2", "3"]
+    assert waits[0][0] >= 6 and waits[1][0] >= 12 and waits[2][0] >= 24
+
+    store = Store(path)  # and now it helps
+    fleet, devices = stuck_fleet(store, cured=False)
+    fleet.bluetooth = BluetoothConfig(reboot_command=("systemctl", "reboot"))
+    for d in devices:
+        d.away = False
+    await fleet.run(300, shutdown=False)
+    assert store.get_state("recovery") == "0"
+    assert [e.kind for e in fleet.rec.events if e.key == "bluetooth_recovery"] == ["cleared"]
+    store.close()
+
+
+async def test_no_reboot_if_its_count_cannot_be_saved(store):  # it is in memory
+    fleet, _ = stuck_fleet(store, cured=False)
+    fleet.bluetooth = BluetoothConfig(reboot_command=("systemctl", "reboot"))
+    svc = fleet.build()
+    ran = commands(svc, fleet.vt, lambda: Process(0))
+    await run_for(fleet, svc, 12 * 3600)
+    assert ran == [] and len(fleet.adapter.cycles) >= 4  # that needs no database
+    assert svc.bluetooth["last"]["step"] in ("reboot", "power")
+    assert "restart of the Pi left out" in fleet.svc.alerts.active()[-1]["message"]
+
+
+async def test_the_radio_lets_nobody_in_while_it_is_paused():
+    vt = VirtualTime()
+    radio, order = Radio(2, vt.sleep), []
+
+    async def use(name, seconds):
+        async with radio.slot(name):
+            order.append((name, vt.now - 1000))
+            await vt.sleep(seconds)
+
+    async def body():
+        first = asyncio.create_task(use("a", 30))
+        await vt.sleep(1)
+        async with radio.paused(120) as free:
+            assert free and vt.now == 1030
+            second = asyncio.create_task(use("b", 200))
+            await vt.sleep(50)
+        await vt.sleep(1)
+        async with radio.paused(120) as free:
+            assert not free and vt.now == 1080 + 1 + 120
+        await asyncio.gather(first, second)
+        async with radio.paused(120) as free:
+            assert free
+        await use("c", 1)
+
+    await vt.drive(body())
+    assert order == [("a", 0), ("b", 80), ("c", 280)]

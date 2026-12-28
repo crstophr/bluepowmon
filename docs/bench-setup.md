@@ -108,12 +108,77 @@ RuntimeWatchdogSec=30
 
 and reboot (or run `sudo systemctl daemon-reexec`). Confirm with `systemctl show -p RuntimeWatchdogUSec`. The Pi's watchdog hardware is built in and needs no extra package.
 
-## 9. Checks for the first bench session
+## 9. Bluetooth that gets stuck
+
+Not tried on hardware yet: everything in this section has been tested with a simulated adapter and simulated commands only.
+
+When no device has given a reading for 15 minutes, and Bluetooth may be to blame, the service switches Bluetooth off and on. This needs no setup. The two further steps are off until you set them in the config:
+
+```toml
+[bluetooth]
+recovery_command = ["systemctl", "restart", "bluetooth"]
+reboot_command = ["systemctl", "reboot"]
+```
+
+The first runs 30 minutes after the last reading, the second after 45. If nothing helps, it all starts again after 1, 2 and 4 hours, then every 6 hours. A command may take 60 s. `recover = false` turns all of it off.
+
+The unit has `NoNewPrivileges=yes`, so `sudo` cannot work. `systemctl` asks systemd over D-Bus instead, and a polkit rule must allow that for the user `bluepowmon`. Without the rule the command fails, nothing else happens, and the alert, the log and `get_status` (`bluetooth.last.error`) say that the rule is probably missing.
+
+1. Check that polkit is there and reads rules in JavaScript: `pkaction --version` must be 0.106 or later. An older one (0.105, for example in Debian 11) ignores the file.
+2. Install the rule:
+
+   ```
+   sudo apt install -y polkitd
+   sudo install -m 644 -o root -g root /opt/bluepowmon/deploy/50-bluepowmon.rules /etc/polkit-1/rules.d/
+   ```
+
+   polkit reads it by itself. This is the whole file:
+
+   ```js
+   // Lets the service bluepowmon restart Bluetooth and the Pi, and nothing else.
+   // Goes to /etc/polkit-1/rules.d/; see "Bluetooth that gets stuck" in docs/bench-setup.md.
+   polkit.addRule(function(action, subject) {
+       if (subject.user != "bluepowmon") {
+           return polkit.Result.NOT_HANDLED;
+       }
+       if (action.id == "org.freedesktop.systemd1.manage-units" &&
+           action.lookup("unit") == "bluetooth.service" &&
+           action.lookup("verb") == "restart") {
+           return polkit.Result.YES;
+       }
+       // only for reboot_command: leave this part out if you do not use that
+       if (action.id == "org.freedesktop.login1.reboot" ||
+           action.id == "org.freedesktop.login1.reboot-multiple-sessions") {
+           return polkit.Result.YES;
+       }
+       return polkit.Result.NOT_HANDLED;
+   });
+   ```
+
+   It allows two things: a restart of `bluetooth.service`, and a reboot. Leave the second part out if you do not set `reboot_command`. Anything that runs as the user `bluepowmon` can then do these two things.
+3. Try it as the service user. The first line restarts Bluetooth, which breaks every connection for a moment; the second must be refused:
+
+   ```
+   sudo -u bluepowmon systemctl --no-ask-password restart bluetooth
+   sudo -u bluepowmon systemctl --no-ask-password restart ssh
+   ```
+
+4. Set the commands in the config and restart the service.
+
+What to know:
+
+- A reboot stops the control of charging for a minute or two. Before it, the service switches charging on for each battery that is warm enough and can be reached; when Bluetooth is stuck, none can. The Pi is restarted only when it has been up for 6 hours, and 12, then 24 hours after reboots that did not help. The number is written to the database first; if that is not possible, for example because the database cannot be opened, the reboot is left out.
+- No step begins while a device is being talked to, or while the service is stopping. Open connections are ended first.
+- After a restart of the service `bluetooth` the adapter must be switched on by itself: `bluetoothctl show` must say `Powered: yes`. BlueZ does that by default from 5.65 on; with an older one set `AutoEnable=true` in `/etc/bluetooth/main.conf`.
+- Wi-Fi and Bluetooth share one radio on many Pi boards. Whether the steps disturb Wi-Fi has not been tried.
+
+## 10. Checks for the first bench session
 
 Open items, not yet done:
 
 - Sandboxing and BlueZ. The unit sets `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes` and `NoNewPrivileges=yes`. Confirm that the service still reaches BlueZ over D-Bus and completes a poll under these settings. If it does not, remove only the `ProtectSystem=strict` line (the least likely to be needed for safety), reload, and record here why.
 - Connections left over. While the service is connected to a device, kill it (`sudo systemctl kill -s KILL bluepowmon`), check with `bluetoothctl devices Connected` whether the device is still connected, and confirm that the service finds it again after its restart. Its journal says `connections left over that were ended` if it had to end one. This uses D-Bus calls that have been tested with a simulated bus only.
+- Bluetooth that gets stuck. Switch it off by hand (`bluetoothctl power off`) while the service runs: after 15 minutes it must be on again, with readings, and the alert `bluetooth_recovery` must have come and cleared. Then set both commands and see that each works from the service, not only from the shell.
 - Current sign. The battery driver multiplies the library's current by `CURRENT_SIGN` (1). Confirm that charging current reads positive and discharge negative, by watching a snapshot while a charger runs and while a load is on. If the sign is reversed, change the constant and its tests.
 - Charger live fields. The charge current, alternator, solar, charging state and fault fields of the charger are unverified (see `docs/protocols.md`). Check them with the charger connected to a source.
 - Dry run. Run the service with `allow_writes = false` for a day and read the journal for the commands it says it would send.

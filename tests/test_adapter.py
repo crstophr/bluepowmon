@@ -99,7 +99,7 @@ async def test_a_bus_that_cannot_be_reached_raises_nothing(caplog):
 
 async def test_power_is_switched_off_and_on_for_every_adapter():
     bus = Bus(adapters=("/org/bluez/hci0", "/org/bluez/hci1"))
-    await made(bus).cycle_power()
+    assert await made(bus).cycle_power() is True
     assert bus.done == [
         ("/org/bluez/hci0", False), ("/org/bluez/hci1", False), 3.0,
         ("/org/bluez/hci0", True), ("/org/bluez/hci1", True), 2.0]
@@ -136,4 +136,32 @@ def test_the_adapter_of_the_system(monkeypatch, platform, kind):
 
 async def test_no_adapter_does_nothing():
     assert await NoAdapter().release([ONE]) == []
-    await NoAdapter().cycle_power()
+    assert await NoAdapter().cycle_power() is False
+
+
+async def test_switching_on_is_tried_again_and_a_failure_is_told():
+    hci0 = "/org/bluez/hci0"
+    bus = Bus(fail=[(hci0, True)])
+    assert await made(bus).cycle_power() is False
+    assert bus.done == [(hci0, False), 3.0, (hci0, True), 3.0, (hci0, True), 3.0, (hci0, True),
+                        2.0]
+
+
+async def test_without_an_adapter_nothing_was_switched(caplog):
+    assert await made(Bus(adapters=())).cycle_power() is False
+    assert "there is no Bluetooth adapter" in caplog.text
+
+
+async def test_a_release_that_failed_is_remembered_until_it_works():
+    bus = Bus(device(ONE), device(TWO), fail=[(path(ONE), "disconnect")])
+    a = made(bus)
+    assert not a.release_failed
+    await a.release([ONE])
+    await a.release([TWO])
+    assert a.release_failed
+    bus.fail.clear()
+    await a.release([ONE])
+    assert not a.release_failed
+    bus.fail.add(("/", "managed"))
+    await a.release([TWO])
+    assert a.release_failed

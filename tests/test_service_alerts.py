@@ -81,3 +81,14 @@ def test_clear(rig):
 def test_clear_without_a_raise_gives_nothing(rig):
     rig.set(None)
     assert rig.events == []
+
+
+def test_a_worse_tier_is_told_at_once(rig):
+    rig.set("one", Tier.WARNING)
+    rig.t = 60
+    rig.set("two", Tier.URGENT)
+    rig.t = 3659
+    rig.set("three", Tier.URGENT)
+    rig.set("four", Tier.WARNING)  # not when it gets better
+    assert [(e.tier, e.kind, e.message) for e in rig.events] == [
+        (Tier.WARNING, "raised", "one"), (Tier.URGENT, "raised", "two")]

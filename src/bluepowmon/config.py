@@ -94,6 +94,16 @@ class BackupConfig:
 
 
 @dataclass(frozen=True)
+class BluetoothConfig:
+    """What to do when no device gives a reading any more (recovery.py). All of it acts on
+    the Pi, never on a device."""
+
+    recover: bool = True  # False = nothing of this is done
+    recovery_command: tuple[str, ...] = ()  # run if switching Bluetooth off and on did not help
+    reboot_command: tuple[str, ...] = ()  # and then this; empty = left out
+
+
+@dataclass(frozen=True)
 class Device:
     """One battery or charger, with everything that applies to it worked out."""
 
@@ -118,6 +128,7 @@ class Config:
     web: WebConfig = field(default_factory=WebConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
+    bluetooth: BluetoothConfig = field(default_factory=BluetoothConfig)
 
     def enabled(self, kind: str) -> tuple[Device, ...]:
         return tuple(d for d in self.devices if d.kind == kind and d.config.enabled)
@@ -140,7 +151,14 @@ _TOP_LEVEL = frozenset(f.name for f in fields(Config)) - {"devices"} | {*KINDS, 
 
 
 def _check_type(key: str, value: Any, default: Any) -> Any:
-    """Check value against the type of its default; return it (floats converted)."""
+    """Check value against the type of its default; return it (floats and
+    lists converted)."""
+    if isinstance(default, tuple):  # a command
+        if not isinstance(value, list) or not all(
+                isinstance(v, str) and v.strip() and "\0" not in v for v in value):
+            raise ConfigError(f"{key}: expected a list of texts, none of them empty, such as "
+                              '["systemctl", "restart", "bluetooth"]')
+        return tuple(value)
     if isinstance(default, bool):
         ok = isinstance(value, bool)
     elif isinstance(default, int):
@@ -535,6 +553,7 @@ def load_config(path: str | Path) -> Config:
     web = _face("web", raw.get("web", {}), WebConfig)
     server = _section("server", raw.get("server", {}), ServerConfig)
     backup = _section("backup", raw.get("backup", {}), BackupConfig)
+    bluetooth = _section("bluetooth", raw.get("bluetooth", {}), BluetoothConfig)
     alerts = _alerts("alerts", raw.get("alerts", {}))
     devices = _devices(raw, control, alerts)
 
@@ -556,6 +575,7 @@ def load_config(path: str | Path) -> Config:
         web=web,
         server=server,
         backup=backup,
+        bluetooth=bluetooth,
     )
     validate_config(cfg)
     _warn_doubtful(cfg)  # not in validate_config, which also runs for every changed option

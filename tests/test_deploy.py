@@ -52,3 +52,19 @@ def test_gitignore_excludes_fallback_python():
     # bench-setup installs a fallback interpreter in /opt/bluepowmon/python
     lines = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert "/python/" in lines
+
+
+def test_a_restart_of_bluetooth_does_not_stop_the_service():
+    # recovery_command does that; these would take the service down with it
+    text = UNIT.read_text(encoding="utf-8")
+    for key in ("Requires", "BindsTo", "PartOf", "Requisite"):
+        assert f"{key}=" not in text
+
+
+def test_the_polkit_rule_allows_only_what_the_docs_say():
+    rule = (ROOT / "deploy" / "50-bluepowmon.rules").read_text(encoding="utf-8")
+    assert 'subject.user != "bluepowmon"' in rule
+    assert 'action.lookup("unit") == "bluetooth.service"' in rule
+    assert 'action.lookup("verb") == "restart"' in rule
+    docs = (ROOT / "docs" / "bench-setup.md").read_text(encoding="utf-8")
+    assert rule.split() == docs.split("```js")[1].split("```")[0].split()

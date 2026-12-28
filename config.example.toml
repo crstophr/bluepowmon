@@ -113,6 +113,25 @@ verify_interval_s = 15
 # How many devices are talked to at the same time, 1 to 32. The others wait their turn.
 max_parallel = 4
 
+[bluetooth]
+# What to do when no device has given a reading for 15 minutes. All of this acts on the Pi
+# itself, never on a battery or charger, so allow_writes does not matter here. It is done only
+# if Bluetooth may be to blame: scans fail or hear no device at all, not even a foreign one, a
+# device is found but gives no reading, or a connection left over cannot be ended. If other
+# devices are heard, yours are out of range or off, and nothing is done.
+# true = switch Bluetooth off and on after 15 minutes. If there is still no reading, again
+# 1, 2 and 4 hours later, then every 6 hours. That takes no special right. false = do nothing,
+# also not the two commands below.
+recover = true
+# A command 15 minutes after that, in the same rhythm, for example
+#   ["systemctl", "restart", "bluetooth"]
+# A list with the program and its arguments; there is no shell. The service may not do this
+# until a polkit rule allows it, and sudo does not work: see docs/bench-setup.md.
+recovery_command = []
+# And 15 minutes later this one, to restart the Pi, for example ["systemctl", "reboot"]
+# Only when the Pi has been up for 6 hours; 12, then 24 hours after reboots that did not help.
+reboot_command = []
+
 [notify]
 # ntfy topic URL, for example https://ntfy.sh/your-topic (empty disables). Give the final
 # address: a redirect is not followed and counts as not delivered.

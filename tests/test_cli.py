@@ -726,7 +726,7 @@ def test_demo_config_is_one_that_a_file_could_have(read_only):
 
 
 def test_run_passes_the_adapter_on_and_what_the_scan_hears(tmp_path, monkeypatch):
-    released, scanners, heard = [], [], []
+    released, scanners, heard, checked = [], [], [], []
 
     class Adapter:
         async def release(self, addresses):
@@ -741,6 +741,9 @@ def test_run_passes_the_adapter_on_and_what_the_scan_hears(tmp_path, monkeypatch
         monkeypatch.setattr(self.devices["charger"], "heard", lambda: heard.append(1))
         scanners[0].on_heard("AA:BB:CC:DD:EE:02")
         await self._rt.release(["x"])
+        assert self._restarter._scan_trouble == scanners[0].trouble
+        assert self.bluetooth["state"] == "ok"
+        checked.append(1)
 
     monkeypatch.setattr(cli, "build_drivers", build)
     monkeypatch.setattr(cli.adapter, "system_adapter", Adapter)
@@ -749,4 +752,4 @@ def test_run_passes_the_adapter_on_and_what_the_scan_hears(tmp_path, monkeypatch
     with open(path, "a") as f:
         f.write("[mcp]\nenabled = false\n[web]\nenabled = false\n")
     assert cli.main(["run", "--config", path]) == 0
-    assert heard == [1] and released == [["x"]]
+    assert heard == checked == [1] and released == [["x"]]

@@ -488,7 +488,8 @@ class ControlApi:
         that the database cannot be opened. ``summaries_failing`` of a device is None, or
         since when and why its hourly summaries cannot be made: until that works none of its
         readings is removed, whatever ``keep_days`` says. ``first_reading`` of a device is
-        when its history begins, or None."""
+        when its history begins, or None. ``bluetooth`` is what Restarter.status gives, or
+        None where there is no adapter to look after."""
         with self._errors():
             return self._clean({
                 "time": _iso(self._wall()), "run_id": self._run_id,
@@ -496,6 +497,7 @@ class ControlApi:
                 "alerts": self._service.alerts.active(),
                 "database": self._service.database_note,
                 "backup": self._backup_status(),
+                "bluetooth": self._bluetooth_status(),
                 "devices": {name: self._device_status(self._monitor(name), state)
                             for name, state in self._service.snapshot().items()}})
 
@@ -510,6 +512,14 @@ class ControlApi:
                 "error": found["error"], "restored": restored and {
                     "at": _iso(restored["at"]), "backup": _iso(restored["backup"]),
                     "kept": restored["kept"], "saved_options": restored["options"]}}
+
+    def _bluetooth_status(self) -> dict[str, Any] | None:
+        found = self._service.bluetooth
+        if found is None:
+            return None
+        last = found["last"]
+        return {**found, "silent_s": round(found["silent_s"], 1),
+                "last": last and {**last, "at": _iso(last["at"])}}
 
     def _device_status(self, m: DeviceMonitor, state: dict[str, Any]) -> dict[str, Any]:
         reading = state["reading"]

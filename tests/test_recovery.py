@@ -1,0 +1,143 @@
+"""When Bluetooth is restarted, and how. Nothing here has been tried with BlueZ."""
+import asyncio
+import sys
+
+import pytest
+
+from bluepowmon import recovery
+from bluepowmon.recovery import Recovery, Step, run_command
+
+MIN, HOUR = 60, 3600
+UP = 10 * 24 * HOUR  # the Pi has been up for long
+
+
+def steps(r, until_s, boot_s=UP, start_s=0):
+    """(minute, step) of a silence that is looked at once a minute. boot_s: how long the Pi
+    had been up when it began."""
+    found = []
+    for t in range(start_s, until_s + 1, MIN):
+        if (step := r.next(t, boot_s + t)) is not None:
+            found.append((t // MIN, step))
+    return found
+
+
+P, C, R = Step.POWER, Step.COMMAND, Step.REBOOT
+
+
+@pytest.mark.parametrize(("command", "reboot", "expected"), [
+    (False, False, [(15, P)]),
+    (True, False, [(15, P), (30, C)]),
+    (False, True, [(15, P), (45, R)]),
+    (True, True, [(15, P), (30, C), (45, R)]),
+])
+def test_the_first_round(command, reboot, expected):
+    assert steps(Recovery(command, reboot), HOUR) == expected
+
+
+def test_nothing_before_15_minutes():
+    r = Recovery(True, True)
+    assert not r.due(899) and r.next(899, UP) is None
+    assert r.due(900)
+
+
+def test_the_waits_between_the_rounds_grow():
+    # 1, 2, 4, then every 6 hours after the last step
+    assert [t for t, _ in steps(Recovery(False, False), 32 * HOUR)] == [
+        15, 75, 195, 435, 795, 1155, 1515, 1875]
+    assert steps(Recovery(True, False), 5 * HOUR) == [
+        (15, P), (30, C), (90, P), (105, C), (225, P), (240, C)]
+
+
+def test_steps_that_come_late_are_still_apart():
+    assert steps(Recovery(True, True), 7 * HOUR, start_s=5 * HOUR) == [
+        (300, P), (315, C), (330, R), (390, P), (405, C), (420, R)]
+
+
+def test_no_reboot_within_6_hours_of_a_boot():
+    found = steps(Recovery(False, True), 24 * HOUR, boot_s=0)
+    # its turns: 0:45, 2:15, 4:45, 9:15, ...
+    assert [t for t, s in found if s is R][0] == 9 * 60 + 15
+
+
+def test_reboots_get_further_apart_also_in_the_next_run():
+    saved = None
+    waits = []
+    for _ in range(4):  # each run begins with a boot
+        r = Recovery(False, True, saved)
+        t = next(t for t in range(0, 48 * HOUR, MIN) if r.next(t, t) is R)
+        waits.append(t / HOUR)
+        saved = r.snapshot()
+    assert waits[0] >= 6 and waits[1] >= 12 and 24 <= waits[2] == waits[3] <= 31
+    assert saved == "4"
+
+
+def test_a_count_that_cannot_be_read_counts_as_many():
+    r = Recovery(False, True, "nonsense")
+    r.next(900, 0)
+    assert r.next(2700, 24 * HOUR - 1) is None
+    r = Recovery(False, True, "nonsense")
+    r.next(900, 0)
+    assert r.next(2700, 24 * HOUR) is R
+
+
+def test_a_good_reading_starts_all_over():
+    r = Recovery(True, True)
+    steps(r, 10 * HOUR)
+    assert r.snapshot() != "0"
+    r.good_reading()
+    assert r.snapshot() == "0"
+    assert steps(r, HOUR) == [(15, P), (30, C), (45, R)]
+
+
+# --- commands -------------------------------------------------------------------------
+
+async def forever(_s):
+    await asyncio.Event().wait()
+
+
+async def test_a_command_and_the_end_of_its_output():
+    code = "import sys; print('x' * 9000); print('the end', file=sys.stderr); sys.exit(3)"
+    status, output = await run_command([sys.executable, "-c", code], forever)
+    assert status == 3 and output.endswith("the end") and len(output) <= 500
+
+
+async def test_a_command_that_hangs_is_killed():
+    async def limit(s):
+        assert s == 60
+        await asyncio.sleep(0.05)
+
+    started = []
+
+    async def start(*command, **kw):
+        started.append(await asyncio.create_subprocess_exec(*command, **kw))
+        return started[0]
+
+    status, _ = await run_command(
+        [sys.executable, "-c", "import time; time.sleep(600)"], limit, start)
+    assert status is None and started[0].returncode is not None
+
+
+async def test_nothing_is_left_running_when_cancelled():
+    started = []
+
+    async def start(*command, **kw):
+        started.append(await asyncio.create_subprocess_exec(*command, **kw))
+        return started[0]
+
+    task = asyncio.create_task(run_command(
+        [sys.executable, "-c", "import time; time.sleep(600)"], forever, start))
+    while not started:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert started[0].returncode is not None
+
+
+@pytest.mark.parametrize(("output", "refused"), [
+    ("Failed to restart bluetooth.service: Interactive authentication required.", True),
+    ("Failed to restart bluetooth.service: Access denied", True),
+    ("Failed to restart bluetooth.service: Unit bluetooth.service not found.", False),
+])
+def test_what_systemctl_says_without_the_rule(output, refused):
+    assert recovery._refused(output) is refused

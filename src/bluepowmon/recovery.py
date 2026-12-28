@@ -1,0 +1,378 @@
+"""Restarts Bluetooth when no device gives a reading any more, step by step.
+
+``Recovery`` says which step is due and when. ``Restarter`` looks once a minute, decides
+whether the adapter can be to blame at all, and does the step while nothing else uses the
+radio. Not tried on hardware yet.
+
+What is taken as a sign that the adapter or BlueZ is stuck: the last scans failed or heard
+nothing at all, a device is found but gives no reading, or a connection that BlueZ kept
+cannot be ended. If the scans hear other devices and only our own are missing, those are out
+of range or switched off, and a restart could not bring them back.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable, Sequence
+from enum import Enum
+from typing import TYPE_CHECKING, Any
+
+from bluepowmon.adapter import Adapter
+from bluepowmon.alerts import AlertEvent, Tier
+from bluepowmon.config import BluetoothConfig
+from bluepowmon.monitor import Runtime
+
+if TYPE_CHECKING:
+    from bluepowmon.service import Service
+
+log = logging.getLogger(__name__)
+
+CHECK_S = 60
+FIRST_S = 900  # without a reading from any device until the first step
+STEP_S = 900  # at least this long between two steps
+ROUND_PAUSES_S = (3600, 7200, 14400, 21600)  # after the last step of a round; then the last
+REBOOT_UPTIME_S = 6 * 3600  # no reboot before; doubled by each one that did not help...
+REBOOT_UPTIME_MAX_S = 24 * 3600  # ...up to this
+RADIO_WAIT_S = 120.0  # for the device calls in progress to end
+COMMAND_LIMIT_S = 60.0
+KILL_WAIT_S = 5.0
+OUTPUT_CHARS = 500  # of a command's output, in the log
+# Longest time for which the radio is closed: the wait for it, ending the sessions
+# (monitor.DRIVER_TIMEOUT_S), and a command or switching off and on, with a margin.
+PAUSE_MAX_S = 300.0
+
+STATE_KEY = "recovery"
+ALERT_KEY = "bluetooth_recovery"
+NOTE_KEY = "bluetooth_restart"
+TITLE = "Bluetooth not working"
+
+
+class Step(Enum):
+    POWER = "power"
+    COMMAND = "command"
+    REBOOT = "reboot"
+
+
+class Recovery:
+    """The order and times of the steps. Has no clock: ``silent_s`` is the time since the
+    last good reading of any device, or since the start."""
+
+    def __init__(self, command: bool, reboot: bool, saved: str | None = None) -> None:
+        """saved: the snapshot of an earlier run."""
+        # each step with its time in the round
+        self._steps = [(0, Step.POWER)]
+        if command:
+            self._steps.append((STEP_S, Step.COMMAND))
+        if reboot:
+            self._steps.append((2 * STEP_S, Step.REBOOT))
+        self.reboots = 0  # without a good reading since
+        if saved is not None:
+            try:
+                self.reboots = max(0, int(saved))
+            except ValueError:  # there may have been many
+                self.reboots = 10
+        self._start_over()
+
+    def _start_over(self) -> None:
+        self._index = self._rounds = 0
+        self._began = 0.0
+        self._due: float = FIRST_S
+
+    def due(self, silent_s: float) -> bool:
+        return silent_s >= self._due
+
+    def next(self, silent_s: float, since_boot_s: float) -> Step | None:
+        """The step to do now, if any; it then counts as done."""
+        if not self.due(silent_s):
+            return None
+        _, step = self._steps[self._index]
+        if self._index == 0:
+            self._began = silent_s
+        self._index += 1
+        if self._index < len(self._steps):
+            # a step can be late, and the next one needs time to show whether it helped
+            self._due = max(self._began + self._steps[self._index][0], silent_s + STEP_S)
+        else:
+            self._due = silent_s + ROUND_PAUSES_S[min(self._rounds, len(ROUND_PAUSES_S) - 1)]
+            self._index = 0
+            self._rounds += 1
+        if step is Step.REBOOT:
+            if since_boot_s < min(REBOOT_UPTIME_S * 2**min(self.reboots, 10),
+                                  REBOOT_UPTIME_MAX_S):
+                return None  # its turn comes again in the next round
+            self.reboots += 1
+        return step
+
+    def good_reading(self) -> None:
+        self.reboots = 0
+        self._start_over()
+
+    def snapshot(self) -> str:
+        return str(self.reboots)
+
+
+async def run_command(
+    command: Sequence[str], sleep: Callable[[float], Awaitable[None]],
+    start: Callable[..., Awaitable[Any]] = asyncio.create_subprocess_exec,
+) -> tuple[int | None, str]:
+    """Run it without a shell. Its exit status, None if it was ended because it took longer
+    than COMMAND_LIMIT_S, and the end of its output. Raises if it cannot be started."""
+    process = await start(*command, stdin=asyncio.subprocess.DEVNULL,
+                          stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    tail = bytearray()
+
+    async def follow() -> None:
+        while chunk := await process.stdout.read(4096):
+            tail.extend(chunk)
+            del tail[:-4 * OUTPUT_CHARS]
+        await process.wait()
+
+    waits = [asyncio.ensure_future(follow()), asyncio.ensure_future(sleep(COMMAND_LIMIT_S))]
+    status = None
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        status = process.returncode
+    finally:  # also when cancelled: nothing is left running
+        for w in waits:
+            w.cancel()
+        await asyncio.gather(*waits, return_exceptions=True)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(KILL_WAIT_S):
+                    await process.wait()
+    return status, tail.decode(errors="replace")[-OUTPUT_CHARS:].strip()
+
+
+def _refused(output: str) -> bool:
+    """What systemctl says if polkit does not allow it."""
+    text = output.lower()
+    return "authentication" in text or "access denied" in text or "not authorized" in text
+
+
+class Restarter:
+    """Does the steps for the service."""
+
+    def __init__(
+        self, service: Service, rt: Runtime, cfg: BluetoothConfig, adapter: Adapter,
+        scan_trouble: Callable[[], str | None], saved: str | None,
+        start_process: Callable[..., Awaitable[Any]] = asyncio.create_subprocess_exec,
+    ) -> None:
+        """scan_trouble: what is wrong with the scans, None if they hear anything.
+        saved: the state of an earlier run."""
+        self._service = service
+        self._rt = rt
+        self._cfg = cfg
+        self._adapter = adapter
+        self._scan_trouble = scan_trouble
+        self._start_process = start_process
+        self._recovery = Recovery(bool(cfg.recovery_command), bool(cfg.reboot_command), saved)
+        # an earlier run rebooted the Pi, and there has been no reading since
+        self._rebooted = saved is not None and saved.isdecimal() and int(saved) > 0
+        self._started = rt.mono()
+        self.pausing = False  # the radio is closed, or about to be
+        self._steps = 0  # done since the last reading
+        self._tried: Counter[str] = Counter()  # what they were
+        self._stepped_at = self._started  # when the last one ended
+        self._last: dict[str, Any] | None = None  # see status
+        self._count = 0
+
+    # --- what is the case ----------------------------------------------------------
+
+    def _answered_at(self) -> float | None:
+        return max((m.answered_at for m in self._service.devices.values()
+                    if m.answered_at is not None), default=None)
+
+    def _silent_s(self) -> float:
+        at = self._answered_at()
+        return self._rt.mono() - (self._started if at is None else at)
+
+    def _suspicion(self) -> str | None:
+        """Why the adapter may be to blame for the silence. None: the devices are away."""
+        trouble = self._scan_trouble()
+        if trouble is not None:
+            return trouble
+        if not all(m.not_found for m in self._service.devices.values()):
+            return "a device is found but gives no reading"
+        if self._adapter.release_failed:
+            return "a connection left over cannot be ended"
+        return None
+
+    def status(self) -> dict[str, Any]:
+        """``state``: "ok", "silent" (no device gives a reading, and Bluetooth may be to
+        blame: ``reason``) or "away" (they do not, but other devices are heard). ``steps``:
+        what can be tried. ``last``: the last step of this run, None if there was none; its
+        ``readings_back`` is whether a reading has come since. ``count``: steps in this run."""
+        silent, reason = self._silent_s(), None
+        state = "ok"
+        if silent >= FIRST_S:
+            reason = self._suspicion()
+            state = "away" if reason is None else "silent"
+        steps = [Step.POWER, *([Step.COMMAND] if self._cfg.recovery_command else []),
+                 *([Step.REBOOT] if self._cfg.reboot_command else [])]
+        return {
+            "enabled": self._cfg.recover, "state": state, "silent_s": silent, "reason": reason,
+            "steps": [s.value for s in steps], "count": self._count,
+            "last": None if self._last is None else dict(self._last)}
+
+    # --- once a minute -------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Until cancelled. That is safe at any time: Bluetooth is then switched on again,
+        and a command is ended."""
+        while True:
+            await self._rt.sleep(CHECK_S)
+            try:
+                await self.check()
+            except Exception:
+                log.exception("the check of Bluetooth failed")
+
+    async def check(self) -> None:
+        if not self._cfg.recover or self._service.stopping:
+            return
+        answered = self._answered_at()
+        if answered is not None and answered >= self._stepped_at:
+            self._came_back(answered)
+        if self._steps:
+            self._show()
+        if self._recovery.due(self._silent_s()) and self._suspicion() is not None:
+            await self._restart()
+
+    def _came_back(self, answered: float) -> None:
+        if not self._steps and not self._recovery.reboots:
+            return
+        save = self._recovery.reboots > 0
+        if self._steps:
+            assert self._last is not None
+            self._last["readings_back"] = True
+            self._note(f"Readings are back {(answered - self._stepped_at) / 60:.0f} min after "
+                       "the last step")
+            self._service.alerts.set(ALERT_KEY, Tier.WARNING, TITLE, None)
+        elif self._rebooted:  # the alert was raised by that run
+            self._service.post(AlertEvent(
+                self._rt.wall(), ALERT_KEY, Tier.URGENT, "cleared", f"Cleared: {TITLE}"))
+        self._recovery.good_reading()
+        self._steps = 0
+        self._rebooted = False
+        self._tried.clear()
+        if save:
+            self._save()
+
+    def _show(self) -> None:
+        """Raise the alert, or bring it up to date."""
+        heard = self._scan_trouble() is None
+        tried = ", ".join(what if n == 1 else f"{what} ({n} times)"
+                          for what, n in self._tried.items())
+        self._service.alerts.set(
+            ALERT_KEY, Tier.WARNING if self._steps == 1 else Tier.URGENT, TITLE,
+            f"No device has {'answered' if heard else 'been heard'} for "
+            f"{self._silent_s() / 60:.0f} min. Tried: {tried}")
+
+    def _note(self, message: str) -> None:
+        self._service.post(AlertEvent(self._rt.wall(), NOTE_KEY, Tier.INFO, "note", message))
+
+    def _save(self, durable: bool = False) -> bool:
+        """Whether the number of reboots is in the database."""
+        if self._service.database_error is not None or self._rt.store.in_memory:
+            return False
+        try:
+            self._rt.store.set_state(STATE_KEY, self._recovery.snapshot(), durable=durable)
+        except Exception:
+            log.warning("the number of reboots could not be saved", exc_info=True)
+            return False
+        return True
+
+    # --- the steps -------------------------------------------------------------------
+
+    async def _restart(self) -> None:
+        """Do the step that is due, unless something has changed when the radio is free.
+        No command is on its way to a device then: each is sent and checked within one turn
+        on the radio, or is confirmed by a reading, and there was none for FIRST_S."""
+        monitors = list(self._service.devices.values())
+        began = self._rt.mono()
+        done = False
+        self.pausing = True
+        try:
+            async with self._rt.radio.paused(RADIO_WAIT_S) as free:
+                if not free:
+                    log.warning("Bluetooth is not restarted now: a device is still being "
+                                "talked to")
+                    return
+                silent, reason = self._silent_s(), self._suspicion()
+                if reason is None or self._service.stopping:
+                    return
+                step = self._recovery.next(silent, self._rt.mono())  # counts from the boot
+                if step is None:
+                    return
+                await asyncio.gather(*(m.close() for m in monitors))
+                await self._do(step, silent, reason)
+                done = True
+        finally:
+            self.pausing = False
+            now = self._rt.mono()
+            for m in monitors:  # they could not go on meanwhile
+                m.progress_at = min(now, m.progress_at + now - began)
+        if done:
+            for m in monitors:
+                m.ask_afresh()
+
+    async def _do(self, step: Step, silent_s: float, reason: str) -> None:
+        why = f"No reading from any device for {silent_s / 60:.0f} min ({reason})"
+        self._last = {"at": self._rt.wall(), "step": step.value, "reason": reason,
+                      "error": None, "readings_back": False}
+        self._count += 1
+        self._steps += 1
+        what, error = "", None
+        if step is Step.POWER:
+            log.warning("%s: switching Bluetooth off and on", why)
+            what = "Bluetooth switched off and on"
+            if not await self._adapter.cycle_power():
+                what, error = "Bluetooth could not be switched off and on", "see the log"
+        elif step is Step.COMMAND:
+            log.warning("%s: running recovery_command", why)
+            error = await self._run(self._cfg.recovery_command)
+            what = "command run" if error is None else "command failed"
+        elif not self._save(durable=True):
+            # else it could reboot again and again
+            what = "restart of the Pi left out"
+            error = "the number of restarts cannot be saved"
+        else:
+            log.warning("%s: running reboot_command", why)
+            what = "restart of the Pi"
+            # before it: there may be no time afterwards
+            self._tried[what] += 1
+            self._note(f"{why}: the Pi is restarted")
+            self._show()
+            error = await self._run(self._cfg.reboot_command)
+            if error is None:
+                self._stepped_at = self._rt.mono()
+                return
+            self._tried[what] -= 1
+            self._tried = +self._tried
+            what = "restart of the Pi failed"
+        self._last["error"] = error
+        self._stepped_at = self._rt.mono()
+        self._tried[what] += 1
+        self._note(f"{why}: {what}" + ("" if error is None else f": {error}"))
+        self._show()
+
+    async def _run(self, command: Sequence[str]) -> str | None:
+        """What went wrong; the output, which can have anything in it, is only logged."""
+        try:
+            status, output = await run_command(command, self._rt.sleep, self._start_process)
+        except Exception as exc:
+            log.warning("command %s could not be started: %r", command[0], exc)
+            return "it could not be started, see the log"
+        log.log(logging.INFO if status == 0 else logging.WARNING, "command %s: %s; output: %s",
+                command[0], "took too long and was ended" if status is None
+                else f"exit status {status}", output or "none")
+        if status == 0:
+            return None
+        if status is None:
+            return f"it was ended after {COMMAND_LIMIT_S:.0f} s"
+        if _refused(output):
+            return "not allowed, probably the polkit rule is not installed (docs/bench-setup.md)"
+        return f"exit status {status}, see the log"

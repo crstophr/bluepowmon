@@ -34,8 +34,9 @@ class ServiceAlerts:
         self._active: dict[str, _Active] = {}
 
     def set(self, key: str, tier: Tier, title: str, message: str | None) -> None:
-        """A message raises the alert, or repeats an urgent one once repeat_s has passed;
-        None clears it. Without an event, the message still replaces the last one."""
+        """A message raises the alert, also again if the tier is worse now, or repeats an
+        urgent one once repeat_s has passed; None clears it. Without an event, the message
+        still replaces the last one."""
         mono, wall = self._mono(), self._wall()
         alert = self._active.get(key)
         if message is None:
@@ -47,7 +48,12 @@ class ServiceAlerts:
             self._active[key] = _Active(tier, title, message, wall, mono)
             self._post(AlertEvent(wall, key, tier, "raised", message))
             return
+        worse = list(Tier).index(tier) < list(Tier).index(alert.tier)
         alert.tier, alert.title, alert.message = tier, title, message
+        if worse:
+            alert.sent_at = mono
+            self._post(AlertEvent(wall, key, tier, "raised", message))
+            return
         if tier is Tier.URGENT and mono - alert.sent_at >= self._repeat_s():
             alert.sent_at = mono
             self._post(AlertEvent(wall, key, tier, "repeat", message))

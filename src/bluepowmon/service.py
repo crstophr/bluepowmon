@@ -59,6 +59,7 @@ from bluepowmon.options import (
     valid_overrides,
 )
 from bluepowmon.radio import Radio
+from bluepowmon.recovery import PAUSE_MAX_S, STATE_KEY, Restarter
 from bluepowmon.safety import DONE_KEY, OPTIONS_KEY, Kept, Sidecar
 from bluepowmon.service_alerts import ServiceAlerts
 from bluepowmon.settings import Value
@@ -142,6 +143,7 @@ class Service:
         being_replaced: bool = False,
         changed: Collection[tuple[str, str]] = (),
         adapter: Adapter | None = None,
+        scan_trouble: Callable[[], str | None] = lambda: "no device is heard",
     ) -> None:
         """drivers: one per enabled device, by device name.
         database_error: why the database could not be opened. ``store`` is then one in
@@ -150,7 +152,8 @@ class Service:
         the alert only if that fails.
         changed: (target, key) of the options in ``store`` that an earlier run changed; the
         others were not known to it.
-        adapter: None does nothing."""
+        adapter: None does nothing.
+        scan_trouble: see Restarter."""
         self.database_error = database_error
         # the options in the database have not been seen in this run
         self.saved_options_due = (
@@ -200,7 +203,7 @@ class Service:
                           if options.get(d.name) else d for d in cfg.devices))
         self.delivery = Delivery(dispatcher, store, mono)
         self._rt = Runtime(
-            store=store, post=self.delivery.post, radio=Radio(cfg.poll.max_parallel),
+            store=store, post=self.delivery.post, radio=Radio(cfg.poll.max_parallel, sleep),
             poll=cfg.poll, urgent_repeat_s=cfg.notify.urgent_repeat_s, mono=mono, wall=wall,
             sleep=sleep, driver_timeout_s=driver_timeout_s, save_options=self._save_options,
             keep_safe=self.keep_safe, adapter=adapter or NoAdapter(),
@@ -228,6 +231,11 @@ class Service:
         self._stalled: frozenset[str] = frozenset()  # as last logged
         self.alerts = ServiceAlerts(
             self.post, mono, wall, lambda: self.config.notify.urgent_repeat_s)
+        # None: there is no adapter that could be restarted
+        self._restarter: Restarter | None = None
+        if adapter is not None and not isinstance(adapter, NoAdapter):
+            self._restarter = Restarter(
+                self, self._rt, cfg.bluetooth, adapter, scan_trouble, self._saved_recovery())
         if self.saved_options_due:
             log.warning("the saved mode and options could not be read, the config file applies: "
                         "the database cannot be opened: %s", database_error)
@@ -697,6 +705,20 @@ class Service:
         it. Readings are complete: raw data in their details is not for outside."""
         return {name: m.status() for name, m in self.devices.items()}
 
+    @property
+    def bluetooth(self) -> dict[str, Any] | None:
+        """See Restarter.status; None if there is no adapter to look after."""
+        return None if self._restarter is None else self._restarter.status()
+
+    def _saved_recovery(self) -> str | None:
+        if self.database_error is not None:
+            return "unknown"
+        try:
+            return self._store.get_state(STATE_KEY)
+        except Exception:
+            log.warning("the number of reboots could not be read", exc_info=True)
+            return "unknown"
+
     # --- polling -------------------------------------------------------------------
 
     def heard(self, address: str) -> None:
@@ -791,12 +813,16 @@ class Service:
             monitor.progress_at = now
             self._tasks[name] = asyncio.create_task(monitor.loop(stop), name=f"poll {name}")
         self._delivering = asyncio.create_task(self._delivery_loop(stop))
-        beat = asyncio.create_task(self._heartbeat(stop))
+        helpers = [asyncio.create_task(self._heartbeat(stop))]
+        if self._restarter is not None:
+            helpers.append(asyncio.create_task(self._restarter.run(), name="bluetooth"))
         try:
             await stop.wait()
         finally:
             stop.set()  # also when cancelled: the loops end after their round
-            await asyncio.gather(beat, return_exceptions=True)
+            for task in helpers[1:]:
+                task.cancel()  # the batteries need the radio now
+            await asyncio.gather(*helpers, return_exceptions=True)
 
     def _report_cut_off(self) -> None:
         """Changes whose outcome was never recorded, probably because they cut the Pi's
@@ -861,9 +887,12 @@ class Service:
         """A device loop or the delivery loop that has ended or got stuck, which
         only a fault in this program can cause. The watchdog then restarts the service."""
         mono, limit = self._mono(), self.stall_after_s()
+        # while Bluetooth is being restarted they wait for that
+        paused = PAUSE_MAX_S if self._restarter is not None and self._restarter.pausing else 0
         stalled = frozenset(
             name for name, m in self.devices.items()
-            if mono - m.progress_at > limit or (name in self._tasks and self._tasks[name].done()))
+            if mono - m.progress_at > limit + paused
+            or (name in self._tasks and self._tasks[name].done()))
         delivered = max(self._delivered_at, self._dispatcher.active_at)
         if self._delivering is not None and (
                 self._delivering.done() or mono - delivered > limit):

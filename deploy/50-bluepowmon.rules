@@ -1,0 +1,18 @@
+// Lets the service bluepowmon restart Bluetooth and the Pi, and nothing else.
+// Goes to /etc/polkit-1/rules.d/; see "Bluetooth that gets stuck" in docs/bench-setup.md.
+polkit.addRule(function(action, subject) {
+    if (subject.user != "bluepowmon") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "bluetooth.service" &&
+        action.lookup("verb") == "restart") {
+        return polkit.Result.YES;
+    }
+    // only for reboot_command: leave this part out if you do not use that
+    if (action.id == "org.freedesktop.login1.reboot" ||
+        action.id == "org.freedesktop.login1.reboot-multiple-sessions") {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

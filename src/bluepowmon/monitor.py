@@ -262,7 +262,9 @@ class DeviceMonitor(ABC):
         self.last_poll_ok: bool | None = None  # it gave a reading; None = not polled yet
         self.failures = 0  # polls in a row without a reading
         self.last_error: str | None = None  # why the last read failed; None: it did not
-        self._not_found = False  # it failed because the device was not heard
+        self.not_found = False  # it failed because the device was not heard
+        # monotonic; the last time it gave a reading or did what an operation asked
+        self.answered_at: float | None = None
         self._backed_off_at: float | None = None  # asked less often since then
         self._asked_at = rt.mono()  # when the last poll began, or its wait for a turn
         self._due_at: float | None = None  # when the next one does; None while one is going on
@@ -380,6 +382,7 @@ class DeviceMonitor(ABC):
                 awaitable.close()  # never started
             raise DriverError("not sent: too late within the operation")
         result = await self._bounded(awaitable)
+        self.answered_at = self._rt.mono()
         if self.backed_off:
             self.wake.set()  # it answers again
         return result
@@ -455,9 +458,14 @@ class DeviceMonitor(ABC):
         """The device was heard in a scan for another one. If it could not be found before,
         that is news, and it is asked now, though not more often than usual. One that was
         found and then did not answer may well be heard all the time."""
-        if (self._not_found and self.backed_off and self._due_at is not None
+        if (self.not_found and self.backed_off and self._due_at is not None
                 and self._rt.mono() - self._asked_at >= self._rt.poll.interval_s):
             self.wake.set()
+
+    def ask_afresh(self) -> None:
+        """Bluetooth has been restarted: ask now, and as often as usual at first."""
+        self.failures, self._backed_off_at = 0, None
+        self.wake.set()
 
     async def loop(self, stop: asyncio.Event) -> None:
         try:
@@ -512,20 +520,20 @@ class DeviceMonitor(ABC):
     async def _read(self) -> Any:
         """A reading, kept as the last good one, or None. Holds the device's lock, so no
         other session with its address is open."""
-        self._not_found = False
         try:
             r = await self._bounded(self.driver.read())  # type: ignore[attr-defined]
         except DriverError as exc:
             log.warning("%s read failed: %s", self.name, exc)
-            self.last_error, self._not_found = str(exc), isinstance(exc, DeviceNotFound)
-            if self._not_found:
+            self.last_error, self.not_found = str(exc), isinstance(exc, DeviceNotFound)
+            if self.not_found:
                 await self._rt.release([self.device.config.address])  # for the next poll
             return None
         except Exception as exc:
             log.exception("%s read failed", self.name)
-            self.last_error = repr(exc)
+            self.last_error, self.not_found = repr(exc), False
             return None
         self.reading, self.reading_at, self.last_error = r, self._rt.mono(), None
+        self.answered_at, self.not_found = self.reading_at, False
         self._good_reads += 1
         return r
 

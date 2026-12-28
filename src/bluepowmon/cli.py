@@ -318,7 +318,8 @@ async def _run(cfg: Config) -> int:
             drivers = build_drivers(cfg, scanner)
             service = Service(cfg, drivers, store, dispatcher, http=http,
                               database_error=database_error, being_replaced=rescued is not None,
-                              changed=changed, adapter=adapter.system_adapter())
+                              changed=changed, adapter=adapter.system_adapter(),
+                              scan_trouble=scanner.trouble)
             scanner.on_heard = service.heard
         except Exception as exc:  # a damaged database stays as it is, for the next start
             await http.aclose()

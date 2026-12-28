@@ -219,6 +219,8 @@ In `get_status`, `first_reading` of a device is the time at which its history be
 
 `get_status` also has `backup`: when the last good backup of the database was made, and, if the last try failed, when and why. `restored` is null, or tells of the last time that the database was replaced: when (`at`), the time of the backup that took its place (`backup`, null for an empty database), where the old file is (`kept`), and whether the saved mode and options come from that backup (`saved_options`). `backup` is null if backups are off and nothing was replaced. While a damaged database is being replaced, `database` says so; see [What is recorded](../README.md#what-is-recorded).
 
+`get_status` also has `bluetooth`, or null where the service has no adapter to look after. `state` is `ok`; `silent` if no device has given a reading for 15 minutes and Bluetooth may be to blame (`reason`); or `away` if other Bluetooth devices are heard and only yours are missing. `steps` are those that can be tried, `count` how many were done since the service started, and `last` the last one: when (`at`), which (`step`), why (`reason`), what went wrong (`error`, null if nothing) and whether a reading has come since (`readings_back`). See [Bluetooth that gets stuck](bench-setup.md#9-bluetooth-that-gets-stuck).
+
 So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
 
 If you edit the config file so that an override no longer fits, the service ignores the override and logs a warning.

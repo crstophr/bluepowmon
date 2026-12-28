@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from test_service import WALL0, Clock, Recorder, bat, chg
@@ -1746,3 +1747,16 @@ async def test_events_of_one_device(rig):
     assert {"k0", "k1", "k2", "k3"} <= set(keys(10))
     with pytest.raises(ApiError, match="the devices are house, second, dcdc"):
         rig.api.events(1, 10, device="spare")
+
+
+async def test_status_tells_about_bluetooth(rig):
+    assert rig.api.status()["bluetooth"] is None  # no adapter to look after
+    rig.svc._restarter = SimpleNamespace(status=lambda: {
+        "enabled": True, "state": "silent", "silent_s": 1000.123, "reason": "x",
+        "steps": ["power"], "count": 1,
+        "last": {"at": WALL0, "step": "power", "reason": "x", "readings_back": False,
+                 "error": f"no {ADDRESS}1"}})
+    found = rig.api.status()["bluetooth"]
+    assert found["silent_s"] == 1000.1 and found["last"]["at"] == "2027-01-15T08:00:00Z"
+    assert ADDRESS not in found["last"]["error"]
+    json.dumps(found)
