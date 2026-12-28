@@ -38,7 +38,7 @@ from bluepowmon.listener import serve, unless_stopped
 from bluepowmon.monitor import cold_unknown, replaced_state
 from bluepowmon.notify import HTTP_TIMEOUT_S
 from bluepowmon.safety import OPTIONS_KEY, Kept, Sidecar, take_over
-from bluepowmon.service import Service, build_dispatcher
+from bluepowmon.service import Service, build_dispatcher, still_alive
 from bluepowmon.store import (
     MISSING,
     ConversionBrokenOff,
@@ -267,8 +267,9 @@ async def _open_database(cfg: Config) -> _Opened:
     error: Exception
     for last in (False, True):
         try:
-            store = open_store(path, new=cold_unknown(cfg.devices),
-                               backups=lambda: backup.any_in(backup_folder(cfg)))
+            with still_alive():
+                store = open_store(path, new=cold_unknown(cfg.devices),
+                                   backups=lambda: backup.any_in(backup_folder(cfg)))
             try:
                 if kept is not None:
                     take_over(store, sidecar, kept, unknown)

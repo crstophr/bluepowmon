@@ -25,7 +25,7 @@ from bluepowmon.config import Config, Device
 from bluepowmon.monitor import DeviceMonitor, cold_unknown, replaced_state, state_key, wait_first
 from bluepowmon.notify import Dispatcher
 from bluepowmon.safety import DONE_KEY, OPTIONS_KEY, Kept, Sidecar
-from bluepowmon.service import Service
+from bluepowmon.service import Service, still_alive
 from bluepowmon.store import (
     BACKUP_KEY,
     HOUR_S,
@@ -387,9 +387,10 @@ class Keeper:
     def _open(self, ending: bool) -> Store | str:
         """The file, or why it cannot be used."""
         try:
-            return open_store(self._path, convert=self._unconverted is None and not ending,
-                              new=cold_unknown(self._devices),
-                              backups=lambda: backup.any_in(self._folder))
+            with still_alive():
+                return open_store(self._path, convert=self._unconverted is None and not ending,
+                                  new=cold_unknown(self._devices),
+                                  backups=lambda: backup.any_in(self._folder))
         except NeedsConversion as exc:
             return self._unconverted or str(exc)
         except ConversionBrokenOff as exc:

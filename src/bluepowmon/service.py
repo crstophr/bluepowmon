@@ -17,9 +17,18 @@ import math
 import os
 import socket
 import sqlite3
+import threading
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Coroutine,
+    Iterator,
+    Mapping,
+)
 from dataclasses import dataclass, replace
 from typing import Any, cast
 
@@ -82,6 +91,7 @@ STUCK_KEY = "kept_file_not_removed"
 HEARTBEAT_S = 30
 EXTEND_S = 180
 STALL_MARGIN_S = 60
+BLOCKED_MAX_S = 3600  # for so long at most still_alive() speaks for the event loop
 DEADMAN_MISSED = 3  # without a ping that got through for so many intervals, that is a fault
 DELIVERY_END_S = 60  # at shutdown, for the delivery round in progress and for the last one
 
@@ -113,6 +123,29 @@ def sd_notify(
         log.debug("sd_notify failed: %r", exc)
         return False
     return True
+
+
+@contextlib.contextmanager
+def still_alive() -> Iterator[None]:
+    """Around work that can block the event loop for minutes, as the conversion of an old
+    database does: tell systemd meanwhile, from a thread, what the heartbeat would. Else it
+    ends the service in the middle and starts it again, for ever."""
+    done = threading.Event()
+
+    def tell() -> None:
+        for _ in range(int(BLOCKED_MAX_S / HEARTBEAT_S)):
+            if done.wait(HEARTBEAT_S):
+                return
+            sd_notify("WATCHDOG=1")
+            sd_notify(f"EXTEND_TIMEOUT_USEC={EXTEND_S * 1_000_000}")
+
+    thread = threading.Thread(target=tell, name="still alive", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
 
 
 def build_dispatcher(

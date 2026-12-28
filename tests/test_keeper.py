@@ -14,6 +14,7 @@ from test_service import WALL0, Clock, Rig, bat, chg, config
 
 from bluepowmon import backup, control_api, demo_data, rollup
 from bluepowmon import keeper as keeper_module
+from bluepowmon import service as service_module
 from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.backup import DAY_S, Damaged
@@ -673,6 +674,30 @@ async def test_a_conversion_that_failed_is_not_tried_again(system, monkeypatch, 
     os.remove(s.path)
     await s.keeper.round()
     assert not s.store.in_memory
+
+
+async def test_a_long_conversion_asks_systemd_for_time(system, monkeypatch):
+    s = system(FakeBattery([bat(55)]))
+    old_format(s.prepared)
+    s.card()
+    sent, asked, real = [], threading.Event(), keeper_module.open_store
+
+    def notify(message):
+        sent.append(message)
+        if message.startswith("EXTEND"):
+            asked.set()
+
+    def slow(*args, **kwargs):
+        assert asked.wait(10)  # while the event loop is blocked
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(service_module, "sd_notify", notify)
+    monkeypatch.setattr(service_module, "HEARTBEAT_S", 0.01)
+    monkeypatch.setattr(keeper_module, "open_store", slow)
+    await s.keeper.round()
+    assert not s.store.in_memory
+    assert sent[:2] == ["WATCHDOG=1", "EXTEND_TIMEOUT_USEC=180000000"]
+    assert not [t for t in threading.enumerate() if t.name == "still alive"]
 
 
 async def test_a_conversion_that_the_disk_breaks_off_is_tried_three_times(system, monkeypatch):
