@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work as the documentation says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove Bluetooth addresses, the ntfy topic, tokens and Wi-Fi passwords from anything you paste here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: bluepowmon version or commit
+      placeholder: "1.0.0, or the output of: git rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board and operating system
+      placeholder: "Raspberry Pi Zero 2 W, Raspberry Pi OS Lite 64-bit (Trixie)"
+    validations:
+      required: true
+  - type: input
+    id: devices
+    attributes:
+      label: Battery and charger
+      placeholder: "WattCycle 12 V 100 Ah, Renogy DCC30S with BT-2"
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "The lines around the problem from: journalctl -u bluepowmon"
+      render: text
+  - type: textarea
+    id: config
+    attributes:
+      label: Config
+      description: The parts of config.toml that matter, without addresses, topics, tokens or passwords.
+      render: toml

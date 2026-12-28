@@ -1,0 +1,52 @@
+name: Request a device
+description: Ask for support for another battery, charger or Bluetooth module
+labels: [device-request]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Each device is handled by a driver. If you want to write one yourself, see [docs/adding-a-device.md](https://github.com/crstophr/bluepowmon/blob/main/docs/adding-a-device.md).
+        Remove Bluetooth addresses and serial numbers from anything you paste here.
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Maker, model and, if it has one, the Bluetooth module.
+      placeholder: "Renogy RBT100LFP12S with BT-2"
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - Battery / BMS
+        - DC-DC charger
+        - Solar charge controller
+        - Inverter
+        - Shunt / battery monitor
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: Phone app
+      description: The app the maker gives you for it.
+  - type: textarea
+    id: protocol
+    attributes:
+      label: Known protocol
+      description: Links to a library, a protocol description or another project that already reads this device.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: How you can help
+      options:
+        - label: I own the device and can test
+        - label: I can record what the phone app sends (Bluetooth snoop log)
+        - label: I can write the driver
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
