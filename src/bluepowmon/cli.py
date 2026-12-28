@@ -1,5 +1,5 @@
-"""Command line: `bluepowmon run --config PATH`, `bluepowmon snapshot --config PATH`,
-`bluepowmon restore --config PATH`, `bluepowmon demo`."""
+"""Command line: `bluepowmon run --config PATH`, `bluepowmon check --config PATH`,
+`bluepowmon snapshot --config PATH`, `bluepowmon restore --config PATH`, `bluepowmon demo`."""
 
 from __future__ import annotations
 
@@ -296,11 +296,26 @@ async def _open_database(cfg: Config) -> _Opened:
     return _Opened(store, error, None, kept, unread)
 
 
-async def _run(cfg: Config) -> int:
+def _need_battery(cfg: Config) -> None:
     if not cfg.enabled("battery"):
-        print("error: every battery.enabled is false; the service needs a battery",
-              file=sys.stderr)
-        return EXIT_CONFIG
+        raise ConfigError("every battery.enabled is false; the service needs a battery")
+
+
+async def _check(cfg: Config) -> None:
+    """Raises ValueError for what `run` would refuse, found by the same code. The database is
+    one in memory; nothing is locked, sent or looked for."""
+    _need_battery(cfg)
+    warn_insecure(cfg)
+    store = Store(":memory:")
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S) as http:  # not used
+            Service(cfg, build_drivers(cfg), store, build_dispatcher(cfg, store, http), http=http)
+    finally:
+        store.close()
+
+
+async def _run(cfg: Config) -> int:
+    _need_battery(cfg)
     warn_insecure(cfg)
     opened = await _open_database(cfg)
     store, fault, rescued = opened.store, opened.fault, opened.rescued
@@ -444,10 +459,12 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--config", help="path of config.toml; not for demo")
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="the service")
+    check = commands.add_parser(
+        "check", help="only say whether the service would accept the config; also while it runs")
     snapshot = commands.add_parser("snapshot", help="read every device once and print it")
     restore = commands.add_parser(
         "restore", help="replace the database by the newest good backup; stop the service first")
-    for command in (run, snapshot, restore):
+    for command in (run, check, snapshot, restore):
         # without a default, which would replace one given before the command
         command.add_argument("--config", default=argparse.SUPPRESS, help="path of config.toml")
     snapshot.add_argument("--full", action="store_true",
@@ -493,6 +510,14 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+    if args.command == "check":
+        try:
+            asyncio.run(_check(cfg))
+        except ValueError as exc:  # also what _run finds only when it makes the service
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        print(f"The config is good: {args.config}")
+        return 0
     try:
         with lockfile.hold(cfg.db_path):
             if args.command == "snapshot":
@@ -504,6 +529,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: bluepowmon is already running with this database ({cfg.db_path}). "
               "Stop it first: sudo systemctl stop bluepowmon", file=sys.stderr)
         return EXIT_IN_USE
-    except ConfigError as exc:  # a driver could not be set up
+    except ConfigError as exc:  # no battery, or a driver could not be set up
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CONFIG

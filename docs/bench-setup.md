@@ -94,7 +94,11 @@ The service opens port 8765 for MCP and the web page, without a password by defa
 
 For a Renogy BT-2 module, `hold_open = true` under `[charger]` (or the charger's own section) is recommended. With the default, `false`, which makes a new connection for each poll, the module can hang after some hours. It then still advertises and accepts a connection but answers nothing. Restarting Bluetooth or the Pi does not help; only cutting the module's power does (unplug it and plug it in again). On one held connection it has run for more than a day without this. While the connection is held the phone app cannot connect: stop the service first. It is refused for chargers that share one module.
 
-A config error stops the service with exit status 78, and the unit does not restart it. Read the journal for the reason.
+A config error stops the service with exit status 78, and the unit does not restart it. Read the journal for the reason. After every change of the config, check it before you restart the service; this changes nothing and can be done while the service runs:
+
+```
+sudo -u bluepowmon /opt/bluepowmon/.venv/bin/bluepowmon check --config /etc/bluepowmon/config.toml
+```
 
 ## 6. First check, service stopped
 

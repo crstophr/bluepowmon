@@ -147,6 +147,50 @@ def test_the_lock_is_held_while_the_command_runs(tmp_path, monkeypatch, command)
     assert order == ["lock", "ran", "unlock"]
 
 
+# --- check ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def only_reads(tmp_path, monkeypatch):
+    """The database, its lock and the network must not be touched."""
+    def refused(*_args, **_kw):
+        raise AssertionError("check must not get here")
+
+    monkeypatch.setattr(lockfile, "hold", refused)
+    monkeypatch.setattr(cli, "open_store", refused)
+    monkeypatch.setattr(cli, "serve", refused)
+    monkeypatch.setattr(httpx.AsyncClient, "send", refused)
+
+
+def test_check_accepts_a_good_config_and_touches_nothing(tmp_path, only_reads, capsys):
+    path = write_config(tmp_path)
+    assert cli.main(["check", "--config", path]) == 0
+    assert "good" in capsys.readouterr().out
+    assert [p.name for p in tmp_path.iterdir()] == ["config.toml"]
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ('[battery]', '[battery'),  # no TOML
+    ('[battery]', '[battery]\nadress = "x"'),
+    ('[battery]', '[battery]\nenabled = false'),
+    ('[battery]', '[alerts]\nno_such = 1\n[battery]'),  # found when the service is made
+    ('[battery]', '[battery]\ndriver = "no_such"'),
+    ('[battery]', '[control]\nlow_soc = 101\n[battery]'),
+])
+def test_check_refuses_what_run_refuses_with_the_same_words(
+        tmp_path, monkeypatch, capsys, old, new):
+    path = Path(write_config(tmp_path))
+    path.write_text(path.read_text().replace(old, new))
+    said = []
+    for command in ("check", "run"):
+        assert cli.main([command, "--config", str(path)]) == cli.EXIT_CONFIG == 78
+        said.append([line for line in capsys.readouterr().err.splitlines()
+                     if line.startswith("error:")])
+        if command == "check":
+            assert [p.name for p in tmp_path.iterdir()] == ["config.toml"]
+    assert said[0] == said[1] and len(said[0]) == 1
+
+
 # --- what the log shows --------------------------------------------------------------
 
 
@@ -615,7 +659,7 @@ def test_config_goes_before_or_after_the_command(args, full, monkeypatch, tmp_pa
     assert got == ["x.toml", (cfg,) if full is None else (cfg, full)]
 
 
-@pytest.mark.parametrize("args", [["run"], ["snapshot"], ["--config", "x.toml"],
+@pytest.mark.parametrize("args", [["run"], ["check"], ["snapshot"], ["--config", "x.toml"],
                                   ["restore"], ["restore", "--from", "x.db"],
                                   ["--config", "x.toml", "demo"]])
 def test_config_is_for_run_and_snapshot_only(args, monkeypatch, capsys):

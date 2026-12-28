@@ -57,7 +57,13 @@ The database is checked and backed up every week, and `bluepowmon restore` puts 
    ```
 
 3. Coming from a version without the web page or MCP? Set a token, or close the port, **before** you start the service: see [Web page](#web-page).
-4. Start it and look at the log:
+4. Check that the new version accepts your config. Do this before every start after an upgrade or a change of the config, as a config that is refused stops the service for good:
+
+   ```
+   sudo -u bluepowmon /opt/bluepowmon/.venv/bin/bluepowmon check --config /etc/bluepowmon/config.toml
+   ```
+
+5. Start it and look at the log:
 
    ```
    sudo systemctl start bluepowmon
@@ -128,9 +134,12 @@ It has been tested with simulated devices and recorded messages, not yet with re
 ## Running
 
 ```
+bluepowmon check --config /etc/bluepowmon/config.toml
 bluepowmon snapshot --config /etc/bluepowmon/config.toml
 bluepowmon run --config /etc/bluepowmon/config.toml
 ```
+
+`check` only says whether `run` would accept the config: exit status 0 if so, otherwise 78 with the same message as `run`. It does not use Bluetooth, the database, its lock or the network, so it can be used while the service is running.
 
 `snapshot` reads every device once and prints the readings. It writes nothing to the devices or the database. A battery accepts only one Bluetooth connection at a time, so only one `snapshot` or `run` can use a database at a time: while the service is running, `snapshot` says so and ends with exit status 75. Stop the service first (`sudo systemctl stop bluepowmon`) and start it again afterwards. If the service is started during a `snapshot`, systemd tries again every 10 s until the `snapshot` has ended.
 
