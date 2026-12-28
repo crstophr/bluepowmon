@@ -799,9 +799,27 @@ async def test_silent_connections_do_not_keep_others_out(monkeypatch):
 
 
 class FakeTransport:
+    """The client takes nothing until the test calls take()."""
     def __init__(self):
         self.closed = self.aborted = False
         self.unsent = 0
+        self.protocol = None  # told when the buffer is full, if set
+
+    def write(self, data):
+        self.unsent += len(data)
+        if self.protocol is not None and self.unsent > 64 * 1024:
+            self.protocol.pause_writing()
+
+    def take(self, size=None):
+        self.unsent -= self.unsent if size is None else min(size, self.unsent)
+        if self.protocol is not None and self.unsent <= 16 * 1024:
+            self.protocol.resume_writing()
+
+    def pause_reading(self):
+        pass
+
+    def resume_reading(self):
+        pass
 
     def get_write_buffer_size(self):
         return self.unsent
@@ -825,6 +843,7 @@ class FakeLoop:
     def __init__(self):
         self.now = 0.0
         self.timers = []
+        self.create_task = asyncio.get_running_loop().create_task
 
     def time(self):
         return self.now
@@ -844,7 +863,7 @@ class FakeLoop:
 
 
 @pytest.fixture
-def connect():
+async def connect():
     """Makes connections of one server, over fake transports and one FakeLoop."""
     connection_class, state, loop = listener._connection_class(), ServerState(), FakeLoop()
     config = uvicorn.Config(inner, log_config=None, ws="none")
@@ -854,12 +873,32 @@ def connect():
         connection, transport = connection_class(config, state, {}, loop), FakeTransport()
         connection.connection_made(transport)
         if unsent is not None:
-            transport.unsent = unsent
+            connection.transport.write(bytes(unsent))
             connection.on_response_complete()
         return transport
 
-    make.loop = loop
-    return make
+    async def ask(app, requests=1):
+        """With requests that are complete, sent in one go, for ``app`` to answer."""
+        own = uvicorn.Config(app, log_config=None, ws="none")
+        connection, transport = connection_class(own, state, {}, loop), FakeTransport()
+        transport.protocol = connection
+        connection.connection_made(transport)
+        connection.data_received(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" * requests)
+        await settle()
+        running.append((connection, transport))
+        return transport
+
+    running = []
+    make.loop, make.ask = loop, ask
+    yield make
+    for connection, transport in running:
+        connection.connection_lost(None if transport.closed else ConnectionResetError())
+    await settle()
+
+
+async def settle():
+    for _ in range(20):
+        await asyncio.sleep(0)
 
 
 async def test_an_answer_that_is_still_going_out_is_not_cut_off(connect):
@@ -874,12 +913,136 @@ async def test_an_answer_that_is_still_going_out_is_not_cut_off(connect):
 
 async def test_an_answer_that_nobody_takes_is_cut_off(connect):
     stuck = connect(unsent=1000)
-    connect.loop.advance(10)
-    assert not stuck.aborted
-    connect.loop.advance(9)
-    assert not stuck.aborted
+    for _ in range(39):
+        connect.loop.advance(1)
+        assert not stuck.aborted
     connect.loop.advance(1)
     assert stuck.aborted
+
+
+async def test_an_answer_that_goes_out_in_large_steps_is_not_cut_off(connect):
+    # Linux tells that a socket has room only when a third of its buffer is free
+    slow = connect(unsent=600_000)
+    for _ in range(3):
+        for _ in range(35):
+            connect.loop.advance(1)
+        assert not slow.aborted
+        slow.take(190_000)
+    slow.take()
+    assert not slow.aborted
+
+
+def answers(*parts, then=None):
+    """An app that sends these parts of an answer, then awaits then() before the end."""
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        for part in parts:
+            await send({"type": "http.response.body", "body": part, "more_body": True})
+        if then is not None:
+            await then()
+        await send({"type": "http.response.body", "body": b""})
+
+    return app
+
+
+async def fails():
+    raise RuntimeError("halfway")
+
+
+BIG = bytes(100_000)
+HOLDS_A_SLOT = [
+    pytest.param(answers(BIG), 2, id="two requests at once"),
+    pytest.param(answers(BIG, BIG), 1, id="one answer in parts"),
+    pytest.param(answers(b"x", then=asyncio.Event().wait), 1, id="a little of a stream"),
+    pytest.param(answers(BIG[:50_000], then=fails), 1, id="the app fails halfway"),
+]
+
+
+@pytest.mark.parametrize(("app", "requests"), HOLDS_A_SLOT)
+async def test_an_answer_in_progress_that_nobody_takes_is_cut_off(connect, app, requests):
+    stuck = await connect.ask(app, requests)
+    assert stuck.unsent
+    for _ in range(39):
+        connect.loop.advance(1)
+        await settle()
+        assert not stuck.aborted
+    connect.loop.advance(1)
+    assert stuck.aborted
+
+
+@pytest.mark.parametrize(("app", "requests"), HOLDS_A_SLOT)
+async def test_clients_that_take_no_answer_do_not_keep_others_out(connect, app, requests):
+    holding = [await connect.ask(app, requests) for _ in range(listener.MAX_CONNECTIONS)]
+    newcomer = connect()
+    assert [t.aborted for t in (*holding, newcomer)] == [True] + [False] * len(holding)
+
+
+async def test_an_answer_in_progress_that_moves_has_its_time_too(connect):
+    slow = await connect.ask(answers(*[BIG] * 50))
+    for second in range(120):
+        assert not slow.aborted, second
+        slow.take(3_000)  # what the app adds meanwhile does not hide that
+        await settle()
+        connect.loop.advance(1)
+    assert slow.aborted
+
+
+async def test_more_requests_do_not_prolong_the_time_of_a_client_that_takes_nothing(connect):
+    connection_class, state = listener._connection_class(), ServerState()
+    config = uvicorn.Config(inner, log_config=None, ws="none")
+    connection, stuck = connection_class(config, state, {}, connect.loop), FakeTransport()
+    connection.connection_made(stuck)
+    for _ in range(20):
+        connection.data_received(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        await settle()
+        connect.loop.advance(2)
+    assert stuck.aborted
+
+
+async def test_a_long_stream_without_anything_unsent_is_left_alone(connect, monkeypatch):
+    monkeypatch.setattr(listener, "MAX_CONNECTIONS", 3)
+    more = asyncio.Queue()
+
+    async def stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        while True:
+            await send({"type": "http.response.body", "body": await more.get(),
+                        "more_body": True})
+
+    listening = await connect.ask(stream)
+    listening.take()
+    for _ in range(100):
+        more.put_nowait(b"x")
+        await settle()
+        assert listening.unsent
+        listening.take()
+        connect.loop.advance(17)
+    for _ in range(5):
+        connect()
+    assert not listening.closed
+    connect.loop.advance(1000)
+    assert not [t for t in connect.loop.timers if not t.cancelled()]  # nothing wakes the Pi
+
+
+async def test_a_client_that_takes_nothing_goes_before_one_that_is_slow(connect, monkeypatch):
+    monkeypatch.setattr(listener, "MAX_CONNECTIONS", 3)
+    slow, stuck, also = [await connect.ask(answers(BIG, BIG)) for _ in range(3)]
+    slow.take(10)
+    also.take(10)
+    connect.loop.advance(10)
+    connect()
+    assert [t.aborted for t in (slow, stuck, also)] == [False, True, False]
+
+
+async def test_a_look_at_the_answer_does_not_shorten_the_time_for_the_next_request(connect):
+    hold = asyncio.Event()
+    client = await connect.ask(answers(b"x", then=hold.wait))
+    connect.loop.advance(9)
+    hold.set()
+    await settle()
+    client.take()
+    connect.loop.advance(1)
+    assert not client.aborted
 
 
 async def test_nothing_left_to_send_leaves_the_usual_time(connect):
@@ -940,6 +1103,31 @@ async def test_a_slow_reader_gets_the_whole_answer(monkeypatch):
                     got += data
                     await asyncio.sleep(0.02)
     assert got.partition(b"\r\n\r\n")[2] == content
+
+
+async def test_real_clients_that_take_nothing_do_not_keep_others_out(monkeypatch):
+    monkeypatch.setattr(listener, "MAX_CONNECTIONS", 3)
+
+    async def big(_request):
+        return Response(bytes(8_000_000))
+
+    async def small(_request):
+        return PlainTextResponse("here")
+
+    async with serving({"/": Starlette(routes=[Route("/", big), Route("/small", small)])}) as c:
+        loop = asyncio.get_running_loop()
+        stuck = [socket.socket() for _ in range(6)]
+        try:
+            for sock in stuck:
+                sock.setblocking(False)
+                await loop.sock_connect(sock, ("127.0.0.1", c.base_url.port))
+                await loop.sock_sendall(sock, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" * 2)
+            await asyncio.sleep(0.3)
+            async with asyncio.timeout(3):
+                assert (await c.get("/small")).text == "here"
+        finally:
+            for sock in stuck:
+                sock.close()
 
 
 async def test_oldest_goes_first_when_the_clock_stands_still(monkeypatch):

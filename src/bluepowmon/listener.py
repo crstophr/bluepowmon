@@ -28,7 +28,9 @@ T = TypeVar("T")
 MAX_CONNECTIONS = 20
 MAX_BODY = 64 * 1024  # bytes in a request; the apps need a few hundred
 REQUEST_S = 10  # for a client to send a complete request
-SEND_S = 120  # for the rest of an answer to go out, as long as it moves in every REQUEST_S
+SEND_S = 120  # for what waits to go out to a client, as long as that moves
+STILL_LOOKS = 3  # one every REQUEST_S, that may find that nothing has moved: Linux tells
+# that a socket has room only when a third of its buffer is free
 SHUTDOWN_S = 5  # for requests still running at the stop; then they are cancelled
 START_S = 5  # for an app to start; a later answer does not count
 STOP_S = 2  # for an app to stop
@@ -414,59 +416,98 @@ def _listen(host: str, port: int) -> socket.socket:
     return socket.create_server((host, port), family=family)
 
 
-def _connection_class() -> type[asyncio.Protocol]:
-    """uvicorn's HTTP connection with a time limit for sending a request.
+class _Watched:
+    """A transport that calls ``wrote`` with the size before and after each write."""
 
-    uvicorn itself waits for ever for a first request, or for the rest of one, so
-    silent clients could use up the file descriptors that monitoring needs.
-    The limit begins when the answer before is complete, which is when its last part
-    is in the transport's buffer: on a slow link that is long before it is sent.
+    def __init__(self, transport: Any, wrote: Callable[[int, int], None]) -> None:
+        self._transport = transport
+        self._wrote = wrote
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._transport, name)
+
+    def write(self, data: bytes) -> None:
+        before = self._transport.get_write_buffer_size()
+        self._transport.write(data)
+        self._wrote(before, len(data))
+
+
+def _connection_class() -> type[asyncio.Protocol]:
+    """uvicorn's HTTP connection with a time limit for sending a request, and one for
+    taking the answer.
+
+    uvicorn itself waits for ever for a first request, or for the rest of one, and for
+    a client that does not read, so such clients could use up the file descriptors that
+    monitoring needs. What an app sends is in the transport's buffer first: on a slow
+    link it goes out long after that, whether or not the answer is complete.
     """
     from uvicorn.protocols.http.h11_impl import H11Protocol
 
     turns = itertools.count()
 
     class Connection(H11Protocol):
-        _limit: asyncio.TimerHandle | None = None  # set while a request is awaited
+        # Set while a request is awaited or something is unsent. A running request with
+        # nothing unsent, such as an MCP stream, has no limit and needs no timer.
+        _limit: asyncio.TimerHandle | None = None
+        _waiting = False  # for a request
+        _wait_until = 0.0
         _turn = 0  # order in which connections began to wait; the clock is too coarse for it
-        _unsent: int | None = None  # bytes of the last answer, when the limit last ran out
-        _send_until = 0.0
+        _written = 0  # bytes in all
+        _taken = 0  # of these, that had left the buffer at the last look
+        _still = 0  # looks in a row at which that had not become more
+        _send_until = 0.0  # SEND_S after the buffer was last empty
 
         def connection_made(self, transport: Any) -> None:
-            super().connection_made(transport)
+            super().connection_made(_Watched(transport, self._wrote))  # type: ignore[arg-type]
             self._await_request()
-            # When full, whoever has waited longest goes; running requests stay.
-            # This one is waiting too, so there is always one. It goes only if it is the
-            # only one, and one with an answer still going out only if no other waits.
+            # When full, whoever has waited longest goes. One that is sending goes only if
+            # no other waits, then first one whose client takes nothing. Running requests
+            # with nothing unsent stay. This one is waiting too, so there is always one. It
+            # goes only if it is the only one.
             # A closing connection is open until its answer is out.
             open_now = [c for c in self.connections
                         if not c.transport.is_closing() or c._sending()]
             if len(open_now) > MAX_CONNECTIONS:
-                waiting = [c for c in open_now if c._limit is not None]
-                min(waiting, key=lambda c: (c is self or c._sending(), c._turn))._drop()
+                min((c for c in open_now if c._waiting or c._sending()),
+                    key=lambda c: (c is self, c._sending(), not c._still, c._turn))._drop()
 
         def connection_lost(self, exc: Exception | None) -> None:
-            self._request_is_complete()
+            self._look_no_more()
             super().connection_lost(exc)
 
         def handle_events(self) -> None:
             super().handle_events()
             cycle = self.cycle
             if cycle is not None and not cycle.more_body and not cycle.response_complete:
-                self._request_is_complete()
+                self._waiting = False
+                if not self._sending():
+                    self._look_no_more()
 
         def on_response_complete(self) -> None:
             self._await_request()  # first, as the next request may be here already
             super().on_response_complete()
 
         def _await_request(self) -> None:
-            self._request_is_complete()
+            self._waiting = True
             self._turn = next(turns)
-            self._unsent = None
-            self._send_until = self.loop.time() + SEND_S
-            self._limit = self.loop.call_later(REQUEST_S, self._time_up)
+            self._wait_until = self.loop.time() + REQUEST_S
+            if not self._sending():
+                self._look_no_more()
+            if self._limit is None:  # else more requests would put off the look for ever
+                self._look_in(REQUEST_S)
 
-        def _request_is_complete(self) -> None:
+        def _wrote(self, before: int, size: int) -> None:
+            if not before:
+                self._taken, self._still = self._written, 0
+                self._send_until = self.loop.time() + SEND_S
+            self._written += size
+            if self._limit is None and self._sending():
+                self._look_in(REQUEST_S)
+
+        def _look_in(self, seconds: float) -> None:
+            self._limit = self.loop.call_later(seconds, self._look)
+
+        def _look_no_more(self) -> None:
             if self._limit is not None:
                 self._limit.cancel()
                 self._limit = None
@@ -474,16 +515,25 @@ def _connection_class() -> type[asyncio.Protocol]:
         def _sending(self) -> bool:
             return self.transport.get_write_buffer_size() > 0
 
-        def _time_up(self) -> None:
-            before, self._unsent = self._unsent, self.transport.get_write_buffer_size()
-            moving = self._unsent > 0 and (before is None or self._unsent < before)
-            if moving and self.loop.time() < self._send_until:
-                self._limit = self.loop.call_later(REQUEST_S, self._time_up)
-            else:
-                self._drop()
+        def _look(self) -> None:
+            self._limit = None
+            now = self.loop.time()
+            if self._sending():
+                taken = self._written - self.transport.get_write_buffer_size()
+                self._still = 0 if taken > self._taken else self._still + 1
+                self._taken = taken
+                if self._still > STILL_LOOKS or now >= self._send_until:
+                    self._drop()
+                else:
+                    self._look_in(REQUEST_S)
+            elif self._waiting:
+                if now >= self._wait_until:
+                    self._drop()
+                else:
+                    self._look_in(self._wait_until - now)
 
         def _drop(self) -> None:
-            self._request_is_complete()
+            self._look_no_more()
             self.transport.abort()
 
     return Connection
