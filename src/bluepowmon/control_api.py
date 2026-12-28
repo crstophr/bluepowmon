@@ -572,7 +572,8 @@ class ControlApi:
             if decision is not None:
                 decision = {**asdict(decision), "command": decision.command.name.lower(),
                             "reason": _reason(decision, m)}
-            out |= {"mode": state["mode"], "charging": state["charging"], "decision": decision,
+            out |= {"mode": state["mode"], "mode_unsure": m.name in self._service.mode_unsure,
+                    "charging": state["charging"], "decision": decision,
                     "cold_limits": None if limits is None else asdict(limits),
                     "limits_fresh": state["limits_fresh"]}
         return out

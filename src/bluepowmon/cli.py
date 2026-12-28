@@ -384,12 +384,14 @@ def _restore(cfg: Config, chosen: str | None) -> int:
     return 0
 
 
-async def _demo(cfg: Config, offline: str | None, proposal_s: float) -> None:
+async def _demo(cfg: Config, offline: str | None, proposal_s: float, fault: bool) -> None:
     drivers = demo.prepare(cfg.db_path, offline)
     store = Store(cfg.db_path)
     try:
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_S) as http:  # has nowhere to send to
             service = Service(cfg, drivers, store, build_dispatcher(cfg, store, http), http=http)
+            if fault:
+                demo.show_faults(service.alerts)
             log.info("the page is at http://%s:%d/", cfg.server.host, cfg.server.port)
             await _run_service(cfg, service, store, proposal_s)
     finally:
@@ -397,14 +399,14 @@ async def _demo(cfg: Config, offline: str | None, proposal_s: float) -> None:
 
 
 def _run_demo(port: int, offline: str | None, proposal_s: float,
-              read_only: str | None) -> int:
+              read_only: str | None, fault: bool) -> int:
     log.info("demonstration: all devices and readings are made up")
     log.info("writes are allowed: changes reach the made-up devices only")
     # removed last, when no thread uses the database any more
     with tempfile.TemporaryDirectory(prefix="bluepowmon-demo-") as folder:
         cfg = demo.config(str(Path(folder) / "demo.db"), port, read_only)
         try:
-            asyncio.run(_demo(cfg, offline, proposal_s))
+            asyncio.run(_demo(cfg, offline, proposal_s, fault))
         except KeyboardInterrupt:
             pass  # Ctrl+C where signal handlers are not supported; all has been closed
     return 0
@@ -443,6 +445,8 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
                        metavar="SECONDS", help="how long a proposed change can be applied")
     shown.add_argument("--read-only", choices=demo.BATTERIES,
                        help="changes to this battery's own settings are not allowed")
+    shown.add_argument("--fault", action="store_true",
+                       help="show two made-up faults of the service itself")
     args = parser.parse_args(argv)
     if args.command == "demo" and args.config is not None:
         parser.error("demo has no --config")
@@ -464,7 +468,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _arguments(argv)
     setup_logging()
     if args.command == "demo":
-        return _run_demo(args.port, args.offline, args.proposal_ttl, args.read_only)
+        return _run_demo(args.port, args.offline, args.proposal_ttl, args.read_only,
+                         args.fault)
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:

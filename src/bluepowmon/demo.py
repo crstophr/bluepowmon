@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from bluepowmon import demo_data
+from bluepowmon.alerts import Tier
 from bluepowmon.config import (
     BackupConfig,
     Config,
@@ -19,6 +20,7 @@ from bluepowmon.config import (
 from bluepowmon.drivers import DeviceConfig, Driver, DriverError
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger, battery_takes, charger_takes
 from bluepowmon.readings import BatteryReading, ChargerReading, ColdLimits
+from bluepowmon.service_alerts import ServiceAlerts
 from bluepowmon.settings import Value
 
 HOST = "127.0.0.1"
@@ -53,6 +55,14 @@ def config(db_path: str, port: int, read_only: str | None = None) -> Config:
                                                                   verify_interval_s=POLL_S),
         db_path=db_path, server=ServerConfig(host=HOST, port=port),
         backup=BackupConfig(every_days=0))
+
+
+def show_faults(alerts: ServiceAlerts) -> None:
+    """Two faults of the service itself, which nothing clears."""
+    alerts.set("demo_urgent", Tier.URGENT, "made-up urgent fault",
+               "Made up: history is not being saved, because the card cannot be written")
+    alerts.set("demo_warning", Tier.WARNING, "made-up warning",
+               "Made up: the last backup of the database failed. It is tried again in a day")
 
 
 class _Battery(FakeBattery):

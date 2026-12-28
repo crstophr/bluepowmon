@@ -446,16 +446,19 @@ async def test_the_warning_about_unread_options_ends_when_the_mode_is_set(
 
 def test_the_warning_stays_until_the_mode_of_each_battery_is_set(tmp_path, monkeypatch):
     (tmp_path / "x.db.safety").write_bytes(b"")
-    seen = []
+    seen, unsure = [], []
 
     def during(svc):
         for name in ("house", "trailer"):
             seen.append([a["key"] for a in svc.alerts.active()])
             svc.set_option(name, "mode", "travel")
+            devices = ControlApi(svc, svc._store, "x.db").status()["devices"]
+            unsure.append([d["mode_unsure"] for d in devices.values()])
         seen.append(svc.alerts.active())
 
     run_two(tmp_path, monkeypatch, {"house": warm(), "trailer": warm()}, during=during)
     assert seen == [["kept_options_unread"], ["kept_options_unread"], []]
+    assert unsure == [[False, True], [False, False]]
 
 
 def test_a_second_file_that_cannot_be_read_counts_too(tmp_path, monkeypatch):

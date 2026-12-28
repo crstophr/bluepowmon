@@ -16,13 +16,15 @@ If a token is set, the page asks for it: it is the `token` under `[server]` in t
 
 | Screen | Shows |
 |---|---|
-| Overview | Active alerts, and a card for each battery with its chargers (a charger linked to no battery has its own): charge, voltage, current, power, temperature, a line of the last 24 hours, roughly how long until full or empty, and the storage or travel switch |
+| Overview | What is wrong with the service itself ("Service:") and the active alerts of the devices in one list, the most urgent first, and a card for each battery with its chargers (a charger linked to no battery has its own): charge, voltage, current, power, temperature, a line of the last 24 hours, roughly how long until full or empty, and the storage or travel switch |
 | Devices | For each device: **Live** (every value it captures), **Charts**, **Settings** and **Events** |
 | History | Up to 8 values of any devices on one chart, over 1 h to all of it. Drag or pinch to zoom |
 | Events | Alerts, notes and changes, newest first. On a narrow screen it is not in the menu: tap an alert, or open a device's Events and follow "Events of everything" |
 | Settings | Options of the service, a link to the settings of each device, the unit for temperatures and the remembered token |
 
 An alert that [keeps coming back](../README.md#configuration) stays among the active alerts until it has been away for 6 hours. Its text says so, and "cleared for now" while its cause is away, or "present again" until that has lasted long enough to count. Its later returns are not in Events, except those of an urgent one that were sent.
+
+The [faults of the service](mcp.md#faults-of-the-service), such as a failed backup or alerts that cannot be sent, are on the Overview, not on the screen of a device. While there is no connection, the list stays as it was last received.
 
 The page asks for the latest state every 15 seconds while it is visible, and every 2 seconds for half a minute after a change or "Read now". If two requests in a row fail, it says that there is no connection, so that can take about half a minute. "Read now", under a device's Live, reads that device over Bluetooth, which can take a minute or more. It does not read again if the reading is less than 10 seconds old and nothing has been written to the device since.
 
@@ -103,6 +105,7 @@ Then open `http://127.0.0.1:8765/`. The demo has two made-up batteries (`house`,
 | `--port <port>` | Listen on another port |
 | `--offline <device>` | That device stops answering after 30 seconds |
 | `--proposal-ttl <seconds>` | How long a proposed change can be applied |
+| `--fault` | Shows two made-up faults of the service itself, one urgent and one a warning |
 | `--read-only <battery>` | The settings in that battery itself cannot be changed. The options of the service on the same screen still can, except `charging` |
 
 ## Not tested yet

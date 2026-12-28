@@ -568,9 +568,9 @@ def test_demo_refuses(args, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("args, wanted", [
-    ([], (8765, None, 600, None)),
-    (["--port", "9000", "--offline", "roof", "--proposal-ttl", "20", "--read-only", "house"],
-     (9000, "roof", 20, "house")),
+    ([], (8765, None, 600, None, False)),
+    (["--port", "9000", "--offline", "roof", "--proposal-ttl", "20", "--read-only", "house",
+      "--fault"], (9000, "roof", 20, "house", True)),
 ])
 def test_demo_flags(args, wanted, monkeypatch):
     got = []
@@ -611,6 +611,25 @@ def test_config_is_for_run_and_snapshot_only(args, monkeypatch, capsys):
 
 def no_bluetooth(*_args, **_kwargs):
     raise AssertionError("the demonstration must not use Bluetooth")
+
+
+@pytest.mark.parametrize("args, tiers", [([], []), (["--fault"], ["urgent", "warning"])])
+def test_demo_can_show_faults_of_the_service(args, tiers, tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(demo, "HISTORY_DAYS", 1)
+    monkeypatch.setattr(cli, "_load_mcp", lambda: lambda _api: "mcp app")
+    monkeypatch.setattr(cli, "_load_web", lambda: lambda api: api)
+    seen = []
+
+    async def serve(server, apps, stop):
+        seen.append(apps["/"].status()["service"]["faults"])
+        raise KeyboardInterrupt  # as Ctrl+C on Windows
+
+    monkeypatch.setattr(cli, "serve", serve)
+    assert cli.main(["demo", *args]) == 0
+    [faults] = seen
+    assert [f["tier"] for f in faults] == tiers
+    assert all(f["message"] and f["since"] for f in faults)
 
 
 def test_demo_runs_on_made_up_devices_and_leaves_nothing(tmp_path, monkeypatch, caplog):
