@@ -1339,6 +1339,24 @@ def test_rows_added_from_memory_open_their_hours_again(tmp_path):
         file.close()
 
 
+def test_rows_added_from_a_file_open_their_hours_again(tmp_path):
+    source, file = Store(str(tmp_path / "y.db")), Store(str(tmp_path / "x.db"))
+    try:
+        for name in ("battery", "charger"):
+            file.add_hourly(name, [], 15 * HOUR, "sig")
+        for hour in (2, 12, 14, 16):
+            source.add_battery("battery", bat(hour * HOUR + 9))
+            source.add_battery("battery", bat(hour * HOUR + 99))
+        source.add_charger("charger", chg(3 * HOUR + 0.5))
+        source.add_battery("new", bat(1.0))
+        file.add_rows_of(source)
+        assert file.hours_to_redo("battery") == [2 * HOUR, 12 * HOUR, 14 * HOUR]
+        assert file.hours_to_redo("charger") == [3 * HOUR] and file.hours_to_redo("new") == []
+    finally:
+        source.close()
+        file.close()
+
+
 def test_readings_wait_for_their_summary_before_they_are_pruned(summarised):
     s = summarised
     s.add_battery("gone", bat(10 * HOUR))

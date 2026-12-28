@@ -378,6 +378,11 @@ class Store:
         nothing. ``sent``: queued events that ``other`` has taken over before, so they are
         removed here. The hours that readings are added to are summarised again."""
         reopen = other._db.execute("SELECT device, hour FROM hourly_redo").fetchall()
+        if not other.in_memory:  # else it has noted each hour, see _reopen
+            for table in ("battery", "charger"):
+                reopen += other._db.execute(
+                    f"SELECT DISTINCT device, CAST(ts / {HOUR_S} AS INTEGER) * {HOUR_S} "
+                    f"FROM {table}").fetchall()
         with self._durable():
             # a write even if there is nothing to copy: a read-only file must fail here
             self._db.execute("DELETE FROM outbox WHERE id < 0")
