@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from bluepowmon.drivers import DeviceNotFound, DriverError
+from bluepowmon.drivers import DeviceNotFound, DriverError, ScanFailed
 from bluepowmon.drivers.renogy import RenogyCharger
 from bluepowmon.drivers.scan import SharedScanner
 from bluepowmon.drivers.wattcycle import WattcycleBattery
@@ -90,7 +90,7 @@ async def test_failed_start_raises_and_the_next_find_works():
     radio = Radio()
     scan = SharedScanner(scanner_factory=radio, timeout=1)
     radio.on_seen = lambda *a: None  # someone else is scanning
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ScanFailed, match="^scan failed: .*InProgress"):
         await scan.find(BAT)
     radio.on_seen = None
     t = asyncio.create_task(scan.find(BAT))
@@ -190,6 +190,6 @@ async def test_scans_that_cannot_be_started_are_a_sign_of_trouble(hangs):
     scan = SharedScanner(scanner_factory=lambda _seen: Broken(), timeout=0.01)
     for _ in range(3):
         assert scan.trouble() is None
-        with pytest.raises(DeviceNotFound if hangs else RuntimeError):
+        with pytest.raises(DeviceNotFound if hangs else ScanFailed):
             await scan.find(BAT)
     assert scan.trouble() == "Bluetooth scans fail"

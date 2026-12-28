@@ -22,7 +22,13 @@ from bluepowmon.config import (
     NotifyConfig,
     PollConfig,
 )
-from bluepowmon.drivers import DeviceConfig, DeviceNotFound, DriverError, normal_address
+from bluepowmon.drivers import (
+    DeviceConfig,
+    DeviceNotFound,
+    DriverError,
+    ScanFailed,
+    normal_address,
+)
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.notify import Dispatcher
 from bluepowmon.radio import Radio
@@ -1237,3 +1243,90 @@ async def test_the_radio_lets_nobody_in_while_it_is_paused():
 
     await vt.drive(body())
     assert order == [("a", 0), ("b", 80), ("c", 280)]
+
+
+async def outage(fleet, scans_fail):
+    """All devices away for an hour after they were read, then back. The devices, and how long
+    after that each one gave its first reading."""
+    error = ScanFailed("scan failed: org.bluez.Error.NotReady") if scans_fail else AWAY
+    devices = {n: Scripted(fleet, fleet.battery(n) if n < "c" else fleet.charger(n), away=False,
+                           seconds=0.1 if scans_fail else 20.0, error=error)
+               for n in ("a", "b", "c", "d")}
+    svc, stop = fleet.build(), asyncio.Event()
+
+    def pass_on(name):  # a scan for one device hears the others
+        read = fleet.drivers[name].read
+
+        async def scanning():
+            if not devices[name].away:
+                for other in devices:
+                    if other != name and not devices[other].away:
+                        svc.heard(other)
+            return await read()
+
+        fleet.drivers[name].read = scanning
+
+    for name in devices:
+        pass_on(name)
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        await fleet.vt.sleep(100)
+        for d in devices.values():
+            d.away = True
+            await fleet.vt.sleep(200)  # so that they are not all asked at the same times
+        await fleet.vt.sleep(3600)
+        back = fleet.vt.now
+        for d in devices.values():
+            d.away = False
+        await fleet.vt.sleep(1800)
+        stop.set()
+        await task
+        return back
+
+    back = await fleet.vt.drive(body(), DAY)
+    return devices, sorted(next(t for t in d.good if t > back) - back for d in devices.values())
+
+
+@pytest.mark.parametrize("scans_fail", [False, True])
+async def test_after_an_outage_the_first_device_brings_the_others_back(store, scans_fail):
+    devices, back = await outage(Fleet(store), scans_fail)
+    assert back[-1] - back[0] <= 60 + 5
+    assert all(len(d.good) > 15 for d in devices.values())
+
+
+async def test_being_heard_and_a_restart_of_bluetooth_do_not_add_up(store):
+    """All are woken by the restart; what is heard in the scans after it asks for no more."""
+    fleet = Fleet(store)
+    devices = [Scripted(fleet, fleet.charger(n), error=ScanFailed("scan failed: x"), seconds=0.1)
+               for n in ("c", "d")]
+    fleet.battery("b", seconds=0.1)
+    Scripted(fleet, fleet.drivers["b"], error=ScanFailed("scan failed: x"), seconds=0.1)
+    fleet.adapter = Stuck(fleet, devices)
+    svc, stop = fleet.build(), asyncio.Event()
+
+    async def body():
+        task = asyncio.create_task(svc.run(stop))
+        while not fleet.adapter.cycles:
+            await fleet.vt.sleep(1)
+        at = fleet.vt.now
+        for _ in range(300):
+            svc.heard("c")
+            svc.heard("d")
+            await fleet.vt.sleep(1)
+        stop.set()
+        await task
+        for d in devices:
+            assert 5 <= len(d.since(at - 2)) <= 6  # once at once, then once a minute
+
+    await fleet.vt.drive(body(), DAY)
+
+
+async def test_scans_that_failed_are_no_sign_that_a_device_was_found(store):
+    """They were heard no more than one that is away; the adapter works again."""
+    fleet = Fleet(store)
+    for name in ("a", "b"):
+        Scripted(fleet, fleet.battery(name), error=ScanFailed("scan failed: x"))
+    fleet.adapter, fleet.scan_trouble = Stuck(fleet), lambda: None
+    await fleet.run(1200, shutdown=False)
+    assert fleet.adapter.cycles == [] and fleet.svc.bluetooth["state"] == "away"

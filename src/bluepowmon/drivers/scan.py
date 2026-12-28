@@ -14,7 +14,7 @@ from typing import Any
 
 from bleak import BleakScanner
 
-from bluepowmon.drivers import DeviceNotFound, normal_address
+from bluepowmon.drivers import DeviceNotFound, ScanFailed, normal_address
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +61,8 @@ class SharedScanner:
                 log.exception("a device was heard, but that could not be passed on")
 
     async def find(self, address: str) -> Any:
-        """The device, as soon as it is heard. DeviceNotFound if it is not."""
+        """The device, as soon as it is heard. DeviceNotFound if it is not, ScanFailed if
+        the scan cannot run."""
         waiter = asyncio.get_running_loop().create_future()
         self._waiting[waiter] = normal_address(address)
         try:
@@ -70,6 +71,8 @@ class SharedScanner:
                 return await waiter
         except TimeoutError:
             raise DeviceNotFound(f"device not found in {self._timeout:g} s") from None
+        except Exception as exc:
+            raise ScanFailed(f"scan failed: {exc!r}") from exc
         finally:
             del self._waiting[waiter]
             await self._stop_if_unused()

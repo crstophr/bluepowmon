@@ -4,6 +4,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -528,8 +529,75 @@ async def test_a_battery_that_has_not_been_read_is_asked_as_often_as_ever(clock,
 
 async def test_a_battery_is_asked_as_often_as_ever_until_a_command_is_seen(clock, store):
     rig = Rig(clock, store, config(), FakeBattery([bat(61), AWAY]))
-    assert await gaps(rig, "battery", 12) == [15] * 11
+    # the first poll gave a reading; from the 5th failure on, no faster than usual
+    assert await gaps(rig, "battery", 15) == [15] * 5 + [60] * 9
     assert rig.battery.writes == [False]
+    # The trap: "off" was acknowledged, but the last reading is from before it and says that
+    # charging is on. By that alone the battery would be asked only every 15 minutes.
+    m = rig.bat
+    assert m.reading.charge_mos_on and m._may_back_off and m._awaiting is False
+    assert m.failures >= 10 and m.interval_s == 60 and not m.backed_off
+
+
+async def test_a_battery_that_vanishes_with_on_awaited_is_asked_as_often_as_usual(clock, store):
+    rig = Rig(clock, store, config(), FakeBattery([bat(45, on=False), AWAY]))
+    assert await gaps(rig, "battery", 15) == [15] * 5 + [60] * 9
+    assert rig.battery.writes == [True] and rig.bat._awaiting is True
+
+
+@pytest.mark.parametrize("saved", [False, True])
+async def test_a_battery_that_is_not_found_is_looked_for_once_in_a_poll(clock, store, saved):
+    """Not again for the reading when the cold limits were not to be had for that reason."""
+    if saved:  # the limits of an earlier run: they are read again at every poll
+        store.set_state("limits", '{"trip_c": 0.0, "recover_c": 2.0}')
+    b, order = FakeBattery([bat(45, on=False)]), []
+    rig, limits, away = Rig(clock, store, config(), b, adapter=Releases(order)), \
+        b.read_cold_limits, [True]
+
+    async def read_cold_limits():
+        if away[0]:
+            b.limit_reads += 1
+            raise AWAY
+        return await limits()
+
+    b.read_cold_limits = read_cold_limits
+    await rig.polls(6)
+    # with saved limits the first poll has them only after its try, so nothing differs
+    assert (b.limit_reads, b.reads) == (6, 0)
+    assert len(order) == 6 and rig.bat.failures == 6 and rig.bat.not_found
+    assert rig.bat.last_error == "device not found in 20 s" and rig.bat.last_poll_ok is False
+    assert rig.bat.interval_s == 60 and b.writes == []
+    away[0] = False
+    await rig.polls(1)
+    assert b.reads == 1 and b.writes == [True] and rig.bat.last_error is None
+
+
+async def test_the_reading_is_tried_when_the_limits_fail_for_another_reason(clock, store):
+    b = FakeBattery([bat()], limit_failures=1)
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(1)
+    assert b.reads == 1 and rig.bat.failures == 0
+
+
+@pytest.mark.parametrize("text", [
+    "Device with address AA:BB:CC:DD:EE:01 was not found.",
+    "no reply from aa-bb-cc-dd-ee-01",
+    "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service0021 failed",
+    "/org/bluez/hci1/dev_aa_bb_cc_dd_ee_01",
+])
+@pytest.mark.parametrize("kind", [DriverError, RuntimeError])
+async def test_the_last_error_has_no_address_in_it(clock, store, caplog, text, kind):
+    b = FakeBattery([bat()])
+    rig = Rig(clock, store, config(), b)
+
+    async def read():
+        raise kind(text)
+
+    b.read = read
+    await rig.polls(1)
+    shown = rig.svc.snapshot()["battery"]["last_error"]
+    assert "(address)" in shown and not re.search("bb.cc", shown, re.I)
+    assert text in caplog.text  # the log has all of it
 
 
 async def test_status_says_that_a_device_is_asked_less_often_and_why(clock, store):

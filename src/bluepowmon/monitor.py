@@ -48,8 +48,10 @@ from bluepowmon.drivers import (
     DeviceNotFound,
     Driver,
     DriverError,
+    ScanFailed,
     WriteRejected,
     check_cold_limits,
+    without_addresses,
 )
 from bluepowmon.estimate import WINDOW_S
 from bluepowmon.options import CHARGING
@@ -262,7 +264,8 @@ class DeviceMonitor(ABC):
         self.last_poll_ok: bool | None = None  # it gave a reading; None = not polled yet
         self.failures = 0  # polls in a row without a reading
         self.last_error: str | None = None  # why the last read failed; None: it did not
-        self.not_found = False  # it failed because the device was not heard
+        # it failed because the device was not heard, or because the scan could not run
+        self.not_found = False
         # monotonic; the last time it gave a reading or did what an operation asked
         self.answered_at: float | None = None
         self._backed_off_at: float | None = None  # asked less often since then
@@ -300,8 +303,8 @@ class DeviceMonitor(ABC):
     def status(self) -> dict[str, object]:
         """``asked_less_for_s``: for how long the device has been asked less often than the
         others, because it does not answer; None if it is not. ``next_poll_s``: None while a
-        poll is going on. ``last_error`` is the text of the driver or of a library, and so
-        can have an address in it."""
+        poll is going on. ``last_error`` is the text of the driver or of a library, without
+        Bluetooth addresses."""
         mono = self._rt.mono()
         return {
             "kind": self.kind, "reading": self.reading, "age_s": self.age(mono),
@@ -524,18 +527,23 @@ class DeviceMonitor(ABC):
             r = await self._bounded(self.driver.read())  # type: ignore[attr-defined]
         except DriverError as exc:
             log.warning("%s read failed: %s", self.name, exc)
-            self.last_error, self.not_found = str(exc), isinstance(exc, DeviceNotFound)
-            if self.not_found:
-                await self._rt.release([self.device.config.address])  # for the next poll
+            await self._no_answer(exc)
             return None
         except Exception as exc:
             log.exception("%s read failed", self.name)
-            self.last_error, self.not_found = repr(exc), False
+            self.last_error, self.not_found = without_addresses(repr(exc)), False
             return None
         self.reading, self.reading_at, self.last_error = r, self._rt.mono(), None
         self.answered_at, self.not_found = self.reading_at, False
         self._good_reads += 1
         return r
+
+    async def _no_answer(self, exc: DriverError) -> None:
+        """Why there is no reading in this poll. Holds the device's lock, as _read does."""
+        self.last_error = without_addresses(str(exc))
+        self.not_found = isinstance(exc, DeviceNotFound | ScanFailed)
+        if isinstance(exc, DeviceNotFound):
+            await self._rt.release([self.device.config.address])  # for the next poll
 
     def _post(self, events: list[AlertEvent]) -> None:
         self._rt.post([
@@ -764,6 +772,8 @@ class BatteryMonitor(DeviceMonitor):
         self.controller: ChargeController | None = None
         self._latch_synced = False  # a set cold latch is on the disk, by a synced write
         self._latch_clear_at: float | None = None  # clear since then, but not on the disk
+        # why they could not be read in this poll, if the battery was not found
+        self._limits_missed: DeviceNotFound | None = None
         self._limits_warned = False  # that the saved limits cannot be used
         self._new = False  # the latest reading was obtained in this poll
         # cell temperatures with their times: the last one, and as far back as one
@@ -813,9 +823,13 @@ class BatteryMonitor(DeviceMonitor):
 
     @property
     def interval_s(self) -> float:
-        if self._awaiting is not None:
-            return self._rt.poll.verify_interval_s
-        return super().interval_s
+        if self._awaiting is None:
+            return super().interval_s
+        # A battery that has vanished meanwhile is not looked for without end. But it is not
+        # asked less often than usual either: the last reading can be from before the command,
+        # and say that charging is on when it was just switched off.
+        poll = self._rt.poll
+        return poll.verify_interval_s if self.failures < BACKOFF_AFTER else poll.interval_s
 
     @property
     def _may_back_off(self) -> bool:
@@ -824,13 +838,18 @@ class BatteryMonitor(DeviceMonitor):
         return self.reading is not None and self.reading.charge_mos_on
 
     async def _poll(self) -> None:
+        self._limits_missed = None
         if not self.driver.controls_charge:
             pass  # monitor only: no controller, so nothing is ever sent
         elif self.limits is None:
             await self._read_limits()
         elif self._limits_refresh_due():
             await self._refresh_limits()
-        new = await self._read_battery()
+        if self._limits_missed is None:
+            new = await self._read_battery()
+        else:  # it is not there: no second scan of 20 s in the same poll
+            await self._no_answer(self._limits_missed)
+            new, self._new = None, False
         mono, wall = self._rt.mono(), self._rt.wall()
         with self.stages.stage("store"):
             if new is not None:
@@ -1131,6 +1150,7 @@ class BatteryMonitor(DeviceMonitor):
             return
         except DriverError as exc:
             log.warning("%s cold limits not read yet: %s", self.name, exc)
+            self._note_missed(exc)
             self._use_saved_limits()
             return
         except Exception:
@@ -1149,6 +1169,10 @@ class BatteryMonitor(DeviceMonitor):
         self._limits_at = self._rt.mono()
         log.info("%s cold limits: trip %.1f C, recover %.1f C", self.name,
                  limits.trip_c, limits.recover_c)
+
+    def _note_missed(self, exc: DriverError) -> None:
+        if isinstance(exc, DeviceNotFound):
+            self._limits_missed = exc
 
     def _refuse_limits(self, exc: ColdLimitsRefused) -> None:
         """The battery answered, but with limits that cannot be right. The real ones may
@@ -1271,6 +1295,7 @@ class BatteryMonitor(DeviceMonitor):
             self._limits_failed_at = self._rt.mono()
             log.warning("%s cold limits re-read failed, keeping the old ones: %s",
                         self.name, exc)
+            self._note_missed(exc)
             return False
         except Exception:
             self._limits_failed_at = self._rt.mono()

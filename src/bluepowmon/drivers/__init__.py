@@ -35,6 +35,15 @@ def normal_address(address: str) -> str:
     return address.strip().upper().replace("-", ":")
 
 
+# as people write them, and as BlueZ has them in the paths of its objects
+_ADDRESS_IN_TEXT = re.compile(
+    r"(?<![0-9A-F])[0-9A-F]{2}(?:[:_-][0-9A-F]{2}){5}(?![0-9A-F])", re.IGNORECASE)
+
+
+def without_addresses(text: str) -> str:
+    return _ADDRESS_IN_TEXT.sub("(address)", text)
+
+
 def check_ble_address(address: str) -> None:
     """For DeviceConfig.validate of a driver that uses Bluetooth LE. ValueError if
     ``address`` has no known format; the message is logged, so it leaves the value out."""
@@ -49,6 +58,10 @@ class DriverError(Exception):
 
 class DeviceNotFound(DriverError):
     """The device was not heard, so no connection was tried."""
+
+
+class ScanFailed(DriverError):
+    """The scan could not run, so whether the device is there is not known."""
 
 
 class WriteRejected(DriverError):

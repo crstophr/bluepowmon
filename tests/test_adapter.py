@@ -1,6 +1,7 @@
 """The adapter itself: connections left over, and its power. A made-up bus stands in for
 the system's; nothing here has been tried with BlueZ."""
 import asyncio
+import types
 
 import pytest
 
@@ -8,6 +9,9 @@ from bluepowmon import adapter
 from bluepowmon.adapter import BluezAdapter, NoAdapter, system_adapter
 
 ONE, TWO, THREE = (f"AA:BB:CC:DD:EE:0{n}" for n in (1, 2, 3))
+
+
+REAL_OPEN = vars(adapter._SystemBus)["open"]  # conftest.py replaces it in every test
 
 
 def device(address, connected=True):
@@ -165,3 +169,138 @@ async def test_a_release_that_failed_is_remembered_until_it_works():
     bus.fail.add(("/", "managed"))
     await a.release([TWO])
     assert a.release_failed
+
+
+# --- what is sent over the bus --------------------------------------------------------------
+
+class Dbus:
+    """Stands in for the package dbus_fast. ``replies`` by member: a body, an exception, an
+    error reply (name, text), or None for no answer at all."""
+
+    def __init__(self, replies=(), connect=None):
+        self.replies = {"GetManagedObjects": [{}], **dict(replies)}
+        self.connect_error = connect
+        self.sent, self.buses, self.closed = [], [], 0
+        dbus = self
+
+        class Variant:
+            def __init__(self, signature, value):
+                self.signature, self.value = signature, value
+
+        class MessageBus:
+            def __init__(self, **kw):
+                dbus.buses.append(kw)
+
+            async def connect(self):
+                if dbus.connect_error is not None:
+                    raise dbus.connect_error
+                return self
+
+            def disconnect(self):
+                dbus.closed += 1
+
+            async def call(self, message):
+                body = [(v.signature, v.value) if isinstance(v, Variant) else v
+                        for v in message.pop("body")]
+                dbus.sent.append((*message.values(), body))
+                reply = dbus.replies.get(message["member"], [])
+                if reply is None:
+                    await asyncio.Event().wait()
+                if isinstance(reply, tuple):
+                    return types.SimpleNamespace(
+                        message_type="error", error_name=reply[0], body=[reply[1]])
+                return types.SimpleNamespace(message_type="return", error_name=None, body=reply)
+
+        def message(*, destination, path, interface, member, signature, body):
+            return {"destination": destination, "path": path, "interface": interface,
+                    "member": member, "signature": signature, "body": body}
+
+        def unpack(value):
+            if isinstance(value, Variant):
+                return value.value
+            if isinstance(value, dict):
+                return {k: unpack(v) for k, v in value.items()}
+            return [unpack(v) for v in value] if isinstance(value, list) else value
+
+        self.Variant = Variant
+        self.package = types.ModuleType("dbus_fast")
+        self.package.BusType = types.SimpleNamespace(SYSTEM="system", SESSION="session")
+        self.package.MessageType = types.SimpleNamespace(ERROR="error")
+        self.package.Message, self.package.Variant = message, Variant
+        self.package.unpack_variants = unpack
+        self.aio = types.ModuleType("dbus_fast.aio")
+        self.aio.MessageBus = MessageBus
+
+    def objects(self, connected=True):
+        v = self.Variant
+        self.replies["GetManagedObjects"] = [{
+            "/org/bluez/hci0": {"org.bluez.Adapter1": {"Powered": v("b", True)}},
+            path(ONE): {"org.bluez.Device1": {
+                "Address": v("s", ONE), "Connected": v("b", connected)}}}]
+
+
+@pytest.fixture
+def dbus(monkeypatch):
+    made = Dbus()
+    monkeypatch.setitem(adapter.sys.modules, "dbus_fast", made.package)
+    monkeypatch.setitem(adapter.sys.modules, "dbus_fast.aio", made.aio)
+    monkeypatch.setattr(adapter._SystemBus, "open", REAL_OPEN)
+    made.objects()
+    return made
+
+
+async def no_wait(_s):
+    pass
+
+
+MANAGED = ("org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", "", [])
+
+
+def set_power(on):
+    return ("org.bluez", "/org/bluez/hci0", "org.freedesktop.DBus.Properties", "Set", "ssv",
+            ["org.bluez.Adapter1", "Powered", ("b", on)])
+
+
+async def test_what_is_sent_to_release_a_device(dbus):
+    assert await BluezAdapter().release([ONE]) == [ONE]
+    assert dbus.sent == [
+        MANAGED, ("org.bluez", path(ONE), "org.bluez.Device1", "Disconnect", "", [])]
+    assert dbus.buses == [{"bus_type": "system"}] and dbus.closed == 1
+
+
+async def test_a_value_of_false_is_read_as_such(dbus):
+    dbus.objects(connected=False)
+    assert await BluezAdapter().release([ONE]) == []
+    assert dbus.sent == [MANAGED]
+
+
+async def test_what_is_sent_to_switch_the_power(dbus):
+    assert await BluezAdapter(sleep=no_wait).cycle_power() is True
+    assert dbus.sent == [MANAGED, set_power(False), MANAGED, set_power(True)]
+    assert dbus.buses == [{"bus_type": "system"}] * 2 and dbus.closed == 2
+
+
+async def test_an_error_reply_is_a_failure(dbus, caplog):
+    dbus.replies |= {"Disconnect": ("org.bluez.Error.NotConnected", "gone"),
+                     "Set": ("org.bluez.Error.Busy", "")}
+    a = BluezAdapter(sleep=no_wait)
+    assert await a.release([ONE]) == [] and a.release_failed
+    assert "org.bluez.Error.NotConnected: ['gone']" in caplog.text
+    assert await a.cycle_power() is False
+    assert dbus.sent.count(set_power(True)) == adapter.POWER_ON_TRIES
+    assert len(dbus.buses) == dbus.closed
+
+
+async def test_a_call_without_an_answer_ends_and_the_bus_is_closed(dbus, monkeypatch):
+    monkeypatch.setattr(adapter, "LIMIT_S", 0.01)
+    dbus.replies["Disconnect"] = None
+    a = BluezAdapter()
+    async with asyncio.timeout(5):
+        assert await a.release([ONE]) == []
+    assert a.release_failed and dbus.closed == 1
+
+
+async def test_a_bus_that_did_not_connect_is_closed_too(dbus):
+    dbus.connect_error = OSError("refused")
+    assert await BluezAdapter().release([ONE]) == []
+    assert dbus.sent == [] and dbus.closed == 1
