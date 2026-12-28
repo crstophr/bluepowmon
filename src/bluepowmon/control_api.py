@@ -342,8 +342,9 @@ class ControlApi:
         self._written_at: dict[str, float] = {}  # by device: monotonic time of the last write
         # by device: the last read on request, with its monotonic and wall time
         self._live: dict[str, tuple[float, float, dict[int, bytes], Any]] = {}
-        # by device: when its data begins, and the generation of the store that says so
-        self._first_reading: dict[str, tuple[float, int]] = {}
+        # by device: when its data begins, from when on that was looked for, and the
+        # generation of the store that says so
+        self._first_reading: dict[str, tuple[float, float, int]] = {}
         self._history_turn = asyncio.Lock()
         self._history_asked = 0  # queries that run or wait
         self._config_secrets = _config_secrets(service.file_config)
@@ -547,19 +548,21 @@ class ControlApi:
         return out
 
     def _begins(self, m: DeviceMonitor) -> float | None:
-        """Looked up once for each database: later there are only newer readings."""
-        generation = self._store.generation
-        found = self._first_reading.get(m.name)
-        if found is None or found[1] != generation:
-            try:
-                first = self._store.first_reading(m.kind, m.name)
-            except sqlite3.Error:  # the status must be there above all when something is wrong
-                log.debug("first reading of %s not found", m.name, exc_info=True)
-                return None
-            if first is None:
-                return None
-            found = self._first_reading[m.name] = first, generation
-        return found[0]
+        """Not before what history can be asked for: a reading older than that has its time
+        from a wrong clock. Kept, as later there are only newer readings, until the clock
+        proves to have been wrong itself, or there is another database."""
+        since, generation = self._wall() - MAX_HOURS * 3600, self._store.generation
+        first, looked_from, known = self._first_reading.get(m.name, (0.0, 0.0, None))
+        if known == generation and looked_from <= since <= first:
+            return first
+        try:
+            found = self._store.first_reading(m.kind, m.name, since)
+        except sqlite3.Error:  # the status must be there above all when something is wrong
+            log.debug("first reading of %s not found", m.name, exc_info=True)
+            return None
+        if found is not None:
+            self._first_reading[m.name] = found, since, generation
+        return found
 
     async def refresh(self, device: str) -> dict:
         """Poll a device now, then the status. A young reading is good enough, unless

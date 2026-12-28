@@ -103,6 +103,18 @@ def hour_of(ts: float) -> int:
     return int(ts // HOUR_S) * HOUR_S
 
 
+def intact_from(db: sqlite3.Connection, device: str) -> int:
+    """The hour after the last one of which readings have been pruned. What is summarised
+    before it cannot be made again, so it is never replaced or removed. Pruning always
+    leaves its own summary of an hour, so this is known for good, whatever the clock and
+    the oldest reading say."""
+    last = db.execute(
+        "SELECT MAX(h) FROM (SELECT MAX(hour) AS h FROM battery_hourly WHERE device = ? "
+        "UNION ALL SELECT MAX(hour) FROM charger_hourly WHERE device = ?)",
+        (device, device)).fetchone()[0]
+    return 0 if last is None else last + HOUR_S
+
+
 def _columns(db: sqlite3.Connection, table: str) -> list[str]:
     return [col[1] for col in db.execute(f"PRAGMA table_info({table})")]
 
@@ -491,30 +503,24 @@ class Store:
             "SELECT hour FROM hourly_redo WHERE device = ? ORDER BY hour", (device,))]
 
     def intact_from(self, device: str) -> int:
-        """The hour after the last one of which readings have been pruned. What is summarised
-        before it cannot be made again, so it is never replaced or removed. Pruning always
-        leaves its own summary of an hour, so this is known for good, whatever the clock and
-        the oldest reading say."""
-        last = self._db.execute(
-            "SELECT MAX(h) FROM (SELECT MAX(hour) AS h FROM battery_hourly WHERE device = ? "
-            "UNION ALL SELECT MAX(hour) FROM charger_hourly WHERE device = ?)",
-            (device, device)).fetchone()[0]
-        return 0 if last is None else last + HOUR_S
+        return intact_from(self._db, device)
 
     def next_reading(self, table: str, device: str, ts: float) -> float | None:
         """The time of the first one at or after ``ts``."""
         return self._db.execute(f"SELECT MIN(ts) FROM {table} WHERE device = ? AND ts >= ?",
                                 (device, ts)).fetchone()[0]
 
-    def first_reading(self, table: str, device: str) -> float | None:
-        """When the data of a device begins: the time of its oldest reading or summary. Some
-        steps in the indexes for each field."""
-        found = [self._db.execute(f"SELECT MIN(ts) FROM {table} WHERE device = ?", (device,)),
+    def first_reading(self, table: str, device: str, since: float) -> float | None:
+        """When the data of a device begins: the time of its oldest reading or summary, apart
+        from any before ``since``. Some steps in the indexes for each field."""
+        found = [self._db.execute(f"SELECT MIN(ts) FROM {table} WHERE device = ? AND ts >= ?",
+                                  (device, since)),
                  # not all of these need be taken over yet
-                 self._db.execute(f"SELECT MIN(hour) FROM {table}_hourly WHERE device = ?",
-                                  (device,)),
-                 *(self._db.execute("SELECT MIN(hour) FROM hourly WHERE device = ? AND field = ?",
-                                    (device, field)) for field in self.hourly_fields(device))]
+                 self._db.execute(f"SELECT MIN(hour) FROM {table}_hourly WHERE device = ? "
+                                  "AND hour >= ?", (device, since)),
+                 *(self._db.execute("SELECT MIN(hour) FROM hourly WHERE device = ? "
+                                    "AND field = ? AND hour >= ?", (device, field, since))
+                   for field in self.hourly_fields(device))]
         return min((ts for row in found for ts in row.fetchone() if ts is not None), default=None)
 
     def has_old_summaries(self, table: str, device: str, start: int, end: int) -> bool:

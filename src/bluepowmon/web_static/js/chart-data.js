@@ -33,7 +33,9 @@ export function useHistory({ series, range, zoom, status, width }) {
   const [state, setState] = useState({ found: null, loading: false, error: null });
   const again = useRef(() => {});
   const firsts = series.map((s) => status.devices[s.device]?.first_reading).filter(Boolean);
-  const wanted = JSON.stringify([series.map((s) => s.id), range.id, zoom, firsts]);
+  const failing = series.map((s) => s.device)
+    .filter((device) => status.devices[device]?.summaries_failing);
+  const wanted = JSON.stringify([series.map((s) => s.id), range.id, zoom, firsts, failing]);
   useEffect(() => {
     if (!series.length) {
       setState({ found: null, loading: false, error: null });
@@ -49,7 +51,8 @@ export function useHistory({ series, range, zoom, status, width }) {
       setState((s) => ({ ...s, loading: true }));
       let change;
       try {
-        const found = await load({ series, range, zoom, firsts, points: width() }, abort.signal);
+        const found = await load(
+          { series, range, zoom, firsts, failing, points: width() }, abort.signal);
         change = { found, error: null };
         wait = Math.max(RELOAD_MS, found.bucket * 1000);
         failures = 0;
@@ -98,7 +101,7 @@ function ask(device, keys, from, to, points, now, signal) {
  *   marks    [{time, device, tier, message}], oldest first
  *   notes    what to say about the marks and what is missing
  */
-async function load({ series, range, zoom, firsts, points }, signal) {
+async function load({ series, range, zoom, firsts, failing, points }, signal) {
   const devices = grouped(series);
   const present = serviceNow();
   const to = zoom?.to ?? present;
@@ -117,7 +120,9 @@ async function load({ series, range, zoom, firsts, points }, signal) {
   for (const { device, not_summarised: left } of answers) {
     if (left) {
       past.notes.push(`${device}: ${fullTime(seconds(left.from))} to ${
-        fullTime(seconds(left.to))} is still being prepared and not shown yet.`);
+        fullTime(seconds(left.to))} is ${failing.includes(device)
+        ? "not shown: its hourly summaries cannot be made at present"
+        : "still being prepared and not shown yet"}.`);
     }
   }
   return {

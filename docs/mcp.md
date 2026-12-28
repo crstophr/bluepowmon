@@ -107,7 +107,7 @@ You do not need to know these to use the server.
 
 The lowest and highest are those of the readings in both cases. Summaries made by a version that did not keep them of every value lack most values, and some averages are null. `n` is the number of readings, about.
 
-If more than 31 days of the range have no summaries yet, for example in the hours after an update, only the last 31 days of the range are read from the readings. Older data of which only the summaries of `keep_days` are left appears a few minutes after the update. `not_summarised` then says which time is left out (`from`, `to`); otherwise it is null.
+If more than 31 days of the range have no summaries yet, for example in the hours after an update, only the last 31 days of the range are read from the readings. Older data of which only the summaries of `keep_days` are left appears a few minutes after the update. `not_summarised` then says which time is left out (`from`, `to`); otherwise it is null. Readings in that time can still be had by asking for a range of 31 days or less, with `end_hours_ago`. If `summaries_failing` in `get_status` is not null for the device, the summaries cannot be made at present, so waiting alone may not help.
 
 ## Device settings
 

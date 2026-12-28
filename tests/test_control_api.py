@@ -940,10 +940,36 @@ async def test_first_reading_with_summaries_only(tmp_path, left):
         else:  # by pruning, and not taken over yet
             rig.store.add_battery("house", replace(bat(), ts=hour + 60))
             rig.store.prune(hour + 100 * 86400)
-        assert rig.store.first_reading("battery", "house") == hour
+        assert rig.store.first_reading("battery", "house", 0) == hour
         assert rig.api.status()["devices"]["house"]["first_reading"] == "2027-01-14T07:00:00Z"
     finally:
         rig.store.close()
+
+
+def begins(rig):
+    return rig.api.status()["devices"]["house"]["first_reading"]
+
+
+async def test_a_reading_dated_long_ago_is_not_the_first(rig):
+    rig.store.add_battery("house", replace(bat(), ts=60.0), clock_ok=False)
+    rig.store.add_battery("house", replace(bat(), ts=WALL0 - 86400))
+    rig.store.add_hourly("house", [("a", 0, 1, 1, 1, 1)], 3600, "fields")
+    with rig.store._db as db:
+        db.execute("INSERT INTO battery_hourly (device, hour, n) VALUES ('house', 0, 1)")
+    assert begins(rig) == "2027-01-14T08:00:00Z"
+
+
+@pytest.mark.parametrize("off_years", [-30, 30])
+async def test_the_first_reading_is_looked_up_again_when_the_clock_was_wrong(rig, monkeypatch,
+                                                                              off_years):
+    rig.store.add_battery("house", replace(bat(), ts=60.0), clock_ok=False)
+    rig.store.add_battery("house", replace(bat(), ts=WALL0 - 86400))
+    right = rig.api._wall
+    monkeypatch.setattr(rig.api, "_wall", lambda: right() + off_years * 366 * 86400)
+    rig.store.add_battery("house", replace(bat(), ts=rig.api._wall()), clock_ok=False)
+    assert begins(rig) != "2027-01-14T08:00:00Z"
+    monkeypatch.setattr(rig.api, "_wall", right)
+    assert begins(rig) == "2027-01-14T08:00:00Z"
 
 
 async def test_first_reading_is_of_the_present_database(rig, tmp_path):

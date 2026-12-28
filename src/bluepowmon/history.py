@@ -11,11 +11,11 @@ from __future__ import annotations
 import math
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from bluepowmon.drivers import Field, check_fields
 from bluepowmon.rollup import read_only, signature, value_sql
-from bluepowmon.store import HOUR_S, hour_of
+from bluepowmon.store import HOUR_S, hour_of, intact_from
 
 # Of the time that is not summarised yet, at most so much is read, the newest; a year would
 # take a small Pi a minute. Points of less than an hour cover less than this in any case
@@ -36,10 +36,7 @@ def sources(db: sqlite3.Connection, device: str, kind: str, declared: Sequence[F
     """A few steps in the indexes. ``db`` must be in the transaction of the query itself."""
     done_to, fields = db.execute("SELECT done_to, fields FROM hourly_progress WHERE device = ?",
                                  (device,)).fetchone() or (0, None)
-    pruned = db.execute(f"SELECT MAX(hour) FROM {kind}_hourly WHERE device = ?",
-                        (device,)).fetchone()[0]
-    # as Store.intact_from: before this, readings have been removed
-    intact = 0 if pruned is None else pruned + HOUR_S
+    intact = intact_from(db, device)
     # rounded: 500 hours in 500 points can be a little less than an hour each
     if round(bucket_s, 3) >= HOUR_S and fields == signature(declared):
         split, redo_from = done_to, min(intact, done_to)
@@ -65,49 +62,104 @@ def sources(db: sqlite3.Connection, device: str, kind: str, declared: Sequence[F
         min(first for first, _ in left_out), max(to for _, to in left_out)) if left_out else None)
 
 
-def _sql(kind: str, fields: Sequence[Field], declared: Mapping[str, Field]) -> str:
-    """``kind``, ``fields`` and ``declared`` are interpolated: they must have been checked.
-    The key of field i is the parameter k<i>."""
-    raw = detail = hourly = totals = picked = ""
-    redo = ("SELECT hour FROM hourly_redo WHERE device = :device "
-            "AND hour >= :redo_from AND hour < :split")
-    summarised = f"device = :device AND hour < :split AND hour NOT IN ({redo})"
+# What is known of one field in one bucket: how many values and their sum, or for a stepped
+# field the time of the last value and that value; then the lowest and the highest
+_Part = tuple[float | None, float | None, float | None, float | None]
+
+_REDO = ("SELECT hour FROM hourly_redo WHERE device = :device "
+         "AND hour >= :redo_from AND hour < :split")
+_OVERLAPPING = "hour > :start - 3600 AND hour <= :end"
+_SUMMARISED = (f"device = :device AND hour < :split AND {_OVERLAPPING} "
+               f"AND hour NOT IN ({_REDO})")
+
+
+def _bucket(ts: str) -> str:
+    return f"MAX(0, MIN(:last, CAST(({ts} - :start) / :bucket AS INTEGER)))"
+
+
+def _readings_sql(kind: str, fields: Sequence[Field], declared: Mapping[str, Field]) -> str:
+    """Bucket, number of readings, and a _Part for each field. ``kind``, ``fields`` and
+    ``declared`` are interpolated: they must have been checked."""
+    raw = totals = picked = ""
     for i, field in enumerate(fields):
         value = value_sql(field, declared)
         raw += f", {value} AS v{i}"
-        detail += f", 1 AS w{i}, v{i} AS a{i}, v{i} AS lo{i}, v{i} AS hi{i}"
-        for column, name in (("n", "w"), ("avg", "a"), ("min", "lo"), ("max", "hi")):
-            hourly += f", MAX(CASE WHEN field = :k{i} THEN {column} END) AS {name}{i}"
         if field.stepped:
-            # the time of the last value in the bucket; the value is looked up there
-            totals += f", MAX(CASE WHEN a{i} IS NOT NULL THEN ts END) AS x{i}"
-            picked += (f", COALESCE((SELECT avg FROM hourly WHERE field = :k{i} "
-                       f"AND hour = g.x{i} AND {summarised}), "
-                       f"(SELECT {value} FROM {kind} WHERE device = :device AND ts = g.x{i}))")
+            totals += f", MAX(CASE WHEN v{i} IS NOT NULL THEN ts END) AS w{i}"
+            picked += (f", w{i}, (SELECT {value} FROM {kind} "
+                       f"WHERE device = :device AND ts = g.w{i})")
         else:
-            # * 1.0: SQLite divides two integer sums as integers
-            totals += (f", SUM(a{i} * w{i}) * 1.0 / "
-                       f"SUM(CASE WHEN a{i} IS NOT NULL THEN w{i} END) AS x{i}")
-            picked += f", g.x{i}"
-        totals += f", MIN(lo{i}) AS lo{i}, MAX(hi{i}) AS hi{i}"
-        picked += f", g.lo{i}, g.hi{i}"
-    keys = ", ".join(f":k{i}" for i in range(len(fields)))
-    overlapping = "hour > :start - 3600 AND hour <= :end"
+            totals += f", COUNT(v{i}) AS w{i}, SUM(v{i}) AS s{i}"
+            picked += f", w{i}, s{i}"
+        totals += f", MIN(v{i}) AS lo{i}, MAX(v{i}) AS hi{i}"
+        picked += f", lo{i}, hi{i}"
     return (
-        f"SELECT g.b, g.n{picked} FROM ("
-        "SELECT MAX(0, MIN(:last, CAST((ts - :start) / :bucket AS INTEGER))) AS b, "
-        f"SUM(n) AS n{totals} FROM ("
+        f"SELECT b, n{picked} FROM (SELECT {_bucket('ts')} AS b, COUNT(*) AS n{totals} "
         # LIMIT -1 stops SQLite flattening this, which would parse the JSON
-        # once for each of avg, min and max
-        f"SELECT ts, 1 AS n{detail} FROM (SELECT ts{raw} FROM {kind} "
+        # once for each use of a value
+        f"FROM (SELECT ts{raw} FROM {kind} "
         "WHERE device = :device AND ts BETWEEN :raw_from AND :end "
-        f"UNION ALL SELECT ts{raw} FROM ({redo} AND {overlapping}) AS redo CROSS JOIN {kind} "
+        f"UNION ALL SELECT ts{raw} FROM ({_REDO} AND {_OVERLAPPING}) AS redo CROSS JOIN {kind} "
         "WHERE device = :device AND ts >= MAX(redo.hour, :start) AND ts < redo.hour + 3600 "
-        "AND ts <= :end LIMIT -1) "
-        f"UNION ALL SELECT hour, MAX(n){hourly} FROM hourly "
-        f"WHERE {summarised} AND field IN ({keys}) AND {overlapping} GROUP BY hour"
-        ") GROUP BY b) AS g ORDER BY g.b"
+        "AND ts <= :end LIMIT -1) GROUP BY b) AS g"
     )
+
+
+def _summaries_sql(stepped: bool) -> str:
+    """Bucket and _Part of the field :key."""
+    known = "CASE WHEN avg IS NOT NULL THEN {} END"
+    if not stepped:
+        return (f"SELECT {_bucket('hour')} AS b, SUM({known.format('n')}), SUM(avg * n), "
+                f"MIN(min), MAX(max) FROM hourly WHERE field = :key AND {_SUMMARISED} GROUP BY b")
+    return (f"SELECT b, w, (SELECT avg FROM hourly WHERE device = :device AND field = :key "
+            f"AND hour = g.w), lo, hi FROM (SELECT {_bucket('hour')} AS b, "
+            f"MAX({known.format('hour')}) AS w, MIN(min) AS lo, MAX(max) AS hi "
+            f"FROM hourly WHERE field = :key AND {_SUMMARISED} GROUP BY b) AS g")
+
+
+def _counts_sql(count: int) -> str:
+    """Bucket and number of readings: in each hour that of the field with the most values."""
+    keys = ", ".join(f":k{i}" for i in range(count))
+    return (f"SELECT {_bucket('hour')} AS b, SUM(n) FROM (SELECT hour, MAX(n) AS n FROM hourly "
+            f"WHERE field IN ({keys}) AND {_SUMMARISED} GROUP BY hour) GROUP BY b")
+
+
+def _together(stepped: bool, one: _Part, other: _Part) -> _Part:
+    def of(pick: Callable, i: int) -> float | None:
+        return pick((p[i] for p in (one, other) if p[i] is not None), default=None)
+
+    if stepped:
+        last = max(one, other, key=lambda p: -math.inf if p[0] is None else p[0])
+        return last[0], last[1], of(min, 2), of(max, 3)
+    return (one[0] or 0) + (other[0] or 0), (one[1] or 0) + (other[1] or 0), of(min, 2), of(max, 3)
+
+
+def _points(db: sqlite3.Connection, kind: str, fields: Sequence[Field],
+            declared: Mapping[str, Field], params: Mapping[str, Any]) -> list[dict[str, object]]:
+    """The points in order. Several statements, as one that puts
+    many fields side by side costs the square of their number."""
+    counts: dict[int, int] = {}
+    parts: list[dict[int, _Part]] = [{} for _ in fields]
+    for b, n, *values in db.execute(_readings_sql(kind, fields, declared), params):
+        counts[b] = n
+        for i, found in enumerate(parts):
+            found[b] = tuple(values[4 * i:4 * i + 4])
+    keys = {f"k{i}": f.key for i, f in enumerate(fields)}
+    for b, n in db.execute(_counts_sql(len(fields)), {**params, **keys}):
+        counts[b] = counts.get(b, 0) + n
+    for field, found in zip(fields, parts, strict=True):
+        for b, *part in db.execute(_summaries_sql(field.stepped), {**params, "key": field.key}):
+            found[b] = _together(field.stepped, found[b], part) if b in found else tuple(part)
+    points = []
+    for b in sorted(counts):
+        point: dict[str, object] = {"ts": params["start"] + b * params["bucket"], "n": counts[b]}
+        for field, found in zip(fields, parts, strict=True):
+            weight, value, low, high = found.get(b, (None,) * 4)
+            avg = value if field.stepped else value / weight if weight else None
+            if (avg, low, high) != (None, None, None):
+                point[field.key] = {"avg": avg, "min": low, "max": high}
+        points.append(point)
+    return points
 
 
 def _truncated_before(db: sqlite3.Connection, device: str, kind: str, fields: Sequence[Field],
@@ -164,19 +216,11 @@ def query_history(
     with read_only(db_path, stop) as db:
         split, redo_from, raw_from, left_out = sources(
             db, device, kind, all_fields, start, end, bucket_s)
-        rows = db.execute(_sql(kind, wanted, declared), {
+        points = _points(db, kind, wanted, declared, {
             "device": device, "start": start, "end": end, "bucket": bucket_s,
             "last": max_points - 1, "split": split, "redo_from": redo_from,
-            "raw_from": raw_from, **{f"k{i}": f.key for i, f in enumerate(wanted)}}).fetchall()
+            "raw_from": raw_from})
         truncated = _truncated_before(db, device, kind, wanted, start)
-    points = []
-    for row in rows:
-        point: dict[str, object] = {"ts": start + row[0] * bucket_s, "n": row[1]}
-        for i, field in enumerate(wanted):
-            avg, low, high = row[2 + 3 * i:5 + 3 * i]
-            if (avg, low, high) != (None, None, None):
-                point[field.key] = {"avg": avg, "min": low, "max": high}
-        points.append(point)
     return {"device": device, "start": start, "end": end, "bucket_s": bucket_s, "points": points,
             "truncated_before": truncated,
             "not_summarised": left_out and dict(zip(("from", "to"), left_out, strict=True))}

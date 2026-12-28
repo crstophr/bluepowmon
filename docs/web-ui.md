@@ -28,7 +28,9 @@ The page asks for the latest state every 5 seconds while it is visible. "Read no
 
 A chart of about three weeks or more (on a phone: about two) is drawn from the [hourly summaries](../README.md#what-is-recorded), apart from the newest hours; a shorter one from the readings. Before the oldest reading that is left (`keep_days`) there are only summaries, so a short range there has one point an hour. Summaries from before the version that keeps them of every value lack most values, so some lines begin later than others.
 
-After an update from a version without these summaries they are made in the background, which can take hours. Until a time is summarised, a long chart leaves it out, except for its last 31 days, and a note below the chart says from when to when.
+After an update from a version without these summaries they are made in the background, which can take hours. Until a time is summarised, a long chart leaves it out, except for its last 31 days, and a note below the chart says from when to when. If the summaries of a device cannot be made, the note says that instead.
+
+The same happens after any change to the fields that a driver declares: the summaries of all its fields are made again, so until that is done long charts leave out all but their last 31 days, also for fields that did not change.
 
 If a chart cannot be loaded, the page tries again after 1, 2, 4, 8 and then every 15 minutes, or at once with "Try again".
 

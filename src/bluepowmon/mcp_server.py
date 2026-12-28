@@ -116,9 +116,10 @@ def build_server(api: ControlApi) -> MCPServer:
           "ends `end_hours_ago` hours before now. Points of an hour or more are made from hourly "
           "summaries, so a year is as quick as a day. truncated_before, if not null, is where the "
           "data of some of the fields begins; not_summarised, if not null, a time whose data is "
-          "left out because it is still being prepared. Battery current and power: positive = "
-          "charging, negative = discharging. For states and switches avg is the last value of "
-          "the point, not an average; a switch has 0 = off and 1 = on. "
+          "left out because its hourly summaries are not made yet, or cannot be made if get_status "
+          "has summaries_failing for the device. Battery current and power: positive = charging, "
+          "negative = discharging. For states and switches avg is the last value of the point, "
+          "not an average; a switch has 0 = off and 1 = on. "
           "device: a name listed by get_status. fields: leave out for the default set. Battery "
           f"fields: {_described(fields['battery'])}. Charger fields: "
           f"{_described(fields['charger'])}.")
