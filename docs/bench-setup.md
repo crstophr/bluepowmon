@@ -245,7 +245,7 @@ The card holds the database, the config and the backups that are made by default
 
 On a new card:
 
-**Do not start the service before the backup is restored.** Started on an empty database, it can, within minutes, back that up and delete your good backups to make room, and until the restore it controls charging by the config file instead of your saved mode and options.
+**Do not start the service before the backup is restored.** Until then it controls charging by the config file instead of your saved mode and options, and after an hour it puts a backup of the empty database in the folder, which is then the newest one there.
 
 1. Go through sections 2 to 6, with your copy of the config in section 5.
 2. Do only the first part of section 7: copy the unit, then reload. Leave out `enable --now`. Add the drop-in again.
@@ -256,9 +256,11 @@ On a new card:
    sudo systemctl edit bluepowmon
    ```
 
-3. Put your `fstab` line back and mount the backup disk. Check that it is mounted, or later copies go to the card, and that the new user `bluepowmon`, which may have another user number than the old one, can read and write the folder:
+3. Put your `fstab` line back, make the mount point, which a new card does not have, and mount the backup disk. Check that it is mounted, or later copies go to the card, and that the new user `bluepowmon`, which may have another user number than the old one, can read and write the folder:
 
    ```
+   sudo mkdir -p /mnt/usb
+   sudo mount /mnt/usb
    findmnt /mnt/usb
    sudo -u bluepowmon sh -c 'ls -l /mnt/usb && test -w /mnt/usb && echo writable'
    ```
