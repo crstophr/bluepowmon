@@ -81,7 +81,9 @@ def date_of(source: Path) -> str:
 def _restored(now: float, source: Path | None, aside: Path, options: bool) -> dict[str, object]:
     """options: the saved options, such as the mode, are those of the backup."""
     return {"at": now, "backup": source and backup.taken_at(source), "kept": str(aside),
-            "options": options and source is not None}
+            "options": options and source is not None,
+            # "backup" is None too if the name of the source does not tell its time
+            "from_backup": source is not None}
 
 
 def _own_of(saved: dict) -> list[str] | None:

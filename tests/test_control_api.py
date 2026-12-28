@@ -2095,7 +2095,8 @@ async def test_a_database_that_is_being_replaced_is_a_fault_until_an_alert_says_
 
 async def test_a_replaced_database_is_a_fault_for_a_week(rig):
     pass_time(rig, 300)
-    restored = {"at": WALL0 + 60, "backup": WALL0 - 86400, "kept": "x", "options": False}
+    restored = {"at": WALL0 + 60, "backup": WALL0 - 86400, "kept": "x", "options": False,
+                "from_backup": True}
     rig.svc.backup = {"last_good": None, "last_failed": None, "error": None,
                       "restored": restored}
     found = fault(rig, "database_repaired")
@@ -2107,10 +2108,17 @@ async def test_a_replaced_database_is_a_fault_for_a_week(rig):
     restored["options"] = True
     assert fault(rig, "database_repaired")["message"].endswith(
         "may be missing. The saved mode and options were those of that backup")
-    restored |= {"backup": None, "options": False}
+    restored["backup"] = None  # the name of the file did not tell
+    assert fault(rig, "database_repaired")["message"] == (
+        "The database was replaced by a backup of unknown date, so readings may be missing. "
+        "The saved mode and options were those of that backup")
+    restored |= {"from_backup": False, "options": False}
     assert fault(rig, "database_repaired")["message"] == (
         "The database was damaged and there was no good backup, so the history starts again "
         "and earlier readings are missing")
+    del restored["from_backup"]  # by a version that did not save it
+    assert fault(rig, "database_repaired")["message"] == (
+        "The database was replaced, so readings may be missing")
     rig.clock.advance(7 * 86400 - 300)
     assert "database_repaired" in faults(rig)
     rig.clock.advance(120)
@@ -2133,9 +2141,9 @@ async def test_saved_options_that_are_not_in_force_are_a_fault(rig, monkeypatch)
     pass_time(rig, 300)
     expected = {
         "key": "options_unread", "tier": "warning", "since": "2027-01-15T08:00:00Z",
-        "message": "The saved options could not be read when they were needed. The mode and "
-                   "other options in force may not be the saved ones: check them. A restart of the "
-                   "service reads the saved ones again"}
+        "message": "The saved options could not be read, so the mode and other options in "
+                   "force may not be the saved ones. This stays until the service is restarted, "
+                   "which reads them again"}
     assert fault(rig, "options_unread") == expected
     broken[0] = False
     rig.svc.set_option("house", "low_soc", 31)

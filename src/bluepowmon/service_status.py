@@ -178,12 +178,16 @@ def service_status(
             return None
         options = (". The saved mode and options were those of that backup"
                    if restored["saved_options"] else "")
-        return _fault(
-            "database_repaired", Tier.WARNING,
-            "The database was damaged and there was no good backup, so the history starts again "
-            "and earlier readings are missing" if source is None else
-            f"The database was replaced by the backup of {source[:10]} {source[11:16]} UTC, so "
-            f"readings since then may be missing{options}", restored["at"])
+        if source is not None:
+            text = (f"The database was replaced by the backup of {source[:10]} {source[11:16]} "
+                    "UTC, so readings since then may be missing")
+        elif restored["from_backup"] is False:
+            text = ("The database was damaged and there was no good backup, so the history "
+                    "starts again and earlier readings are missing")
+        else:  # None: not known
+            by = " by a backup of unknown date" if restored["from_backup"] else ""
+            text = f"The database was replaced{by}, so readings may be missing"
+        return _fault("database_repaired", Tier.WARNING, text + options, restored["at"])
 
     def options_unread() -> dict[str, Any] | None:
         unread = service.options_unread_s
@@ -191,9 +195,9 @@ def service_status(
             return None
         return _fault(
             "options_unread", Tier.WARNING,
-            "The saved options could not be read when they were needed. The mode and other "
-            "options in force may not be the saved ones: check them. A restart of the service "
-            "reads the saved ones again", ago(unread))
+            "The saved options could not be read, so the mode and other options in force may "
+            "not be the saved ones. This stays until the service is restarted, which reads "
+            "them again", ago(unread))
 
     out: dict[str, Any] = {
         "delivery": parts.get("delivery", delivery, None),

@@ -529,6 +529,7 @@ class ControlApi:
         return {"last_good": _iso(found["last_good"]), "last_failed": _iso(found["last_failed"]),
                 "error": found["error"], "restored": restored and {
                     "at": _iso(restored["at"]), "backup": _iso(restored["backup"]),
+                    "from_backup": restored.get("from_backup"),  # an older version did not save it
                     "kept": restored["kept"], "saved_options": restored["options"]}}
 
     def _bluetooth_status(self) -> dict[str, Any] | None:

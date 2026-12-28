@@ -1537,6 +1537,27 @@ async def test_without_a_backup_it_starts_again(broken):
     assert str(kept(s)[0]) in event["message"]
     assert s.store.latest_battery("battery") is None
     assert json.loads(s.saved("options")) == {"battery": {"mode": "storage"}}
+    assert s.svc.backup["restored"]["from_backup"] is False
+
+
+@pytest.mark.parametrize("name, text", [
+    ("bluepowmon.db.before-restore-1800000000", "a backup of unknown date"),
+    (backup.file_name(WALL0), "the backup of 2027-01-15 08:00 UTC")])
+async def test_a_file_restored_by_hand_is_no_empty_database(tmp_path, name, text):
+    s = Backups(tmp_path)
+    store = Store(s.prepared)
+    keeper_module.fill_restored(store, tmp_path / name, tmp_path / "aside", WALL0, ())
+    store.close()
+    await s.start()
+    try:
+        status = ControlApi(s.svc, s.store, s.path, wall=s.clock.wall,
+                            mono=s.clock.mono).status()
+    finally:
+        s.store.close()
+    [found] = [f for f in status["service"]["faults"] if f["key"] == "database_repaired"]
+    assert f"replaced by {text}, so readings" in found["message"]
+    assert "no good backup" not in found["message"]
+    assert status["backup"]["restored"]["from_backup"] is True
 
 
 async def test_a_damaged_backup_is_skipped(broken):

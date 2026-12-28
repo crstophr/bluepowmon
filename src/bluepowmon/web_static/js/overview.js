@@ -29,7 +29,7 @@ export function devicesNow(state) {
 export function Overview(state) {
   const { devices, batteries, others } = devicesNow(state);
   return html`
-    <${Alerts} devices=${devices} faults=${state.status.service?.faults} />
+    <${Alerts} devices=${devices} faults=${state.status.service?.faults ?? []} />
     <div class="cards">
       ${batteries.map((b) => html`
         <${Battery} key=${b.name} device=${b} chargers=${b.chargers} time=${state.askedAt}
