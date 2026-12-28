@@ -7,7 +7,9 @@ db_path = "/var/lib/bluepowmon/bluepowmon.db"
 # remain (average, lowest, highest). They are kept in any case and for good: about 20 MB a
 # year for each device. Long charts are made from them, so they are quick with any value here.
 # At least the last keep_days days that have readings stay, whatever the clock says.
-# 0 keeps everything (about 1 GB a year at one poll a minute).
+# 0 keeps everything. At one poll a minute a year took 0.84 GB for one battery and a charger,
+# and 1.63 GB for two batteries and a charger. With so much, look at [backup] too: each copy
+# is as large as the database. Charts go back 10 years at most.
 # After a lower value the readings go a day at a time, one every 5 minutes. The file does not
 # get smaller, but the space is used again.
 keep_days = 90
@@ -59,7 +61,9 @@ calibration_days = 120
 # again 3 days later (or calibration_days, if that is less). Time in which it is too cold to
 # charge does not count. 0 = no limit.
 calibration_max_hours = 48
-# Allow shore power to charge in storage mode.
+# Whether there is shore power in storage mode. false does not stop it from charging the
+# battery: at low_soc charging is switched on as always. It only means that no calibration
+# charge is made, and that the alert no_charge_current is just for information.
 shore_power_in_storage = true
 # The discharge guard: while charging is switched off, the current of a load heats the
 # battery's charge switch. So a load this large switches charging on (never while it is too
@@ -228,9 +232,12 @@ allowed_hosts = ""
 # path can keep the whole service from starting, and with it the control of charging.
 # If the path exists but the stick is not mounted, the copies go to the card.
 dir = ""
-# Days between two copies, 0 to 365. 0 = no copies. Each is as large as the database (about
-# 1 GB for every year with keep_days = 0), and this is also what the card has to write
-# each time. A copy is only made with 1.2 times that and another 200 MB free.
+# Days between two copies, 0 to 365. 0 = no copies. Each is as large as the database (for
+# every year with keep_days = 0 that is 0.84 GB with one battery and a charger, 1.63 GB with
+# two batteries and a charger), and this is also what the card has to write each time. A copy
+# is only made with 1.2 times that and another 200 MB free. So with keep = 2 the database and
+# its copies need about 4 times the size of the database. With a long keep_days, put the
+# copies on another disk (dir), or make them less often.
 every_days = 7
 # How many copies of this database to keep, 1 to 50. Older ones are removed after the next
 # good one; copies of another database in the directory stay.

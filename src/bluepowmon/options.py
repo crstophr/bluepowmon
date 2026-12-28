@@ -51,7 +51,7 @@ _CONTROL_SETTINGS = (
     Setting(key="calibration_max_hours",
             title="Longest time for a calibration charge (0 = no limit)",
             kind="number", unit="h", lo=0, step=1),
-    Setting(key="shore_power_in_storage", title="Shore power available in storage mode",
+    Setting(key="shore_power_in_storage", title="Shore power expected in storage mode",
             kind="switch"),
 )
 _SERVICE_SETTINGS = (
