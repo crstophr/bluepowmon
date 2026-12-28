@@ -62,7 +62,7 @@ from bluepowmon.radio import Radio
 from bluepowmon.recovery import PAUSE_MAX_S, STATE_KEY, Restarter
 from bluepowmon.safety import DONE_KEY, OPTIONS_KEY, Kept, Sidecar
 from bluepowmon.service_alerts import ServiceAlerts
-from bluepowmon.settings import Value
+from bluepowmon.settings import Setting, Value
 from bluepowmon.store import Store
 
 log = logging.getLogger(__name__)
@@ -176,6 +176,7 @@ class Service:
         # likewise: devices whose hourly summaries cannot be made, with "since" and "error"
         self.summaries_failing: dict[str, dict[str, Any]] = {}
         self._changed = set(changed)  # options changed while it is away
+        self._changed_here: set[tuple[str, str]] = set()  # of those, the ones of this run
         # --- see keep_safe
         self._sidecar: Sidecar | None = None  # None: there is no place for one
         self._kept_there = False  # there is a file, which the database must end
@@ -186,6 +187,9 @@ class Service:
         # it is of no use any more, but could not be removed
         self._kept_stuck = False
         self._kept_batteries: tuple[str, ...] = ()  # those of an earlier run, see Kept
+        # what that left, while this run has not had the database; see Kept.base
+        self._carried: Kept | None = None
+        self._kept_unread = False  # see kept_options_unread
         self.mode_unsure: set[str] = set()  # see kept_options_unread
         self._taking_over = False  # see database_returned
         self._file = cfg  # as in the config file; options are always applied to this
@@ -294,12 +298,40 @@ class Service:
     def options_unread_s(self) -> float | None:
         """For how long the options in force may not be the saved ones, because those could
         not be read, or None. A change saves them with it, but they are only in force after
-        the next start. Without a database it is None too: that is told by itself."""
-        waiting = any(self._unused_options.get(t) for t in (SERVICE, *self.devices))
+        the next start, or when each has been set. Without a database it is None too: that is
+        told by itself."""
         if (self.database_error is not None or self._options_unread_at is None
-                or not (self._options_unread or waiting)):
+                or not (self._options_unread or self.waiting_options())):
             return None
         return self._mono() - self._options_unread_at
+
+    def waiting_options(self) -> list[tuple[str, str]]:
+        """(target, key) of the options that are saved but not in force, although there is
+        such an option; as far as that has been read, see _options_unread."""
+        found = []
+        for target in (SERVICE, *self.devices):
+            saved = self._unused_options.get(target)
+            if isinstance(saved, dict) and saved:
+                found += [(target, s.key) for s in self._settings(target) if s.key in saved]
+        return found
+
+    def may_confirm(self, target: str, key: str) -> bool:
+        """Whether the saved value of an option may be another one than that in force. Then
+        setting the present value says that it is right, and so does removing an override
+        that is not in force."""
+        return (self.saved_options_due or self._options_unread
+                or (target, key) in self.waiting_options()
+                or (key == "mode" and target in self.mode_unsure))
+
+    def mode_may_differ(self, name: str) -> bool:
+        """For a battery with a mode: whether the one in force is perhaps not the last set."""
+        return _controllable(self.devices[name].driver) and self.may_confirm(name, "mode")
+
+    def _settings(self, target: str) -> tuple[Setting, ...]:
+        if target == SERVICE:
+            return service_settings()
+        monitor = self.devices[target]
+        return device_settings(monitor.device, _controllable(monitor.driver))
 
     def _post_options_unread(self) -> None:
         self.post(AlertEvent(
@@ -381,13 +413,12 @@ class Service:
         error, which is passed on, leave everything as it was, as check_only does."""
         monitor = self.devices.get(target)
         if target == SERVICE:
-            settings, options = service_settings(), dict(self._options)
+            options = dict(self._options)
         elif monitor is not None:
-            settings = device_settings(monitor.device, _controllable(monitor.driver))
             options = dict(monitor.options)
         else:
             raise ValueError(f"no enabled device is called {target!r}")
-        setting = next((s for s in settings if s.key == key), None)
+        setting = next((s for s in self._settings(target) if s.key == key), None)
         if setting is None:
             raise ValueError(f"unknown option: {key}")
         options.pop(key, None)
@@ -407,6 +438,7 @@ class Service:
         # nothing below can fail
         if self.database_error is not None:
             self._changed.add((target, key))
+            self._changed_here.add((target, key))
         self._use(target, options, cfg)
         self.keep_safe()
         if key == "mode" and target in self.mode_unsure:
@@ -538,7 +570,8 @@ class Service:
             if self._options_unread:
                 self._post_options_unread()
         else:
-            self._changed.clear()
+            self._forget_changes()
+        self._carried = None
         for m in self.devices.values():
             m.state_lost()
         for b in self.batteries:
@@ -548,6 +581,25 @@ class Service:
         self._report_cut_off()  # no operation runs, so these are from an earlier run
         self.alerts.set(DATABASE_KEY, Tier.URGENT, "database unavailable", None)
 
+    def carried_is_outdated(self, done: str | None) -> None:
+        """Call it before database_returned. done: the id of the last file whose options the
+        database has taken over. If this run began with that one, which could not be removed,
+        or with one based on it, its options are older than those in the database. Of those in
+        force only what was changed after that counts then."""
+        kept = self._carried
+        if kept is None or done is None or done not in (kept.id, kept.base):
+            return
+        log.warning("the options that this run began with are older than those in the database, "
+                    "which apply again")
+        self.saved_options_due = True
+        self._changed = set(self._changed_here)
+        if done != kept.id:
+            self._changed |= kept.changed_since
+
+    def _forget_changes(self) -> None:
+        self._changed.clear()
+        self._changed_here.clear()
+
     # --- for the next start, while there is no database to write into: see safety.py
 
     def keep_in(self, sidecar: Sidecar, carried: Kept | None = None) -> None:
@@ -556,6 +608,7 @@ class Service:
         self._sidecar = sidecar
         if carried is not None:
             self._kept_there, self._kept_id = True, carried.id
+            self._carried = carried
             self._kept_batteries = carried.batteries
         else:  # the start has taken it over
             self._kept_stuck = sidecar.exists
@@ -568,15 +621,12 @@ class Service:
         the present options: it is written when that begins and when an option changes, at once
         and only once. ``again``: at each round of the Keeper, and when the database is back.
         Only then the file is removed, if the database has it all and takes a write, and what
-        has failed before is tried again. Never raises."""
+        has failed before is tried again. It is also removed if it has old options and cannot
+        be written: the next start would take them for the latest. Never raises."""
         if self._sidecar is None or self._taking_over:
             return
         if self._database_has_all() and (not self._kept_there or (again and self._end_kept())):
-            if again and self._kept_stuck:
-                self._kept_stuck = not self._sidecar.remove()
-            self._show_stuck()
-            self._kept_tried = None
-            self._kept_works()
+            self._kept_ended(remove=again)
             return
         facts = self._facts()
         if facts == self._kept_tried and not (again and self._kept_failed):
@@ -585,13 +635,20 @@ class Service:
         try:
             self._kept_id = self._sidecar.write(facts)
         except Exception as exc:
+            # what is there is the old one, or the new one that may not be on the disk
+            found = self._sidecar.read()
+            self._kept_there = found is not None
+            if found is not None:
+                self._kept_stuck, self._kept_id = False, found.id or self._kept_id
+            if self._database_has_all() and (found is None or self._end_kept()):
+                log.warning("the file beside the database could not be written; it is not needed "
+                            "any more: %r", exc)
+                self._kept_ended(remove=True)
+                return
+            self._show_stuck()
             if not self._kept_failed:
                 log.error("the options could not be kept beside the database either: %r", exc)
             self._kept_failed = True
-            # what is there is the old one, or the new one that may not be on the disk
-            if (found := self._sidecar.read()) is not None:
-                self._kept_there, self._kept_stuck, self._kept_id = True, False, found.id
-                self._show_stuck()
             also = "" if found is not None else (
                 ". It would also forget that a cell was cold, if the database can be used then")
             self.alerts.set(
@@ -603,14 +660,23 @@ class Service:
             self._show_stuck()
             self._kept_works()
 
+    def _kept_ended(self, remove: bool) -> None:
+        """There is no file, or the database has ended it."""
+        assert self._sidecar is not None
+        if remove and self._kept_stuck:
+            self._kept_stuck = not self._sidecar.remove()
+        self._show_stuck()
+        self._kept_tried = None
+        self._kept_works()
+
     def _show_stuck(self) -> None:
         assert self._sidecar is not None
         self.alerts.set(
             STUCK_KEY, Tier.WARNING, "file not removed", None if not self._kept_stuck else (
                 f"{self._sidecar.path} is not needed any more, but cannot be "
                 "removed. As long as it is there, each start waits until the batteries are seen "
-                "warm, and one that cannot open the database may use the old mode in it. It is "
-                "tried again every 10 minutes; otherwise delete it yourself"))
+                "warm, and one that cannot open the database may use the old mode in it until it "
+                "can. It is tried again every 10 minutes; otherwise delete it yourself"))
 
     def _database_has_all(self) -> bool:
         return not (self.database_error is not None or self._store.in_memory
@@ -620,12 +686,23 @@ class Service:
     def _facts(self) -> Kept:
         batteries = tuple(sorted({*self._kept_batteries, *(
             state_key(b.name, "battery", "cold_seen") for b in self.batteries)}))
+        facts = Kept(batteries=batteries)
+        if (kept := self._carried) is not None and kept.id is not None:
+            mine = self._changes(self._changed_here)
+            facts = replace(facts, base=kept.id, since=mine) if kept.base is None else (
+                replace(facts, base=kept.base, since={
+                    t: {**kept.since.get(t, {}), **mine.get(t, {})}
+                    for t in {**kept.since, **mine}}))
         if not self.saved_options_due and not self._options_unread:
-            return Kept(self._with_unused(self._unused_options), batteries=batteries)
+            return replace(facts, options=self._with_unused(self._unused_options))
+        return replace(facts, changes=self._changes(self._changed))
+
+    def _changes(self, changed: Collection[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+        """The present values of these options, by target; None for one without an override."""
         present, changes = self.option_overrides(), {}
-        for target, key in sorted(self._changed):
+        for target, key in sorted(changed):
             changes.setdefault(target, {})[key] = present.get(target, {}).get(key)
-        return Kept(None, changes, batteries)
+        return changes
 
     def _end_kept(self) -> bool:
         """Only when the database has all. This write is synced, and with it all before it;
@@ -650,17 +727,22 @@ class Service:
 
     def kept_options_unread(self) -> None:
         """An earlier run left such a file, and it could not be read. The warning stays until
-        the mode of each battery is set, also to the one in force, or this run ends."""
+        the mode of each battery is set, also to the one in force, or this run ends. Without a
+        battery that has a mode only the latter ends it."""
+        self._kept_unread = True
         self.mode_unsure = {b.name for b in self.batteries if _controllable(b.driver)}
         self._show_unsure()
 
     def _show_unsure(self) -> None:
-        self.alerts.set(
-            KEPT_UNREAD_KEY, Tier.WARNING, "latest options not read",
-            None if not self.mode_unsure else
-            "The file with the options changed while the database could not be used cannot be "
-            "read. Such a change, also of the mode, is lost: check the options, and set the "
-            f"mode, also if it is right, of: {', '.join(sorted(self.mode_unsure))}")
+        text = None
+        modes = any(_controllable(b.driver) for b in self.batteries)
+        if self._kept_unread and (self.mode_unsure or not modes):
+            text = ("The file with the options changed while the database could not be used cannot "
+                    "be read. Such a change")
+            text += (", also of the mode, is lost: check the options, and set the mode, also if "
+                     f"it is right, of: {', '.join(sorted(self.mode_unsure))}" if modes else
+                     " is lost: check the options. This stays until the service is restarted")
+        self.alerts.set(KEPT_UNREAD_KEY, Tier.WARNING, "latest options not read", text)
 
     def retry_saved_options(self) -> None:
         """If the database is back but the saved options could not be read then."""
@@ -687,20 +769,19 @@ class Service:
     def _apply_saved_options(self, saved: dict[str, Any]) -> None:
         for target in (SERVICE, *self.devices):
             found = saved.pop(target, None)
-            if not isinstance(found, dict):
-                continue
             present = self._options if target == SERVICE else self.devices[target].options
-            # those in force first: valid_overrides drops the later of two that contradict
-            # each other
-            found = {**present, **{k: v for k, v in found.items()
-                                   if (target, k) not in self._changed}}
+            # those changed first: valid_overrides drops the later of two that contradict
+            # each other. Others can only be from an old file, see carried_is_outdated
+            found = {**{k: v for k, v in present.items() if (target, k) in self._changed},
+                     **{k: v for k, v in (found if isinstance(found, dict) else {}).items()
+                        if (target, k) not in self._changed}}
             options = (valid_overrides(self._file, found) if target == SERVICE else
                        self._usable(self._file_device(target), self.devices[target].driver, found))
             if options != present:
                 self._use(target, options, self._config_with(target, options))
                 log.info("%s: saved options in force again: %s", target, options)
         self._unused_options = saved
-        self._changed.clear()
+        self._forget_changes()
 
     # --- for the control API -------------------------------------------------------
 

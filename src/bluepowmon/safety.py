@@ -40,12 +40,16 @@ class Kept:
     those it changed, with None for one that was removed. id: that of the file; None if it
     could not be read, and then there are no options. batteries: the keys of the cold state
     of those that the run looked after. The next start may not have them in its config, and
-    the database may not know them."""
+    the database may not know them. base: the id of the file that was there when the run began
+    without its database; that knows if it had taken over its options. Then only those in
+    ``since`` are new: the changes made after it, as in ``changes``."""
 
     options: Mapping[str, Any] | None = None
     changes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     batteries: tuple[str, ...] = ()
     id: str | None = field(default=None, compare=False)
+    base: str | None = None
+    since: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     def rows(self, saved: Mapping[str, str]) -> dict[str, str]:
         """What to write into a database that has the states ``saved``. Nothing about the cold
@@ -53,13 +57,16 @@ class Kept:
         if self.id is None:
             return {}
         rows = {DONE_KEY: self.id}
-        if saved.get(DONE_KEY) == self.id:
+        done = saved.get(DONE_KEY)
+        if done == self.id:
             return rows
-        if self.options is not None:
+        outdated = self.base is not None and done == self.base
+        changes = self.since if outdated else self.changes
+        if self.options is not None and not outdated:
             rows[OPTIONS_KEY] = json.dumps(self.options)
-        elif self.changes:
+        elif changes:
             options = _table(saved.get(OPTIONS_KEY))
-            for target, changed in self.changes.items():
+            for target, changed in changes.items():
                 own = options.get(target)
                 own = {**(own if isinstance(own, dict) else {}), **changed}
                 options[target] = {k: v for k, v in own.items() if v is not None}
@@ -68,7 +75,23 @@ class Kept:
 
     @property
     def changed(self) -> set[tuple[str, str]]:
-        return {(target, key) for target, own in self.changes.items() for key in own}
+        return _keys(self.changes)
+
+    @property
+    def changed_since(self) -> set[tuple[str, str]]:
+        return _keys(self.since)
+
+
+def _keys(changes: Mapping[str, Mapping[str, Any]]) -> set[tuple[str, str]]:
+    return {(target, key) for target, own in changes.items() for key in own}
+
+
+def _is_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]+", value) is not None
+
+
+def _is_changes(value: object) -> bool:
+    return isinstance(value, dict) and all(isinstance(own, dict) for own in value.values())
 
 
 def _table(text: str | None) -> dict[str, Any]:
@@ -85,16 +108,17 @@ def _parse(data: bytes) -> Kept:
     if not isinstance(found, dict):
         raise ValueError("not a table")
     id_, options, changes = (found.get(k) for k in ("id", "options", "changes"))
-    if not isinstance(id_, str) or not re.fullmatch("[0-9a-f]+", id_):
+    if not _is_id(id_):
         raise ValueError("no valid id")
     batteries = found.get("batteries", [])
     if not isinstance(batteries, list) or not all(
             isinstance(key, str) and key.isprintable() for key in batteries):
         raise ValueError("no valid batteries")
-    if not (options is None or isinstance(options, dict)) or not isinstance(changes, dict) or (
-            not all(isinstance(own, dict) for own in changes.values())):
+    base, since = found.get("base"), found.get("since", {})
+    if not (options is None or isinstance(options, dict)) or not _is_changes(changes) or (
+            not _is_changes(since)) or not (base is None or _is_id(base)):
         raise ValueError("no valid options")
-    return Kept(options, changes, tuple(batteries), id_)
+    return Kept(options, changes, tuple(batteries), id_, base, since)
 
 
 class Sidecar:
@@ -122,7 +146,9 @@ class Sidecar:
         id_ = uuid.uuid4().hex
         data = json.dumps({
             "id": id_, "options": facts.options, "changes": facts.changes,
-            "batteries": facts.batteries}).encode()
+            "batteries": facts.batteries,
+            **({} if facts.base is None else {"base": facts.base, "since": facts.since}),
+        }).encode()
         partial = Path(f"{self.path}.partial")
         try:
             with open(partial, "wb") as f:

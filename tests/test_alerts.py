@@ -1245,12 +1245,10 @@ def test_an_urgent_return_soon_after_a_message_is_told_when_the_next_one_is_due(
     assert kinds(run(eng, [5999, 6000], **URGENT_LOW), "soc_urgent") == ["repeat"]
 
 
-@pytest.mark.parametrize("first", [[], [URGENT_LOW]], ids=["away", "still there"])
-def test_an_urgent_alert_that_returns_after_a_restart_is_sent_at_once(first):
+def test_an_urgent_alert_that_returns_after_a_restart_is_sent_at_once():
     snap = json.loads(json.dumps(recurring(URGENT_LOW, LOW).snapshot()))
     eng = engine(saved=snap, soc_low_hold_s=0, soc_urgent_hold_s=0)
-    for n, state in enumerate([*first, LOW]):
-        assert kinds(run(eng, [n * 60], **state), "soc_urgent") == []
+    assert kinds(run(eng, [0], **LOW), "soc_urgent") == []
     [ev] = run(eng, [600], **URGENT_LOW)
     assert (ev.key, ev.kind, ev.tier, ev.message) == (
         "soc_urgent", "returned", Tier.URGENT, BACK)
@@ -1259,8 +1257,32 @@ def test_an_urgent_alert_that_returns_after_a_restart_is_sent_at_once(first):
     assert run(eng, [720], **URGENT_LOW) == []
 
 
-def test_an_urgent_recurring_alert_still_present_after_a_restart_waits_for_its_repeat():
-    eng = engine(saved=recurring(URGENT_LOW, LOW).snapshot(), soc_urgent_hold_s=0)
+@pytest.mark.parametrize("silent", [[], [0, 60]], ids=["at once", "later"])
+def test_an_urgent_recurring_alert_present_at_the_first_reading_after_a_restart_is_sent(silent):
+    """The battery feeds the Pi, so what it reports may be why there was a restart."""
+    eng = engine(saved=recurring(URGENT_LOW, LOW).snapshot(), soc_low_hold_s=0,
+                 soc_urgent_hold_s=0)
+    assert kinds(run(eng, silent, battery=None), "soc_urgent") == []
+    [ev] = [e for e in run(eng, [120], **URGENT_LOW) if e.key == "soc_urgent"]
+    # not as a repeat, which is dropped if it cannot be sent soon
+    assert (ev.kind, ev.message) == (
+        "returned", "Still active: State of charge 14% (limit 15%)" + AGAIN)
+    # then as always: at most once per repeat time, also when it goes and comes back
+    assert kinds(run(eng, [180], **LOW), "soc_urgent") == []
+    assert kinds(run(eng, [240, 1919], **URGENT_LOW), "soc_urgent") == []
+    assert kinds(run(eng, [1920], **URGENT_LOW), "soc_urgent") == ["returned"]
+    assert kinds(run(eng, [3719, 3720], **URGENT_LOW), "soc_urgent") == ["repeat"]
+
+
+def test_a_recurring_warning_present_after_a_restart_is_not_sent_again():
+    eng = engine(saved=recurring().snapshot(), soc_low_hold_s=0)
+    assert run(eng, [0, 60, HOUR], **LOW) == []
+
+
+def test_an_urgent_alert_that_does_not_recur_waits_for_its_repeat_after_a_restart():
+    old = engine(soc_urgent_hold_s=0)
+    run(old, [0], **URGENT_LOW)
+    eng = engine(saved=old.snapshot(), soc_urgent_hold_s=0)
     assert kinds(run(eng, [0, 1799], **URGENT_LOW), "soc_urgent") == []
     assert kinds(run(eng, [1800], **URGENT_LOW), "soc_urgent") == ["repeat"]
 

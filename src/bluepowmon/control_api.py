@@ -573,7 +573,7 @@ class ControlApi:
             if decision is not None:
                 decision = {**asdict(decision), "command": decision.command.name.lower(),
                             "reason": _reason(decision, m)}
-            out |= {"mode": state["mode"], "mode_unsure": m.name in self._service.mode_unsure,
+            out |= {"mode": state["mode"], "mode_unsure": self._service.mode_may_differ(m.name),
                     "charging": state["charging"], "decision": decision,
                     "cold_limits": None if limits is None else asdict(limits),
                     "limits_fresh": state["limits_fresh"]}
@@ -838,14 +838,12 @@ class ControlApi:
         option = self._option(target, key)
         setting, old = option["setting"], option["value"]
         if value is None:
-            if option["source"] != "override":
+            if option["source"] != "override" and not self._service.may_confirm(target, key):
                 raise ApiError(f"{key}: there is no override to remove")
             new = option["file"]
         else:
             value = new = setting.parse(value)
-            # setting the present mode says that it is right, see Service.mode_unsure
-            unsure = key == "mode" and target in self._service.mode_unsure
-            if same(old, new) and not unsure:
+            if same(old, new) and not self._service.may_confirm(target, key):
                 raise ApiError(f"{key} is already {setting.show(old)}")
         self._service.set_option(target, key, value, check_only=True)
         return self._keep(_Proposal(target, setting, value, old, new, True, self._expiry()),

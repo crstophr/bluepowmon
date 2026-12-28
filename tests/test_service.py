@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import gc
 import itertools
 import json
@@ -1925,7 +1926,7 @@ async def test_the_heartbeat_looks_at_the_clock_too(clock, store):
 class SpyStore:
     """Wraps a Store: records write calls; raises from writes while broken."""
 
-    WRITES = {"add_battery", "add_charger", "prune", "set_state",
+    WRITES = {"add_battery", "add_charger", "prune", "set_state", "set_cold_state",
               "outbox_add", "outbox_done", "outbox_replace", "outbox_done_many"}
 
     def __init__(self, inner):
@@ -2435,7 +2436,8 @@ async def test_state_written_only_on_change(clock, store):
     rig = Rig(clock, spy, config(), FakeBattery([bat(55)]))
     await rig.polls(5)
     keys = [c[1] for c in spy.calls if c[0] == "set_state"]
-    assert keys.count("controller") == 1
+    # with the limits, in one transaction
+    assert spy.calls.count(("set_cold_state", None)) == 1 and "controller" not in keys
     assert keys.count("alerts") == 1
 
 
@@ -2881,14 +2883,7 @@ async def test_saved_nonsense_is_ignored(clock, store, text):
 async def test_limits_are_saved_on_a_change_only(clock, store):
     b = FakeBattery([bat(55)])
     rig = Rig(clock, store, config(), b)
-    written, set_state = [], store.set_state
-
-    def recording(key, *a, **kw):
-        if key == "limits":
-            written.append(key)
-        set_state(key, *a, **kw)
-
-    store.set_state = recording
+    written = state_writes(store, "limits")
     await rig.polls(5)
     assert len(written) == 1
     clock.advance(monitor.LIMITS_REFRESH_S)
@@ -2903,17 +2898,15 @@ async def test_limits_are_saved_on_a_change_only(clock, store):
 async def test_limits_that_cannot_be_saved_do_not_stop_control(clock, store):
     b = FakeBattery([bat(61)])
     rig = Rig(clock, store, config(), b)
-    set_state = store.set_state
+    both = store.set_cold_state
 
-    def broken(key, *a, **kw):
-        if key == "limits":
-            raise sqlite3.OperationalError("disk I/O error")
-        set_state(key, *a, **kw)
+    def broken(*rows):
+        raise sqlite3.OperationalError("disk I/O error")
 
-    store.set_state = broken
+    store.set_cold_state = broken
     await rig.polls(1)
     assert b.writes == [False]
-    store.set_state = set_state
+    store.set_cold_state = both
     clock.advance(60)
     await rig.svc.poll_once()
     assert store.get_state("limits") is not None  # tried again
@@ -3396,14 +3389,18 @@ async def test_a_driver_that_no_longer_controls_charging_has_no_refused_limits(c
 
 def state_writes(store, key):
     """The keyword arguments of each write of this state from now on."""
-    written, set_state = [], store.set_state
+    written, set_state, both = [], store.set_state, store.set_cold_state
 
     def recording(k, *a, **kw):
         if k == key:
             written.append(kw)
         set_state(k, *a, **kw)
 
-    store.set_state = recording
+    def recording_both(*rows):
+        written.extend({"durable": True} for k, _ in rows if k == key)
+        both(*rows)
+
+    store.set_state, store.set_cold_state = recording, recording_both
     return written
 
 
@@ -3481,23 +3478,28 @@ async def test_a_cold_cell_is_handed_to_the_controller_and_saved_by_it(clock, st
     assert b.writes == [True]
 
 
-@pytest.mark.parametrize("key", ["controller", "limits"])
+@pytest.mark.parametrize("known", [False, True])
 async def test_a_cold_cell_is_kept_until_the_controller_and_limits_are_saved(
-        clock, store, key):
+        clock, store, known):
+    if known:  # then only the controller is written
+        await limits_saved(clock, store)
     await cold_and_refused(clock, store)
-    set_state = store.set_state
+    set_state, both = store.set_state, store.set_cold_state
 
     def broken(k, *a, **kw):
-        if k == key:
+        if k == "controller":
             raise sqlite3.OperationalError("disk I/O error")
         set_state(k, *a, **kw)
 
-    store.set_state = broken
+    def both_broken(*rows):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    store.set_state, store.set_cold_state = broken, both_broken
     b = FakeBattery([bat(45, on=False, temp=1.0)])
     rig = Rig(clock, store, config(), b)
     await rig.polls(2)
     assert b.writes == [] and store.get_state("cold_seen") == "-5"
-    store.set_state = set_state
+    store.set_state, store.set_cold_state = set_state, both
     await rig.polls(1)
     assert store.get_state("cold_seen") == monitor.ENDED
 
@@ -3570,6 +3572,8 @@ async def test_refused_limits_are_reported_with_their_values(clock, store):
 # --- the cold latch of the controller across a power cut and a damaged state ---
 
 async def test_the_cold_latch_is_synced_to_the_disk_once_when_it_is_set(clock, store):
+    await limits_saved(clock, store)  # a first start would count as cold
+    clock.advance(60)
     written = state_writes(store, "controller")
     b = FakeBattery([bat(45, on=False, temp=None)], ignore_writes=True)
     rig = Rig(clock, store, config(), b)
@@ -3671,10 +3675,33 @@ async def test_an_unreadable_controller_state_with_saved_limits_in_doubt(clock, 
     assert b.writes == [True]
 
 
-async def test_the_first_start_ever_is_not_cold(clock, store, caplog):
-    b = FakeBattery([bat(45, on=False, temp=1.0)])
+async def test_the_first_start_ever_waits_for_a_warm_reading(clock, store, caplog):
+    """Nothing is known about how cold the battery was."""
+    temps = (1.0, None, 1.9, 2.0)
+    b = FakeBattery([bat(45, on=False, temp=t) for t in temps])
+    rig = Rig(clock, store, config(), b)
+    await rig.polls(3)
+    assert b.writes == []
+    [warning] = [r.getMessage() for r in caplog.records if "held until" in r.getMessage()]
+    assert "nothing is saved about this battery, as at its first start" in warning
+    clock.advance(60)
+    await rig.polls(1)
+    assert b.writes == [True]
+
+
+async def test_a_warm_battery_is_charged_from_the_first_reading_of_its_first_start(clock, store):
+    b = FakeBattery([bat(45, on=False, temp=2.0)])
     await Rig(clock, store, config(), b).polls(1)
-    assert b.writes == [True] and "held until" not in caplog.text
+    assert b.writes == [True]
+
+
+async def test_a_first_start_that_only_sees_a_cool_cell_does_not_end_the_wait(clock, store):
+    """Its limits could not be read, so it could not judge the cell either."""
+    b = FakeBattery([bat(45, on=False, temp=5.0)], limit_failures=NEVER)
+    await Rig(clock, store, config(), b).polls(3)
+    assert b.writes == []
+    clock.advance(60)
+    await next_run_waits_for_recovery(clock, store)
 
 
 # --- cold limits and latch across a power cut, and a latch that comes and goes ---
@@ -3696,26 +3723,69 @@ async def test_accepted_limits_are_synced_at_the_first_read_and_on_a_change(cloc
 
 
 @pytest.mark.parametrize("fails", [False, True])
-async def test_limits_are_never_on_the_disk_before_the_latch_that_they_set(clock, store, fails):
-    """A restart in between would find limits that have not changed, and no latch."""
+async def test_limits_go_to_the_disk_with_the_latch_that_they_set(clock, store, fails):
+    """A restart in between would find limits that have not changed, and no latch, or a latch
+    that the old limits end too early."""
     b = FakeBattery([bat(55, on=False, temp=5.0)])
     rig = Rig(clock, store, config(), b)
     await rig.polls(1)
     b._limits = ColdLimits(8.0, 12.0)
     rig.bat.forget_cold_limits()
-    order, set_state = [], store.set_state
+    alone, both, real = [], [], store.set_cold_state
+    store.set_state = lambda key, *a, **kw: alone.append(key)
 
-    def recording(key, *a, **kw):
-        if key == "controller" and fails:
+    def recording(*rows):
+        if fails:
             raise sqlite3.OperationalError("disk I/O error")
-        if key in ("controller", "limits"):
-            order.append((key, kw.get("durable", False)))
-        set_state(key, *a, **kw)
+        both.append([key for key, _ in rows])
+        real(*rows)
 
-    store.set_state = recording
+    store.set_cold_state = recording
     await rig.svc.shutdown()  # reads the limits, then the battery, which can take long
-    assert order == ([] if fails else [("controller", True), ("limits", True)])
-    assert b.writes == []
+    assert not {"controller", "limits"} & set(alone)
+    assert both == ([] if fails else [["controller", "limits"]])
+    assert b.writes == [] and rig.bat.safety_unsaved == fails
+
+
+async def test_a_power_cut_between_two_writes_does_not_end_a_latch_too_early(clock, tmp_path):
+    """The battery has got higher limits, whose recover value is above 10 C, and they cannot
+    be read after the restart."""
+    path, seen = str(tmp_path / "x.db"), []
+    s = Store(path)
+    b = FakeBattery([bat(55, on=False, temp=5.0)])
+    rig = Rig(clock, s, config(), b)
+    await rig.polls(1)
+    b._limits = ColdLimits(8.0, 12.0)
+    rig.bat.forget_cold_limits()
+
+    def look():
+        """As a start after a power cut at this moment would find it."""
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            rows = dict(db.execute("SELECT key, value FROM state"))
+        if rows not in seen:
+            seen.append(rows)
+
+    def watched(real):
+        def write(*args, **kwargs):
+            real(*args, **kwargs)
+            look()
+        return write
+
+    look()
+    for name in ("set_state", "set_cold_state", "put"):
+        if hasattr(s, name):
+            setattr(s, name, watched(getattr(s, name)))
+    clock.advance(60)
+    await rig.polls(1)
+    s.close()
+    latched = [json.loads(rows["controller"])["cold_latched"] for rows in seen]
+    assert "0" in latched and "1" in latched
+    for rows, latch in zip(seen, latched, strict=True):
+        with contextlib.closing(Store(":memory:")) as after:
+            after.put(rows)
+            battery = FakeBattery([bat(45, on=False, temp=10.5)], limit_failures=NEVER)
+            await Rig(clock, after, config(), battery).polls(2)
+            assert battery.writes == ([] if latch == "1" else [True]), rows
 
 
 DAMAGED_LIMITS = [
@@ -3745,8 +3815,11 @@ async def test_unusable_saved_limits_count_as_cold(clock, store, caplog, text, a
     clock.advance(60)
     await rig.polls(3)
     assert rig.bat.limits == ColdLimits(0.0, 2.0) and b.writes == []
-    [warning] = [r for r in caplog.records if "saved cold limits" in r.getMessage()]
-    assert warning.levelno == logging.WARNING
+    # first there is no control at all, and then charging is held
+    first, second = [r for r in caplog.records if "cannot be used" in r.getMessage()]
+    assert first.levelno == second.levelno == logging.WARNING
+    assert "is not controlled until the battery's are read" in first.getMessage()
+    assert "is held until the battery is seen warm" in second.getMessage()
     assert "ignoring unreadable" not in caplog.text
     store.get_state = get_state
     clock.advance(60)
@@ -3959,3 +4032,42 @@ async def test_a_number_of_reboots_that_cannot_be_read_is_taken_as_high(
     monkeypatch.setattr(store, "get_state", broken)
     rig = Rig(clock, store, config(), FakeBattery([bat()]), adapter=Releases([]))
     assert rig.svc._restarter._recovery.snapshot() == "10"
+
+
+async def test_a_look_that_fails_later_says_nothing_about_charging(clock, store, caplog):
+    """The limits are looked up again to end the cold mark, when they decide nothing."""
+    store.set_state("cold_seen", "-1")
+    b = FakeBattery([bat(55, temp=20.0)])
+    rig = Rig(clock, store, config(), b)
+    real = store.get_state
+
+    def broken(key):
+        if key == "limits" and rig.bat.controller is not None:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(key)
+
+    store.get_state = broken
+    await rig.polls(2)
+    assert not [r for r in caplog.records if "cold limits cannot be used" in r.getMessage()]
+
+
+async def test_a_stage_that_fails_twice_in_a_poll_counts_once(clock, store, monkeypatch):
+    """internal_error is for three polls in a row."""
+    b = FakeBattery([bat(55, on=True)], limits=ColdLimits(95.0, 99.0))
+    rig = Rig(clock, store, config(), b)
+    set_state = store.set_state
+
+    def broken(key, *a, **kw):
+        if key == "limits_refused":
+            raise sqlite3.OperationalError("disk I/O error")
+        set_state(key, *a, **kw)
+
+    store.set_state = broken
+    for count in (1, 2, 3):
+        await rig.polls(1)
+        assert rig.bat.stages.failures["persist cold limits"] == count
+        assert (rig.svc.failing() is not None) == (count == 3)
+        clock.advance(60)
+    store.set_state = set_state
+    await rig.polls(1)
+    assert rig.svc.failing() is None

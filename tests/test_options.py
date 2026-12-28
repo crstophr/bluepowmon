@@ -48,7 +48,7 @@ for _name in ("no_charge_current", "above_band_clear"):  # up would cross the ot
     ALERT_CHANGES[_name] = DEFAULT_THRESHOLDS[_name] - 0.25
 ALERT_CHANGES["above_band_hold_s"] = 86400  # its default is the longest allowed
 BATTERY_ALERT_CHANGES = {f"alert.{name}": value for name, value in ALERT_CHANGES.items()
-                         if name not in CHARGER_ALERTS}
+                         if name not in {*CHARGER_ALERTS, "cold_blocked_long_hold_s"}}
 CHARGER_ALERT_CHANGES = {f"alert.{name}": ALERT_CHANGES[name] for name in CHARGER_ALERTS}
 
 
@@ -465,3 +465,13 @@ def test_urgent_repeats_cannot_be_put_off_for_ever():
     assert setting.parse(86400) == 86400
     with pytest.raises(ValueError):
         setting.parse(86401)
+
+
+def test_a_threshold_that_is_no_longer_used_is_not_offered(caplog):
+    """It may still be in a config file or among the saved options."""
+    name = "cold_blocked_long_hold_s"
+    device = Device("b", "battery", DeviceConfig("AA:BB:CC:DD:EE:01"), alerts={name: 5.0})
+    assert "alert." + name not in {s.key for s in device_settings(device, True)}
+    assert "alert." + name not in option_values(device, controllable=True)
+    saved = {"alert." + name: 5.0, "low_soc": 41}
+    assert valid_overrides(device, saved, True) == {"low_soc": 41} and caplog.text == ""

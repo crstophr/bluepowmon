@@ -193,11 +193,17 @@ def service_status(
         unread = service.options_unread_s
         if unread is None:
             return None
-        return _fault(
-            "options_unread", Tier.WARNING,
+        waiting = service.waiting_options()
+        names = "; ".join(f"{target}: {', '.join(k for t, k in waiting if t == target)}"
+                          for target in dict.fromkeys(t for t, _ in waiting))
+        text = (
+            "The saved options could not be read at the start, and some of them are still not in "
+            f"force: {names}. Set each of them, also if the present value is right, or restart "
+            "the service, which puts the saved ones in force") if waiting else (
             "The saved options could not be read, so the mode and other options in force may "
-            "not be the saved ones. This stays until the service is restarted, which reads "
-            "them again", ago(unread))
+            "not be the saved ones. Set the mode, also if it is right, or restart the service, "
+            "which reads them again")
+        return _fault("options_unread", Tier.WARNING, text, ago(unread))
 
     out: dict[str, Any] = {
         "delivery": parts.get("delivery", delivery, None),

@@ -744,11 +744,19 @@ class Store:
         a sync of the SD card, so not for what is written often."""
         # one transaction: a value whose commit failed must not be kept by a later one
         with self._durable() if durable else self._db:
-            self._db.execute(
-                "INSERT INTO state (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+            self._set_states({key: value})
+
+    def set_cold_state(self, latch: tuple[str, str], limits: tuple[str, str]) -> None:
+        """The state (key, value) with the cold latch of a battery and the one with its cold
+        limits: both or none, and synced to the disk. The latch was judged by these limits,
+        so a start that finds one without the other could end it too early."""
+        with self._durable():
+            self._set_states(dict((latch, limits)))
+
+    def _set_states(self, state: Mapping[str, str]) -> None:
+        self._db.executemany(
+            "INSERT INTO state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value", state.items())
 
     # --- outbox -----------------------------------------------------------
 

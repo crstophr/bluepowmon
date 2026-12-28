@@ -1855,9 +1855,12 @@ async def test_the_alerts_of_the_service_are_faults(rig):
 
 
 def fail_stage(rig, error, times=3, stages=None):
+    """Once in each of so many polls."""
     for i in range(times):
         if i:
             rig.clock.advance(60)
+        if stages is None:
+            rig.svc.devices["house"].stages.round += 1
         with (stages or rig.svc.devices["house"].stages).stage("poll"):
             if error is not None:
                 raise error
@@ -2142,18 +2145,105 @@ async def test_saved_options_that_are_not_in_force_are_a_fault(rig, monkeypatch)
     expected = {
         "key": "options_unread", "tier": "warning", "since": "2027-01-15T08:00:00Z",
         "message": "The saved options could not be read, so the mode and other options in "
-                   "force may not be the saved ones. This stays until the service is restarted, "
-                   "which reads them again"}
+                   "force may not be the saved ones. Set the mode, also if it is right, or "
+                   "restart the service, which reads them again"}
     assert fault(rig, "options_unread") == expected
     broken[0] = False
     rig.svc.set_option("house", "low_soc", 31)
     # saved together with it, but in force only after a restart
     assert rig.svc.devices["house"].mode.value == "storage"
-    assert fault(rig, "options_unread") == expected
+    assert fault(rig, "options_unread") == {**expected, "message": (
+        "The saved options could not be read at the start, and some of them are still not in "
+        "force: house: mode. Set each of them, also if the present value is right, or restart "
+        "the service, which puts the saved ones in force")}
     rig.svc.set_option("house", "mode", "storage")
     assert faults(rig) == []
     rig.build()
     assert faults(rig) == []
+
+
+def unread_options(rig, monkeypatch, saved, failures=2):
+    """A start whose first reads of the saved options fail."""
+    rig.store.set_state("options", json.dumps(saved))
+    left, real = [failures], rig.store.get_state
+
+    def get_state(key):
+        if left[0] and key == "options":
+            left[0] -= 1
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(key)
+
+    monkeypatch.setattr(rig.store, "get_state", get_state)
+    rig.build()
+    pass_time(rig, 300)
+
+
+def saved_options(rig):
+    return json.loads(rig.store.get_state("options"))
+
+
+def unsure(rig):
+    return [name for name, d in rig.api.status()["devices"].items() if d.get("mode_unsure")]
+
+
+async def test_the_mode_in_force_can_be_confirmed_after_unread_options(rig, monkeypatch):
+    unread_options(rig, monkeypatch, {"house": {"mode": "travel"}})
+    assert faults(rig) == ["options_unread"] and unsure(rig) == ["house", "second"]
+    assert (await rig.change("house", "mode", "storage"))["result"] == "applied"
+    assert faults(rig) == [] and unsure(rig) == []
+    assert saved_options(rig) == {"house": {"mode": "storage"}}
+    assert rig.svc.devices["house"].mode.value == "storage"
+    with pytest.raises(ApiError, match="already"):  # as always from now on
+        await rig.api.propose("house", "mode", "storage")
+    rig.build()
+    assert rig.svc.devices["house"].mode.value == "storage" and faults(rig) == []
+
+
+async def test_the_saved_mode_can_be_removed_after_unread_options(rig, monkeypatch):
+    """The config file is to apply; its mode is already in force."""
+    unread_options(rig, monkeypatch, {"house": {"mode": "travel"}, "second": {"low_soc": 41}})
+    assert (await rig.change("house", "mode", None))["result"] == "applied"
+    assert saved_options(rig) == {"second": {"low_soc": 41}}
+    assert "second: low_soc" in fault(rig, "options_unread")["message"]
+    assert unsure(rig) == []
+    with pytest.raises(ApiError, match="no override"):
+        await rig.api.propose("house", "mode", None)
+    # each of the others can be confirmed too
+    low = rig.svc.devices["second"].control.low_soc
+    assert (await rig.change("second", "low_soc", low))["result"] == "applied"
+    assert faults(rig) == [] and saved_options(rig) == {"second": {"low_soc": low}}
+
+
+async def test_a_confirmation_does_not_overwrite_options_that_still_cannot_be_read(
+        rig, monkeypatch):
+    unread_options(rig, monkeypatch, {"house": {"mode": "travel", "low_soc": 41}}, failures=3)
+    proposal = await rig.api.propose("house", "mode", "storage")
+    with pytest.raises(ApiError, match="nothing was changed"):
+        await rig.api.apply(proposal["change_id"])
+    assert saved_options(rig) == {"house": {"mode": "travel", "low_soc": 41}}
+    assert faults(rig) == ["options_unread"]
+    await rig.change("house", "mode", "storage")
+    assert saved_options(rig) == {"house": {"mode": "storage", "low_soc": 41}}
+
+
+async def test_a_saved_option_that_no_longer_exists_does_not_keep_the_fault(rig, monkeypatch):
+    unread_options(rig, monkeypatch, {
+        "house": {"mode": "travel", "gone": 1, "alert.cold_blocked_long_hold_s": 5}})
+    await rig.change("house", "mode", "storage")
+    assert faults(rig) == []
+
+
+async def test_a_confirmed_mode_wins_when_the_database_returns(rig):
+    rig.svc.saved_options_due = True
+    rig.svc.database_left("gone")
+    assert unsure(rig) == ["house", "second"]
+    await rig.change("house", "mode", "storage")
+    rig.store.set_state("options", json.dumps({
+        "house": {"mode": "travel", "low_soc": 41}, "second": {"mode": "travel"}}))
+    rig.svc.database_returned()
+    assert [rig.svc.devices[n].mode.value for n in ("house", "second")] == ["storage", "travel"]
+    assert saved_options(rig)["house"] == {"mode": "storage", "low_soc": 41}
+    assert unsure(rig) == []
 
 
 async def test_options_read_later_end_the_fault(rig, monkeypatch):

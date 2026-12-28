@@ -444,6 +444,29 @@ async def test_the_warning_about_unread_options_ends_when_the_mode_is_set(
         await api.propose("battery", "mode", mode)
 
 
+def test_the_warning_is_there_without_a_battery_that_has_a_mode(tmp_path, monkeypatch):
+    """Then only the end of the run ends it."""
+    (tmp_path / "x.db.safety").write_bytes(b"")
+    seen = []
+
+    def look(svc):
+        seen.append(svc.alerts.active())
+
+    def during(svc):
+        look(svc)
+        svc.set_option("battery", "alert.soc_low", 26)
+        look(svc)
+
+    battery = warm()
+    battery.controls_charge = False
+    run_once(tmp_path, monkeypatch, battery, during)
+    [first], [second] = seen
+    assert first["key"] == "kept_options_unread" and second == first
+    assert "check the options" in first["message"] and "mode" not in first["message"]
+    run_once(tmp_path, monkeypatch, battery, look)
+    assert seen[2] == []
+
+
 def test_the_warning_stays_until_the_mode_of_each_battery_is_set(tmp_path, monkeypatch):
     (tmp_path / "x.db.safety").write_bytes(b"")
     seen, unsure = [], []
@@ -929,14 +952,20 @@ async def test_each_time_that_the_database_takes_nothing_the_file_is_written(
 
 def refuses(patch, *keys):
     """The open database does not take these states."""
-    real = Store.set_state
+    real, both = Store.set_state, Store.set_cold_state
 
     def set_state(self, key, value, **kwargs):
         if key in keys:
             raise sqlite3.OperationalError("database or disk is full")
         return real(self, key, value, **kwargs)
 
+    def set_cold_state(self, *rows):
+        if {key for key, _ in rows} & set(keys):
+            raise sqlite3.OperationalError("database or disk is full")
+        return both(self, *rows)
+
     patch.setattr(Store, "set_state", set_state)
+    patch.setattr(Store, "set_cold_state", set_cold_state)
 
 
 @pytest.mark.parametrize("key, battery", [
@@ -1107,6 +1136,90 @@ def test_a_battery_that_only_the_file_names_is_in_the_new_database_at_once(
     monkeypatch.setattr(backup, "restore", restore)
     run_two(tmp_path, monkeypatch, {"house": warm()}, how="removed", replaced=True)
     assert seen == ["unknown"]
+
+
+# --- a battery about which nothing at all is saved ----------------------------------------------
+
+def world_new(folder, patch):
+    """A brand-new install."""
+
+
+def world_restart(folder, patch):
+    """A restart with everything saved. The latch of the run before is in it."""
+    run_two(folder, patch, {"house": warm(), "trailer": cold()})
+
+
+def world_unreadable_file(folder, patch):
+    """The file cannot be read, the battery is not in it, and the database has no rows."""
+    run_two(folder, patch, {"house": warm()}, how="removed")
+    (folder / "x.db.safety").write_bytes(b"{")
+
+
+def world_file_without_it(folder, patch):
+    """The file can be read, and the start that ends it does not have the battery."""
+    run_two(folder, patch, {"house": warm()}, how="removed")
+    (folder / "x.db.safety").write_text(json.dumps(
+        {"id": "a", "options": {}, "changes": {}, "batteries": ["cold_seen:house"]}))
+    run_two(folder, patch, {"house": warm()}, how="removed")
+
+
+def world_backup_from_before(folder, patch):
+    """`bluepowmon restore` from a backup that does not have the battery, by a config file that
+    does not have it either at that moment."""
+    run_two(folder, patch, {"house": warm()}, how="removed")
+    backup.make(str(folder / "x.db"), folder / "backups", 1.8e9, lambda: False)
+    run_two(folder, patch, {"house": warm(), "trailer": cold()})
+    run_two(folder, patch, {"house": warm()}, how="removed")
+    assert cli.main(["restore", "--config", str(folder / "two.toml")]) == 0
+
+
+def world_renamed(folder, patch):
+    """The section of the battery had another name."""
+    run_two(folder, patch, {"house": warm(), "trailer": cold()})
+    db = sqlite3.connect(folder / "x.db")
+    db.execute("UPDATE state SET key = replace(key, ':trailer', ':before')")
+    db.commit()
+    db.close()
+
+
+def world_lost_database(folder, patch):
+    """The database is gone, and there is the file."""
+    run_two(folder, patch, {"house": warm(), "trailer": cold()})
+    for path in folder.glob("x.db*"):
+        path.unlink()
+    kept(folder, options={}, batteries=["cold_seen:house"])
+
+
+@pytest.mark.parametrize("world", [
+    world_new, world_restart, world_unreadable_file, world_file_without_it,
+    world_backup_from_before, world_renamed, world_lost_database])
+def test_no_battery_is_charged_between_trip_and_recover_whatever_is_lost(
+        tmp_path, monkeypatch, world):
+    """And a warm one is, after its first good reading."""
+    real = service.Service.poll_once
+    for temp, polls, expected in (
+            (1.0, 5, []), (1.9, 5, []), (None, 5, []), (2.0, 1, [True]), (20.0, 1, [True])):
+        folder = tmp_path / str(temp)
+        folder.mkdir()
+        with monkeypatch.context() as patch:
+            world(folder, patch)
+        battery = FakeBattery([bat(45, on=False, temp=temp)])
+        after = []
+
+        def during(svc, after=after, battery=battery, polls=polls):
+            after.append(list(battery.writes))
+
+        async def several(self, polls=polls):
+            for _ in range(polls):
+                await real(self)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service.Service, "poll_once", several)
+            run_two(folder, patch, {"house": warm(), "trailer": battery}, during=during)
+        print("TABLE", world.__name__, temp, polls, "polls:", after[0], "whole run:",
+              battery.writes)
+        assert after == [expected] and battery.writes[:1] == expected
+        assert expected or battery.writes == []  # nor at the end
 
 
 # --- the latch and the command -----------------------------------------------------------------
@@ -1285,6 +1398,114 @@ async def test_a_database_that_refuses_now_and_then(filed, monkeypatch):  # noqa
     assert len(writes) == 1 and removed == []
     await s.keeper.round()
     assert len(removed) == 1 and not (s.folder / "x.db.safety").exists()
+
+
+async def kept_with_the_database_back(s, monkeypatch):
+    """The database takes everything again, and the next round is not due yet."""
+    await s.polls()
+    s.svc.set_option("battery", "mode", "travel")
+    with monkeypatch.context() as patch:
+        refuses(patch, "controller")
+        s.battery._script._items = [bat(45, on=True, temp=-1.0)]
+        await s.polls()
+    await s.polls()
+    path = s.folder / "x.db.safety"
+    assert json.loads(path.read_bytes())["options"] == {"battery": {"mode": "travel"}}
+    return path
+
+
+@pytest.mark.parametrize("removable", [True, False])
+async def test_a_mode_that_only_the_database_takes_is_not_undone_by_the_old_file(
+        filed, tmp_path, monkeypatch, removable):  # noqa: F811
+    s, cut = await filed(), tmp_path / "cut"
+    path = await kept_with_the_database_back(s, monkeypatch)
+    with monkeypatch.context() as patch:
+        cannot_keep(patch)
+        if not removable:
+            cannot_remove(patch)
+        s.svc.set_option("battery", "mode", "storage")
+        assert path.exists() != removable
+        assert [a["key"] for a in s.svc.alerts.active()] == (
+            [] if removable else ["kept_file_not_removed"])
+        copy_files(s.folder, cut)  # the power goes
+    assert await start(cut, monkeypatch) == ([], ["storage"])
+    assert json.loads(state_of(cut, "options")) == {"battery": {"mode": "storage"}}
+
+
+async def test_nor_if_the_old_file_cannot_be_read_at_that_moment(
+        filed, tmp_path, monkeypatch):  # noqa: F811
+    s, cut = await filed(), tmp_path / "cut"
+    await kept_with_the_database_back(s, monkeypatch)
+    with monkeypatch.context() as patch:
+        cannot_keep(patch)
+        cannot_remove(patch)
+        patch.setattr(safety.Sidecar, "read", lambda self: safety.Kept())
+        patch.setattr(safety.Sidecar, "_empty", lambda self: None)
+        s.svc.set_option("battery", "mode", "storage")
+        copy_files(s.folder, cut)
+    assert await start(cut, monkeypatch) == ([], ["storage"])
+
+
+async def test_a_file_that_somebody_removed_is_not_missed(filed, monkeypatch):  # noqa: F811
+    s = await filed()
+    (await kept_with_the_database_back(s, monkeypatch)).unlink()
+    with monkeypatch.context() as patch:
+        cannot_keep(patch)
+        s.svc.set_option("battery", "mode", "storage")
+    assert s.svc.alerts.active() == []
+
+
+@pytest.mark.parametrize("writable", [False, True])
+@pytest.mark.parametrize("starts", [1, 2])
+@pytest.mark.parametrize("returns", ["in the run", "at the next start"])
+def test_an_old_file_that_cannot_be_deleted_does_not_make_its_mode_the_saved_one(
+        tmp_path, monkeypatch, no_wait, returns, starts, writable):
+    """It cannot be emptied either, and there are starts without the database."""
+    warm_database(tmp_path, options=json.dumps({"battery": {"mode": "storage", "low_soc": 41}}),
+                  safety_done="a")
+    path = kept(tmp_path, options={"battery": {"mode": "travel", "high_soc": 71}})
+    modes = []
+
+    def look(svc):
+        modes.append(svc.batteries[0].mode.value)
+
+    def change(svc):
+        look(svc)
+        svc.set_option("battery", "calibration_days", 40 + len(modes))
+
+    with monkeypatch.context() as patch:
+        cannot_open(patch)
+        if not writable:
+            cannot_keep(patch)
+        for _ in range(starts - 1):
+            run_once(tmp_path, patch, warm(), change)
+        if returns == "in the run":
+            run_until_it_opens(tmp_path, patch, warm(), change)
+        else:
+            run_once(tmp_path, patch, warm(), change)
+    assert modes == ["travel"] * starts  # nobody can tell yet that it is an old one
+    # without a file to write, what was changed in a run is lost with it
+    changed = {"calibration_days": 40 + starts} if returns == "in the run" or writable else {}
+    for _ in range(2):
+        run_once(tmp_path, monkeypatch, warm(), look)
+    assert modes[starts:] == ["storage"] * 2
+    assert json.loads(state_of(tmp_path, "options"))["battery"] == {
+        "mode": "storage", "low_soc": 41, **changed}
+    assert not path.exists()
+
+
+def test_a_new_file_wins_also_after_starts_without_the_database(tmp_path, monkeypatch, no_wait):
+    """The database has not taken over the first one."""
+    warm_database(tmp_path, safety_done="b")
+    kept(tmp_path, options={"battery": {"mode": "travel", "high_soc": 71}})
+    with monkeypatch.context() as patch:
+        cannot_open(patch)
+        for soc in (31, 32):
+            run_once(tmp_path, patch, warm(),
+                     lambda svc, soc=soc: svc.set_option("battery", "low_soc", soc))
+    run_once(tmp_path, monkeypatch, warm())
+    assert json.loads(state_of(tmp_path, "options"))["battery"] == {
+        "mode": "travel", "high_soc": 71, "low_soc": 32}
 
 
 # --- the writing ---------------------------------------------------------------------------------

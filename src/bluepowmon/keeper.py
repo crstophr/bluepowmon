@@ -295,11 +295,14 @@ class Keeper:
                 try:
                     if self._carried is not None:
                         file.put(self._doubted(file.states()))
+                    done = file.get_state(DONE_KEY)
                     file.add_rows_of(self._store, state=self._newer_states(), sent=sent)
                 except sqlite3.Error as exc:
                     if file.damaged is not None:
                         self._damage, self._confirmed = str(exc), False
                     return str(exc)
+                if self._rescued is None:  # else it has just been told that it is taken over
+                    self._service.carried_is_outdated(done)
                 options_due = self._service.saved_options_due
                 self._store.attach(file)
                 self._service.database_returned()

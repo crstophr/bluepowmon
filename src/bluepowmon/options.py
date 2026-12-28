@@ -91,6 +91,10 @@ ALERT_PAIRS = {
 }
 
 
+# Still accepted in the config file and among the saved options, but no longer used.
+_UNUSED = frozenset({"cold_blocked_long_hold_s"})
+
+
 def _alert_setting(name: str) -> Setting:
     # Limits for overrides only: a config file with other values still loads.
     is_time = name in _SILENCE or name.endswith("_s")
@@ -102,7 +106,7 @@ def _alert_setting(name: str) -> Setting:
 
 _ALERT_SETTINGS = {
     kind: tuple(_alert_setting(name) for name in DEFAULT_THRESHOLDS
-                if is_charger_threshold(name) == (kind == "charger"))
+                if name not in _UNUSED and is_charger_threshold(name) == (kind == "charger"))
     for kind in KINDS
 }
 # A device's options and its own settings share the target name, so no driver may
@@ -240,6 +244,8 @@ def valid_overrides(
     settings = {s.key: s for s in options}
     left: dict[str, Value] = {}
     for key, value in saved.items():
+        if key in {ALERT_PREFIX + name for name in _UNUSED}:
+            continue
         try:
             left[key] = _parse(settings, key, value)
         except ValueError as exc:

@@ -657,8 +657,9 @@ def test_demo_runs_on_made_up_devices_and_leaves_nothing(tmp_path, monkeypatch, 
     monkeypatch.setattr(cli, "serve", serve)
     assert cli.main(["demo", "--port", "9000", "--proposal-ttl", "20"]) == 0
     [(server, status, catalogue, history, proposal, folders)] = seen
-    assert "made up" in caplog.records[0].getMessage()
-    assert "writes are allowed" in caplog.records[1].getMessage()
+    # asyncio may report here what it still finds of the tests before
+    made_up, writes = [r.getMessage() for r in caplog.records if r.name == "bluepowmon"][:2]
+    assert "made up" in made_up and "writes are allowed" in writes
     assert (server.host, server.port, server.token) == ("127.0.0.1", 9000, "")
     assert list(status) == list(demo.DEVICES) == ["house", "trailer", "dc-dc", "roof"]
     assert [d["battery"] for d in catalogue] == [None, None, "house", None]

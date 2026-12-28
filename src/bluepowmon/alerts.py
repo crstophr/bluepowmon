@@ -12,7 +12,8 @@ hold; False resets it). One loop in AlertEngine.evaluate runs them all.
 An alert that keeps coming back is reported once. Its FLAP_COUNT-th raise within
 FLAP_WINDOW_S makes it recurring: from then on it stays active, and its returns and
 clears are not sent, until it has stayed away for FLAP_WINDOW_S. Only an urgent one
-is sent when it returns, at most once per repeat time.
+is sent when it returns, at most once per repeat time, and when it is there at the first
+reading after a restart.
 """
 
 from __future__ import annotations
@@ -128,7 +129,7 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "capacity_drop": 0.95, "capacity_drop_clear": 0.96, "capacity_drop_hold_s": 0,
     "cold_blocked_long_s": 86400,
     "cold_blocked_long_soc": 40,  # the limit of cold_blocked_low; config files have this name
-    "cold_blocked_long_hold_s": 0,  # no longer read; config files and options may have it
+    "cold_blocked_long_hold_s": 0,  # no longer read, but config files may have it
     "cold_blocked_low_hold_s": 0,
     "above_band": 65, "above_band_clear": 65, "above_band_hold_s": 604800,
     "charger_fault_hold_s": 60,
@@ -675,6 +676,8 @@ class AlertEngine:
         self._untold: set[str] = set()  # recurring ones that returned without a message
         # recurring since before a restart, and no data yet that says if they are away
         self._unseen: set[str] = set()
+        # likewise, and there has been no reading yet
+        self._unread: set[str] = set()
         self._cold_warm_since: float | None = None
         self._messages: dict[str, str] = {}
         if saved:
@@ -744,7 +747,7 @@ class AlertEngine:
         recurring = saved.get("recurring")
         if isinstance(recurring, list):
             self._recurring = {k for k in recurring if isinstance(k, str) and k in self._active}
-            self._unseen = set(self._recurring)
+            self._unseen, self._unread = set(self._recurring), set(self._recurring)
         raises = saved.get("raises")
         if isinstance(raises, dict):
             for key, walls in raises.items():
@@ -785,6 +788,7 @@ class AlertEngine:
                 return self._clear(rule, v)
             self._away.add(key)
             self._unseen.discard(key)
+            self._unread.discard(key)
             self._untold.discard(key)
             if key not in self._told:  # its repeat time ran from the restart, not a message
                 self._last_repeat.pop(key, None)
@@ -833,7 +837,7 @@ class AlertEngine:
         self._messages.pop(key, None)
         self._members.pop(key, None)
         self._recurring.discard(key)
-        for keys in (self._away, self._told, self._untold, self._unseen):
+        for keys in (self._away, self._told, self._untold, self._unseen, self._unread):
             keys.discard(key)
         self._stop_timers(rule)
         return AlertEvent(v.ctx.wall, key, tier, "cleared", f"Cleared: {rule.title}")
@@ -852,9 +856,14 @@ class AlertEngine:
         """Follow an alert whose condition is present. It is sent again if its tier is
         worse now or a new flag joined it, and repeated if it is urgent."""
         key, mono = rule.key, v.ctx.mono
-        if self._update(rule, v) or worse:
+        joined, first = self._update(rule, v), self._first_reading(rule, v)
+        if joined or worse:
             return self._tell(rule, v, "raised")
         if self._active[key] is Tier.URGENT:
+            if first:
+                # The cause of the alert may be that of the restart, so do not wait. It may
+                # have been away meanwhile. Not a repeat, see below
+                return self._tell(rule, v, "returned", "Still active: ")
             last = self._last_repeat.get(key)
             due = last is not None and mono - last >= self._repeat_s
             if key in self._untold and (due or last is None):
@@ -865,6 +874,16 @@ class AlertEngine:
             if last is None:
                 self._last_repeat[key] = mono
         return None
+
+    def _first_reading(self, rule: Rule, v: _View) -> bool:
+        """Whether this is the first look at a recurring alert with a reading since a restart,
+        and that says something about it."""
+        reading = v.ctx.charger if rule.key in _CHARGER_KEYS else v.ctx.battery
+        if (rule.key not in self._unread or reading is None
+                or all(t.cond(v) is None for t in rule.triggers)):
+            return False
+        self._unread.discard(rule.key)
+        return True
 
     def _tell(self, rule: Rule, v: _View, kind: str, prefix: str = "") -> AlertEvent:
         """A message about an active alert. The time to its next repeat starts."""

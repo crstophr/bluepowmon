@@ -403,14 +403,19 @@ async def test_a_cold_cell_known_only_to_the_file_holds_charging(system, saved):
 async def test_a_latch_of_this_run_is_written_at_once_and_synced(system):
     s = system(FakeBattery([bat(45, on=False, temp=-1.0)]), state={"controller": CONTROLLER})
     await s.polls()
-    written, real = [], Store.set_state
+    written, real, real_both = [], Store.set_state, Store.set_cold_state
 
     def set_state(self, key, value, *, durable=False):
         written.append((key, durable))
         real(self, key, value, durable=durable)
 
+    def set_cold_state(self, *rows):  # with the limits, which this database does not have yet
+        written.extend((key, True) for key, _ in rows)
+        real_both(self, *rows)
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(Store, "set_state", set_state)
+        patch.setattr(Store, "set_cold_state", set_cold_state)
         await s.back()
     assert ("controller", True) in written
     assert json.loads(s.saved("controller"))["cold_latched"] == "1"
