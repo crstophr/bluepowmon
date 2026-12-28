@@ -132,6 +132,17 @@ def test_a_reboot_does_not_come_sooner_after_a_restart():
     assert steps(run, 100 * MIN, UP + 960) == [(59, P), (74, C), (89, R)]
 
 
+def test_a_silence_that_began_before_the_run_counts_but_a_reboot_still_waits():
+    """The silence is 20 minutes old when the run begins."""
+    r = Recovery(True, True, None, UP + 1200, None, UP)
+    assert steps(r, 2 * HOUR, start_s=1200) == [(20, P), (35, C), (65, R)]
+    # and with a step of the earlier run, 5 minutes ago
+    r = Recovery(True, True)
+    assert r.next(900, UP + 900) is P
+    r = Recovery(True, True, r.snapshot(), UP + 1200, None, UP)
+    assert steps(r, 2 * HOUR, start_s=1200) == [(30, C), (65, R)]
+
+
 def test_an_absence_after_a_restart_ends_the_round():
     r = Recovery(True, False)
     r.next(900, UP)

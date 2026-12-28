@@ -1487,6 +1487,74 @@ async def test_a_battery_that_is_away_does_not_end_the_round_while_another_one_r
     assert len(fleet.adapter.cycles) == 1 and len(ran) == 1
 
 
+@pytest.mark.parametrize("minutes", [6, 12, 24])
+async def test_a_service_that_restarts_often_still_restarts_a_stuck_adapter(tmp_path, minutes):
+    store = file_store(tmp_path)
+    fleet, devices = stuck_fleet(store, cured=False)
+    change(devices, AWAY, away=False)
+    await fleet.run(minutes * 60, shutdown=False)
+    change(devices, AWAY)
+    for _ in range(6 * 60 // minutes):
+        await fleet.run(minutes * 60, shutdown=False)
+    began = [round(b / 60) for b, _ in fleet.adapter.cycles]
+    assert 15 <= began[0] - minutes <= 15 + 2 * minutes and 3 <= len(began) <= 4
+    assert [(t, k) for _, t, k in told(fleet)] == [
+        (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
+    store.close()
+
+
+@pytest.mark.parametrize("name", ["b", "c"])
+@pytest.mark.parametrize("minutes", [6, 24])
+async def test_a_service_that_restarts_often_still_tells_of_a_silent_device(
+        tmp_path, name, minutes):
+    store, writes = file_store(tmp_path), []
+    fleet = Fleet(store)
+    fleet.battery("a")
+    device = Scripted(
+        fleet, fleet.battery("b") if name == "b" else fleet.charger("c"), away=False)
+    set_state = store.set_state
+
+    def save(key, value, *, durable=False):
+        if key.startswith("silent_since"):
+            writes.append((key, value))
+        set_state(key, value, durable=durable)
+
+    store.set_state = save
+    await fleet.run(minutes * 60, shutdown=False)
+    writes.clear()  # the first readings ever
+    device.away = True
+    for _ in range(4 * 60 // minutes):
+        await fleet.run(minutes * 60, shutdown=False)
+    raised = [e for e in fleet.rec.events if e.kind == "raised" and "silent" in e.key]
+    late = [round((e.wall - WALL0 - device.good[-1]) / 60) for e in raised]
+    assert late[0] in (30, 31) and "data for 3" in raised[0].message
+    if name == "b":
+        assert late[1] in (120, 121) and "data for 2 hours" in raised[1].message
+    assert len(writes) == 1  # one when it began
+    device.away = False
+    await fleet.run(900, shutdown=False)
+    assert len(writes) == 2 and device.good
+    events = len(fleet.rec.events)
+    device.away = True  # the next silence is a new one
+    await fleet.run(1500, shutdown=False)
+    assert len(fleet.rec.events) == events
+    fleet.boot = "boot-2"  # its clock says nothing about that of this one
+    await fleet.run(1500, shutdown=False)
+    assert len(fleet.rec.events) == events
+    store.close()
+
+
+@pytest.mark.parametrize("saved", [
+    "x", "[]", '{"since": "x", "boot": "boot-1"}', '{"since": 1e9, "boot": "boot-1"}',
+    '{"since": -5, "boot": "boot-1"}', '{"boot": "boot-1"}', "none"])
+async def test_a_saved_silence_that_makes_no_sense_does_not_count(store, saved):
+    store.set_state("silent_since:a", saved)
+    fleet = Fleet(store)
+    Scripted(fleet, fleet.battery("a"))
+    await fleet.run(1500, shutdown=False)
+    assert fleet.rec.events == []
+
+
 def told(fleet):
     """(hours, tier, kind) of each message about it"""
     return [(round((e.wall - WALL0 - 1000) / 3600, 1), e.tier, e.kind)
@@ -1522,7 +1590,7 @@ async def test_a_restart_in_a_pause_does_not_hide_the_fault(tmp_path, command):
     assert [(t, k) for _, t, k in before] == [
         (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
     [(at, key, tier)] = await shown(fleet, 15 * 3600)
-    assert 900 <= at <= 1000 and (key, tier) == ("bluetooth_recovery", "urgent")
+    assert 100 <= at <= 300 and (key, tier) == ("bluetooth_recovery", "urgent")
     assert told(fleet) == before  # the last message is less than a day old
     [alert] = fleet.svc.alerts.active()
     assert "for more than" in alert["message"]
@@ -1547,7 +1615,7 @@ async def test_after_one_step_the_next_one_is_the_second_also_in_the_next_run(tm
     fleet, _ = stuck_fleet(store, cured=False)
     await fleet.run(1200, shutdown=False)
     [(at, _, tier)] = await shown(fleet, 1800)
-    assert 900 <= at <= 1000 and tier == "warning" and len(told(fleet)) == 1
+    assert 100 <= at <= 300 and tier == "warning" and len(told(fleet)) == 1
     await fleet.run(3 * 3600, shutdown=False)
     assert [(t, k) for _, t, k in told(fleet)] == [
         (Tier.WARNING, "raised"), (Tier.URGENT, "raised")]
@@ -1573,7 +1641,7 @@ async def test_a_restart_while_the_devices_are_away_shows_that_and_sends_nothing
     change(devices, OUT_OF_REACH)
     for _ in range(3):
         [(at, _, tier)] = await shown(fleet, 30 * 3600)
-        assert 900 <= at <= 1000 and tier == "warning"
+        assert at <= 120 and tier == "warning"
         assert "out of range or off" in fleet.svc.alerts.active()[0]["message"]
     assert told(fleet) == before
     store.close()

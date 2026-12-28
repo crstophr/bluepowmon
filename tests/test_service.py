@@ -430,15 +430,13 @@ async def test_silence_after_a_restart_does_not_read_as_a_short_one(clock, store
     def texts(kind):
         return {a["key"]: a["message"] for a in rig.svc.devices[kind].engine.active()}
     await rig.polls(2)
-    since = "data since the service started 1 min ago, possibly longer"
-    assert texts("battery") == {"battery_silent": f"No battery {since}",
-                                "battery_silent_urgent": f"No battery {since}"}
-    assert texts("charger") == {"charger_silent": f"No charger {since}"}
+    assert texts("battery") == {"battery_silent": "No battery data for 3 hours",
+                                "battery_silent_urgent": "No battery data for 3 hours"}
+    assert texts("charger") == {"charger_silent": "No charger data for 3 hours"}
     clock.advance(60)
     await rig.polls(30)
     [ev] = [e for e in rig.rec.events if e.kind == "repeat"]
-    assert ev.message == ("Still active: No battery data since the service started 30 min ago, "
-                          "possibly longer")
+    assert ev.message == "Still active: No battery data for 3 hours"
     assert rig.raised() == []
 
 

@@ -94,15 +94,20 @@ def _parsed(saved: str) -> dict[str, Any]:
 
 class Recovery:
     """The order and times of the steps. Has no clock: ``silent_s`` is the time since the
-    last good reading of any device, or since the start."""
+    last good reading of any device, or since the start if no earlier one is known."""
 
     def __init__(self, command: bool, reboot: bool, saved: str | None = None,
-                 since_boot_s: float = 0.0, boot_id: str | None = None) -> None:
+                 since_boot_s: float = 0.0, boot_id: str | None = None,
+                 silent_from: float | None = None) -> None:
         """saved: the snapshot of an earlier run. This one, which begins since_boot_s after the
         boot with boot_id, goes on from there, unless the Pi has been restarted in between:
         then only the number of reboots counts. But what was
         heard before is not known any more: a reboot that was next is left out, and one later
-        in the round comes no sooner than in a first round."""
+        in the round comes no sooner than in a first round.
+        silent_from: when the present silence began, if that was in an earlier run of this boot,
+        in seconds since the boot."""
+        if silent_from is None:
+            silent_from = since_boot_s
         # each step with its time in the round
         self._steps = [(0, Step.POWER)]
         if command:
@@ -111,6 +116,8 @@ class Recovery:
             self._steps.append((2 * STEP_S, Step.REBOOT))
         self._boot_id = boot_id
         self._start_over()
+        # not in a silence of less than this
+        self._reboot_after = since_boot_s - silent_from + FIRST_S + 2 * STEP_S
         self.unread = False  # what was saved makes no sense
         self.reboots = 0  # see snapshot
         state = {}
@@ -130,7 +137,7 @@ class Recovery:
             self.restored, self.count = True, max(1, state["count"])
             self.urgent_at = state["urgent_at"]
             self._rounds, self._index, self._began = rounds, index, FIRST_S
-            self._stepped, self._stepped_boot = stepped - since_boot_s, stepped
+            self._stepped, self._stepped_boot = stepped - silent_from, stepped
             if index and self._steps[index:index + 1] != [(STEP_S, Step.COMMAND)]:
                 self._end_round()
             else:
@@ -141,6 +148,7 @@ class Recovery:
         self._began = self._stepped = 0.0
         self._stepped_boot = 0.0  # the same as _stepped, in seconds since the boot
         self._due: float = FIRST_S
+        self._reboot_after: float = 0
         self.count = 0  # steps in this problem, also of earlier runs
         self.restored = False  # there were some in an earlier run
         # when the alert was last sent as urgent, in seconds since the boot; for the caller
@@ -164,7 +172,9 @@ class Recovery:
         self._index += 1
         if self._index < len(self._steps):
             # a step can be late, and the next one needs time to show whether it helped
-            self._due = max(self._began + self._steps[self._index][0], silent_s + STEP_S)
+            offset, following = self._steps[self._index]
+            self._due = max(self._began + offset, silent_s + STEP_S,
+                            self._reboot_after if following is Step.REBOOT else 0)
         else:
             self._end_round()
         if step is Step.REBOOT:
@@ -194,7 +204,7 @@ class Recovery:
             self.back_at = at
             self._rounds = 1 if self._rounds and not self._index else 0
         self._stepped = self._stepped_boot - at
-        self._began = FIRST_S
+        self._began, self._reboot_after = FIRST_S, 0
         pause = STEP_S if self._index else _pause(1) if self._rounds else 0
         self._due = max(FIRST_S, self._stepped + pause)
 
@@ -297,7 +307,7 @@ class Restarter:
         self._start_process = start_process
         self._started = rt.mono()  # counts from the boot
         self._recovery = Recovery(bool(cfg.recovery_command), bool(cfg.reboot_command), saved,
-                                  self._started, rt.boot_id)
+                                  self._started, rt.boot_id, self._silent_from())
         # an earlier run rebooted the Pi, and there have been no lasting readings since
         self._rebooted = self._recovery.reboots > 0 and not self._recovery.unread
         self.pausing = False  # the radio is closed, or about to be
@@ -323,9 +333,16 @@ class Restarter:
         return max((m.answered_at for m in self._service.devices.values()
                     if m.answered_at is not None), default=None)
 
-    def _silent_s(self) -> float:
+    def _silent_from(self) -> float:
+        """Until the first answer in this run: what is known from an earlier one."""
         at = self._answered_at()
-        return self._rt.mono() - (self._started if at is None else at)
+        if at is not None:
+            return at
+        return max((m.silent_since for m in self._service.devices.values()),
+                   default=self._started)
+
+    def _silent_s(self) -> float:
+        return self._rt.mono() - self._silent_from()
 
     def polled(self, monitor: DeviceMonitor) -> None:
         """For Runtime.polled: judge what this poll gave."""

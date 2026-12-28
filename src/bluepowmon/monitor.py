@@ -100,6 +100,10 @@ UNREAD_BACKOFF_S = 6 * 3600
 # read as a fall in charge.
 SOC_LOOKBACK_GAP_S = 7200
 
+# When a silence has lasted so long, its beginning is saved for the next run: a service that
+# restarts often would otherwise begin to count anew each time, and never tell of it.
+SILENCE_SAVED_S = 180
+
 # Saved in place of a state that has ended. Anything else there that cannot be read
 # counts as the state being present, where that is the safe side.
 ENDED = "none"
@@ -125,8 +129,10 @@ UNKNOWN_LIMITS = ColdLimits(trip_c=math.nan, recover_c=math.nan)
 def state_key(name: str, kind: str, what: str) -> str:
     """Key of a saved state. The devices of the plain [battery] and [charger]
     sections keep the keys from before devices had names."""
-    if name == kind:
-        return "alerts_charger" if name == "charger" else what
+    if name == kind == "charger" and what == "alerts":
+        return "alerts_charger"
+    if name == kind == "battery":
+        return what
     return f"{what}:{name}"
 
 
@@ -317,6 +323,10 @@ class DeviceMonitor(ABC):
         self._settings_failed_at: float | None = None  # last failed attempt
         self._saved_state: dict[str, str] = {}  # last text written per state key
         self.unsaved: set[str] = set()  # the keys that could not be written last time
+        # monotonic; the silence at the start had begun then, in an earlier run
+        self._silent_before = self._load_silence()
+        # there may be a silence in the database
+        self._silence_saved = self._silent_before is not None
         self.engine = self._make_engine()
 
     @abstractmethod
@@ -551,15 +561,57 @@ class DeviceMonitor(ABC):
         self._post(events)
         with self.stages.stage("persist alerts"):
             self._save_state(self._state_key("alerts"), json.dumps(self.engine.snapshot()))
+            self._save_silence()
 
     def age(self, mono: float) -> float | None:
         """Seconds since the last good reading; None if there was none."""
         return None if self.reading_at is None else mono - self.reading_at
 
     def _silence(self, mono: float) -> float:
-        """The age, counted from the start until the first reading."""
-        age = self.age(mono)
-        return mono - self._started if age is None else age
+        return mono - self.silent_since
+
+    @property
+    def silent_since(self) -> float:
+        """Monotonic time of the last reading. Until the first one: since when there was none,
+        as far as an earlier run knew, or else the start."""
+        if self.reading_at is not None:
+            return self.reading_at
+        return self._started if self._silent_before is None else self._silent_before
+
+    @property
+    def _silence_known(self) -> bool:
+        """Whether silent_since is more than the start of this run."""
+        return self.reading_at is not None or self._silent_before is not None
+
+    def _load_silence(self) -> float | None:
+        """Without a boot id it is not known if the times of an earlier run mean anything."""
+        try:
+            text = self._rt.store.get_state(self._state_key("silent_since"))
+            if text is None or text == ENDED or self._rt.boot_id is None:
+                return None
+            saved = json.loads(text)
+            since, boot = saved["since"], saved["boot"]
+        except Exception:
+            log.warning("%s: since when it is silent could not be read", self.name)
+            return None
+        if boot != self._rt.boot_id or type(since) is not int or not (
+                0 <= since <= self._started):
+            return None
+        self._saved_state[self._state_key("silent_since")] = text
+        return since
+
+    def _save_silence(self) -> None:
+        """One write when a silence has lasted, one when it ends."""
+        if self._rt.boot_id is None:
+            return
+        if self._silence(self._rt.mono()) >= SILENCE_SAVED_S:
+            text = json.dumps({"since": int(self.silent_since), "boot": self._rt.boot_id})
+        elif self.reading_at is not None and self._silence_saved:
+            text = ENDED
+        else:
+            return
+        self._save_state(self._state_key("silent_since"), text)
+        self._silence_saved = text != ENDED
 
     async def _read(self) -> Any:
         """A reading, kept as the last good one, or None. Holds the device's lock, so no
@@ -653,6 +705,7 @@ class DeviceMonitor(ABC):
 
     def state_lost(self) -> None:
         """The store has another database now: write every state again."""
+        self._silence_saved = True  # perhaps, an old one
         self._saved_state.clear()
         self.unsaved.clear()
 
@@ -780,7 +833,7 @@ class ChargerMonitor(DeviceMonitor):
             charger=new, charger_age_s=self._silence(mono),
             decision=NO_DECISION, limits=UNKNOWN_LIMITS, soc_24h_ago=None,
             cell_temp_rise_per_min=None, max_full_ah=None, charger_enabled=True,
-            shore_power_in_storage=False, age_known=self.reading_at is not None,
+            shore_power_in_storage=False, age_known=self._silence_known,
         )
 
 
@@ -1537,7 +1590,7 @@ class BatteryMonitor(DeviceMonitor):
             charger_enabled=False,
             shore_power_in_storage=self.control.shore_power_in_storage,
             discharge_off_requested=self.discharge_off_requested,
-            age_known=self.reading_at is not None,
+            age_known=self._silence_known,
             limits_unread_s=self._limits_unread_s(mono),
             limits_refused=self.limits_refused,
             limits_refused_before=self._refused_before,
