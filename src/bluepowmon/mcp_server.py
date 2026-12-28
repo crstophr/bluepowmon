@@ -5,6 +5,7 @@ other commands do not need it, and a broken install must only cost MCP.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import inspect
 import json
 import logging
@@ -85,7 +86,7 @@ def build_server(api: ControlApi) -> MCPServer:
     # no log_level: the service sets up logging. No subscriptions: nothing here
     # changes its list of tools, and each one would hold a connection open.
     server = MCPServer("bluepowmon", instructions=_INSTRUCTIONS, log_level=None,
-                       subscriptions=False)
+                       version=importlib.metadata.version("bluepowmon"), subscriptions=False)
 
     def tool(description: str, *, read_only: bool = True, destructive: bool = False) -> Any:
         annotations = ToolAnnotations(read_only_hint=read_only, destructive_hint=destructive)

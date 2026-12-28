@@ -1,4 +1,5 @@
 import asyncio
+import importlib.metadata
 import json
 import math
 import socket
@@ -328,6 +329,10 @@ async def test_the_status_has_the_faults_of_the_service(tmp_path):
 
 
 # --- the app ------------------------------------------------------------------
+
+
+def test_the_server_says_its_version():
+    assert mcp_server.build_server(StubApi()).version == importlib.metadata.version("bluepowmon")
 
 
 async def test_the_app_can_be_started_again():
