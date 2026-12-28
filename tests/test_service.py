@@ -3945,3 +3945,17 @@ async def test_without_the_database_the_number_of_reboots_is_taken_as_high(
     rig = Rig(clock, store, config(), FakeBattery([bat()]), adapter=Releases([]),
               database_error=None if opened else "no such disk")
     assert rig.svc._restarter._recovery.snapshot() == ("0" if opened else "10")
+
+
+async def test_a_number_of_reboots_that_cannot_be_read_is_taken_as_high(
+        clock, store, monkeypatch):
+    get_state = store.get_state
+
+    def broken(key):
+        if key == "recovery":
+            raise sqlite3.OperationalError("disk I/O error")
+        return get_state(key)
+
+    monkeypatch.setattr(store, "get_state", broken)
+    rig = Rig(clock, store, config(), FakeBattery([bat()]), adapter=Releases([]))
+    assert rig.svc._restarter._recovery.snapshot() == "10"

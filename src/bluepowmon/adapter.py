@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import time
 from collections.abc import Awaitable, Callable, Collection
 from typing import Any, Protocol
 
@@ -21,6 +22,7 @@ log = logging.getLogger(__name__)
 LIMIT_S = 15.0
 POWER_OFF_S = 3.0
 POWER_ON_S = 2.0  # until the adapter can be used again
+TELL_S = 3600.0  # between two log lines that Bluetooth cannot be switched on
 POWER_ON_TRIES = 3  # it must not stay off because of us
 
 _ADAPTER = "org.bluez.Adapter1"
@@ -111,7 +113,10 @@ class _SystemBus:
 
 class BluezAdapter:
     def __init__(self, open_bus: Callable[[], Awaitable[Any]] | None = None,
-                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 mono: Callable[[], float] = time.monotonic) -> None:
+        self._mono = mono
+        self._told_at: float | None = None  # that switch_on fails; None: it did not
         self._open_bus = open_bus or _SystemBus.open
         self._sleep = sleep
         self._held: set[str] = set()  # addresses that could not be released
@@ -120,7 +125,8 @@ class BluezAdapter:
     def release_failed(self) -> bool:
         return bool(self._held)
 
-    async def _with_bus(self, what: str, work: Callable[[Any], Awaitable[None]]) -> bool:
+    async def _with_bus(self, what: str, work: Callable[[Any], Awaitable[None]],
+                        level: int = logging.WARNING) -> bool:
         """A connection of its own for each piece of work: they are rare, and one that is
         kept could be dead when it is needed. False if it failed."""
         try:
@@ -131,7 +137,7 @@ class BluezAdapter:
                 finally:
                     bus.close()
         except Exception as exc:
-            log.warning("Bluetooth adapter: %s failed: %r", what, exc)
+            log.log(level, "Bluetooth adapter: %s failed: %r", what, exc)
             return False
         return True
 
@@ -177,9 +183,19 @@ class BluezAdapter:
         return off and on
 
     async def switch_on(self) -> bool:
-        return await self._power(True, only_if_off=True)
+        now = self._mono()
+        # it is tried every minute, which would fill the log
+        tell = self._told_at is None or now - self._told_at >= TELL_S
+        done = await self._power(True, only_if_off=True,
+                                 level=logging.WARNING if tell else logging.DEBUG)
+        if done:
+            self._told_at = None
+        elif tell:
+            self._told_at = now
+        return done
 
-    async def _power(self, on: bool, only_if_off: bool = False) -> bool:
+    async def _power(self, on: bool, only_if_off: bool = False,
+                     level: int = logging.WARNING) -> bool:
         """Whether there is an adapter, and all took it."""
         results: list[bool] = []
 
@@ -193,14 +209,15 @@ class BluezAdapter:
                 try:
                     await bus.power(path, on)
                 except Exception as exc:
-                    log.warning("Bluetooth not switched %s: %r", "on" if on else "off", exc)
+                    log.log(level, "Bluetooth not switched %s: %r", "on" if on else "off", exc)
                     results.append(False)
                 else:
                     results.append(True)
             if not results:
-                log.warning("there is no Bluetooth adapter to switch %s", "on" if on else "off")
+                log.log(level, "there is no Bluetooth adapter to switch %s",
+                        "on" if on else "off")
 
-        reached = await self._with_bus(f"switching it {'on' if on else 'off'}", work)
+        reached = await self._with_bus(f"switching it {'on' if on else 'off'}", work, level)
         return reached and bool(results) and all(results)
 
 

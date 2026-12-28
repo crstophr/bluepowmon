@@ -49,6 +49,9 @@ PAUSE_MAX_S = 300.0
 # since the last reading, they must also be spread over FIRST_S.
 SIGNS = 3
 ALERT_REPEAT_S = 24 * 3600
+# No reboot if a scan heard any device, ours or another, within this time: Bluetooth works
+# then, though perhaps few devices are near.
+HEARD_S = 2 * 3600
 
 STATE_KEY = "recovery"
 ALERT_KEY = "bluetooth_recovery"
@@ -221,6 +224,11 @@ class Restarter:
         self._runs: dict[str, _Run] = {}  # by device
         self._innocent: set[str] = set()  # had a poll that did not point at the adapter...
         self._judged_from: float | None = None  # ...since this answer of any device
+        # the last poll of each device said that it is out of range or off, and no signs that
+        # last have come since
+        self._away = False
+        # monotonic; the last poll without a reading in whose scan any device was heard
+        self._heard_at: float | None = None
         self._off = False  # Bluetooth may be off, and is to be switched on
         self._last: dict[str, Any] | None = None  # see status
         self._count = 0
@@ -242,8 +250,18 @@ class Restarter:
             self._judged_from = answered
             self._runs.clear()
             self._innocent.clear()
+            self._away = False
         if monitor.miss is None:
             return
+        if monitor.miss in (Miss.AWAY, Miss.NO_READING):
+            self._heard_at = self._rt.mono()
+        self._judge(monitor)
+        if not self._runs:
+            self._away = True
+        elif self._suspicion() is not None:
+            self._away = False
+
+    def _judge(self, monitor: DeviceMonitor) -> None:
         name, now = monitor.name, self._rt.mono()
         reason = monitor.miss.value
         if monitor.miss is Miss.AWAY:
@@ -264,15 +282,15 @@ class Restarter:
         is not certain yet."""
         return next((r.reason for r in self._runs.values() if r.lasts), None)
 
-    @property
-    def _away(self) -> bool:
-        """The last poll of each device says that it is out of range or off."""
-        return bool(self._innocent) and not self._runs
+    def _may_reboot(self) -> bool:
+        """A device that gave a reading was heard, too."""
+        times = [t for t in (self._heard_at, self._answered_at()) if t is not None]
+        return not times or self._rt.mono() - max(times) >= HEARD_S
 
-    def _hears(self) -> bool:
-        """The last scans did hear a device, ours or another."""
-        return any(m.miss in (Miss.AWAY, Miss.NO_READING)
-                   for m in self._service.devices.values())
+    def _heard_since(self) -> bool:
+        """Whether any device was heard in this silence."""
+        return (self._heard_at is not None
+                and self._heard_at >= (self._answered_at() or self._started))
 
     def status(self) -> dict[str, Any]:
         """``state``: "ok", "silent" (no device gives a reading, and Bluetooth may be to
@@ -284,7 +302,9 @@ class Restarter:
         state = "ok"
         if silent >= FIRST_S:
             state = "away" if self._away else "silent"
-            reason = self._suspicion() or next((r.reason for r in self._runs.values()), None)
+            if not self._away:
+                reason = self._suspicion() or next(
+                    (r.reason for r in self._runs.values()), None)
         steps = [Step.POWER, *([Step.COMMAND] if self._cfg.recovery_command else []),
                  *([Step.REBOOT] if self._cfg.reboot_command else [])]
         return {
@@ -369,7 +389,7 @@ class Restarter:
         first = self._steps == 1 and not self._rebooted  # that run has told about it
         self._service.alerts.set(
             ALERT_KEY, Tier.WARNING if first else Tier.URGENT, TITLE,
-            f"No device has {'answered' if self._hears() else 'been heard'} for {silent}. "
+            f"No device has {'answered' if self._heard_since() else 'been heard'} for {silent}. "
             f"Tried: {tried}", repeat_s=ALERT_REPEAT_S)
 
     def _note(self, message: str) -> None:
@@ -405,8 +425,8 @@ class Restarter:
                 silent, reason = self._silent_s(), self._suspicion()
                 if reason is None or self._service.stopping:
                     return
-                # the clock counts from the boot; a reboot cannot help where scans work
-                step = self._recovery.next(silent, self._rt.mono(), not self._hears())
+                # the clock counts from the boot
+                step = self._recovery.next(silent, self._rt.mono(), self._may_reboot())
                 if step is None:
                     return
                 await asyncio.gather(*(m.close() for m in monitors))

@@ -120,11 +120,11 @@ recovery_command = ["systemctl", "restart", "bluetooth"]
 reboot_command = ["systemctl", "reboot"]
 ```
 
-The first runs 30 minutes after the last reading, the second after 45. If nothing helps, it all starts again after 1, 2 and 4 hours, then every 6 hours. A command may take 60 s. `recover = false` turns all of it off.
+The first runs 30 minutes after the last reading. The second has its turn after 45, but is left out if any Bluetooth device was heard in the last 2 hours, and a reading counts too. So after a last reading the Pi is restarted in the second round, about 2 hours and 15 minutes later, at the earliest. After 45 minutes it can only be restarted if nothing has been heard since the service started. If nothing helps, it all starts again after 1, 2 and 4 hours, then every 6 hours. A command may take 60 s. `recover = false` turns all of it off.
 
 The signs that Bluetooth is to blame must last: 3 polls of a device in a row, and over 15 minutes if the device was just missing before while others were heard. When the devices turn out to be out of range, the round ends, and the next one keeps the pause above.
 
-The alert `bluetooth_recovery` is sent at the first step, as urgent at the second, and then once a day at most, whatever `urgent_repeat_s` says. A restart of the Pi or the service begins that anew. When the devices turn out to be away it is lowered to a warning that says so.
+The alert `bluetooth_recovery` is sent at the first step, as urgent at the second, and then once a day at most, whatever `urgent_repeat_s` says. When the service has restarted the Pi and that did not help, the alert is sent once more, as urgent at the first step. If you restart the service or the Pi, it begins anew with the warning. When the devices turn out to be away it is lowered to a warning that says so; it becomes urgent again only when the signs that Bluetooth is to blame last again.
 
 The unit has `NoNewPrivileges=yes`, so `sudo` cannot work. `systemctl` asks systemd over D-Bus instead, and a polkit rule must allow that for the user `bluepowmon`. Without the rule the command fails, nothing else happens, and the alert, the log and `get_status` (`bluetooth.last.error`) say that the rule is probably missing.
 
@@ -172,7 +172,7 @@ The unit has `NoNewPrivileges=yes`, so `sudo` cannot work. `systemctl` asks syst
 What to know:
 
 - A reboot stops the control of charging for a minute or two. Before it, the service switches charging on for each battery that is warm enough and can be reached; when Bluetooth is stuck, none can. The Pi is restarted only when it has been up for 6 hours, and 12, then 24 hours after reboots that did not help. The number is written to the database first; if that is not possible, for example because the database cannot be opened, the reboot is left out.
-- The Pi is not restarted while its scans hear any Bluetooth device, yours or not. So a Pi whose Bluetooth hears others but cannot connect is not restarted by itself. It still gets the first two steps, and the alert still reports it: restart it by hand then.
+- The Pi is not restarted if a scan heard any Bluetooth device, yours or not, in the last 2 hours. That is not remembered over a restart of the service. The first two steps do not depend on it. So a Pi whose Bluetooth hears others but cannot connect is not restarted by itself. It still gets the first two steps, and the alert still reports it: restart it by hand then.
 - If the service was killed while Bluetooth was off, or Bluetooth cannot be switched on again, the service switches it on when it starts, and tries again every minute until it works. So Bluetooth that you switch off by hand is switched on at the next start of the service, unless `recover = false`.
 - No step begins while a device is being talked to, or while the service is stopping. Open connections are ended first.
 - After a restart of the service `bluetooth` the adapter must be switched on by itself: `bluetoothctl show` must say `Powered: yes`. BlueZ does that by default from 5.65 on; with an older one set `AutoEnable=true` in `/etc/bluetooth/main.conf`.

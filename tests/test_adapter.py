@@ -334,3 +334,15 @@ async def test_what_is_sent_to_switch_on_an_adapter_that_is_off(dbus):
 
 async def test_no_adapter_is_never_on():
     assert await NoAdapter().switch_on() is False
+
+
+@pytest.mark.parametrize("bus", [Bus(adapters=()), Bus(fail=[("/", "managed")])])
+async def test_an_adapter_that_stays_away_is_told_once_an_hour(bus, caplog):
+    now, told = [1000.0], []
+    a = BluezAdapter(bus.open, mono=lambda: now[0])
+    for minute in range(121):
+        caplog.clear()
+        assert await a.switch_on() is False
+        told += [minute for r in caplog.records if r.levelname == "WARNING"]
+        now[0] += 60
+    assert told == [0, 60, 120]

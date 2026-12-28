@@ -134,7 +134,8 @@ recover = true
 recovery_command = []
 # And 15 minutes later this one, to restart the Pi, for example ["systemctl", "reboot"]
 # Only when the Pi has been up for 6 hours; 12, then 24 hours after reboots that did not help.
-# Never while any Bluetooth device is heard, also if none of yours can be connected to.
+# Not if any Bluetooth device, yours or not, was heard in the last 2 hours; a reading counts
+# too. So also not if devices are heard but none of yours can be connected to.
 reboot_command = []
 
 [notify]
