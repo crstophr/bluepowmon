@@ -76,6 +76,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "bleak" },
+    { name = "dbus-fast", marker = "sys_platform == 'linux'" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "starlette" },
@@ -93,6 +94,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "bleak" },
+    { name = "dbus-fast", marker = "sys_platform == 'linux'", specifier = ">=4" },
     { name = "httpx" },
     { name = "mcp", specifier = ">=2.4,<3" },
     { name = "starlette", specifier = ">=1.11,<2" },

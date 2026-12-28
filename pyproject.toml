@@ -11,6 +11,8 @@ license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "bleak",
+    # adapter.py imports it directly; bleak uses it on Linux too
+    "dbus-fast>=4; sys_platform == 'linux'",
     "httpx",
     "mcp>=2.4,<3",
     "starlette>=1.11,<2",
