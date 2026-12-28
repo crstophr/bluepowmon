@@ -378,7 +378,11 @@ def _check_url(key: str, url: str) -> None:
     try:
         parts = urlsplit(url)
         _ = parts.port  # ValueError if it is no number
-        ok = url.startswith(("http://", "https://")) and bool(parts.hostname)
+        # from the text itself, as urlsplit drops tabs and line breaks
+        scheme, _, rest = url.partition("://")
+        host = re.split("[/?#]", rest, maxsplit=1)[0].rpartition("@")[2]
+        ok = (scheme.lower() in ("http", "https") and bool(parts.hostname)
+              and not any(c.isspace() for c in host))
     except ValueError:
         ok = False
     if not ok:
@@ -420,6 +424,10 @@ def _validate(poll: PollConfig, notify: NotifyConfig) -> None:
     for key in ("ntfy_url", "deadman_url"):
         if url := getattr(notify, key):
             _check_url(f"notify.{key}", url)
+    if "#" in notify.deadman_url:
+        raise ConfigError(
+            'notify.deadman_url: must have no "#": what follows it would not be sent, nor '
+            "would deadman_fail_suffix")
     if "?" in notify.deadman_url and notify.deadman_fail_suffix:
         raise ConfigError(
             "notify.deadman_url: deadman_fail_suffix would be added to the part after the "
@@ -430,7 +438,7 @@ def _validate_alerts(name: str, alerts: dict[str, float]) -> None:
     from bluepowmon.options import _SILENCE  # imports us
 
     for key, value in alerts.items():
-        is_duration = key.endswith("_hold_s") or key in _SILENCE
+        is_duration = key.endswith("_s") or key in _SILENCE
         _bounded(f"{name}.{key}", value, 0 if is_duration else None)
 
 

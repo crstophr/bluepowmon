@@ -211,6 +211,9 @@ OUT_OF_RANGE = [
     ("[notify]\ndeadman_url = \"https://[made-up\"\n", "notify.deadman_url"),
     ("[notify]\ndeadman_url = \"https://ping.example/x?a=1\"\n", "notify.deadman_url"),
     ("[alerts]\nsoc_low_hold_s = -1\n", "alerts.soc_low_hold_s"),
+    ("[alerts]\ncold_blocked_long_s = -1\n", "alerts.cold_blocked_long_s"),
+    ("[battery.alerts]\ncold_blocked_long_s = -1\n", "battery.alerts.cold_blocked_long_s"),
+    ("[notify]\ndeadman_url = \"https://ping.example/x#a\"\n", "notify.deadman_url"),
     ("[alerts]\nbattery_silent = -1\n", "alerts.battery_silent"),
     ("[alerts]\ncharger_silent = -0.5\n", "alerts.charger_silent"),
     ("[battery.alerts]\nbattery_silent_urgent = -1\n", "battery.alerts.battery_silent_urgent"),
@@ -276,13 +279,34 @@ def test_mac_formats_are_the_same_device(tmp_path, address):
 @pytest.mark.parametrize("url", [
     "made-up.example/topic", "ftp://made-up.example/topic", "https://[made-up/topic",
     "https:///made-up/topic", " https://made-up.example/topic",
-    "https://made-up.example:topic/"])
+    "https://made-up.example:topic/", "https://made-up .example/topic",
+    "https://made-up.example /topic", "https://made-up.exa\\tmple/topic",
+    "https://user:pw@made-up.example\u00a0/topic", "https://made-up.example "])
 def test_url_errors_do_not_repeat_the_url(tmp_path, key, url):
     with pytest.raises(ConfigError, match=rf"^notify\.{key}: ") as err:
         load_config(write(tmp_path, BASE + f'[notify]\n{key} = "{url}"\n'))
     assert "made-up" not in str(err.value) and "topic" not in str(err.value)
     # nor does an exception behind it, which a traceback would show
     assert err.value.__context__ is None
+
+
+@pytest.mark.parametrize("key", ["ntfy_url", "deadman_url"])
+@pytest.mark.parametrize("url", [
+    "HTTPS://made-up.example/topic", "Http://made-up.example/a b", "https://[::1]:8080/topic",
+    "https://user:pw@made-up.example/topic"])
+def test_urls_that_work_are_accepted(tmp_path, key, url):
+    cfg = load_config(write(tmp_path, BASE + f'[notify]\n{key} = "{url}"\n'))
+    assert getattr(cfg.notify, key) == url
+
+
+@pytest.mark.parametrize("suffix", ["/fail", ""])
+def test_a_fragment_in_the_deadman_url_is_refused(tmp_path, suffix):
+    """It is not sent, and the suffix would become a part of it."""
+    text = '[notify]\ndeadman_url = "https://x.example/made-up#a"\n'
+    text += f'deadman_fail_suffix = "{suffix}"\n'
+    with pytest.raises(ConfigError, match='^notify.deadman_url: .*"#"') as err:
+        load_config(write(tmp_path, BASE + text))
+    assert "made-up" not in str(err.value)
 
 
 def test_a_query_in_the_deadman_url_needs_an_empty_suffix(tmp_path):

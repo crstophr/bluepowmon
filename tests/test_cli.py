@@ -237,6 +237,7 @@ def test_plain_http_is_warned_about_without_the_url(key, caplog):
     assert level == "WARNING" and f"notify.{key}" in message
     assert "push.example" not in message and "made-up-topic" not in message
     assert warned("https://push.example/made-up-topic") == []
+    assert warned("HTTPS://push.example/made-up-topic") == []
     assert warned("") == []
 
 

@@ -225,7 +225,7 @@ def warn_insecure(cfg: Config) -> None:
     """Warn about notification URLs that are sent in the clear, without showing them."""
     for key in ("ntfy_url", "deadman_url"):
         url = getattr(cfg.notify, key)
-        if url and not url.startswith("https://"):
+        if url and not url.lower().startswith("https://"):
             log.warning("notify.%s does not start with https://: others on the way can read "
                         "the address and what is sent to it", key)
 

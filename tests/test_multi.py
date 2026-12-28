@@ -688,6 +688,18 @@ async def test_back_off_does_not_look_like_a_stall(store, notified):
     await fleet.vt.drive(body(), DAY + 5000)
 
 
+def test_devices_behind_one_module_wait_for_each_other_however_it_is_written(store):
+    def limit(address):
+        fleet = Fleet(store)
+        fleet.charger("a", address="AA:BB:CC:DD:EE:01")
+        fleet.charger("b", address=address)
+        fleet.battery("c", address="AA:BB:CC:DD:EE:03")
+        return fleet.build().stall_after_s()
+
+    apart = limit("AA:BB:CC:DD:EE:02")
+    assert limit("aa-bb-cc-dd-ee-01") == limit("AA:BB:CC:DD:EE:01") > apart + 60
+
+
 async def test_silence_is_reported_on_time_though_the_device_is_asked_less_often(store):
     fleet = Fleet(store, urgent_repeat_s=3600)
     battery = Scripted(fleet, fleet.battery("b"), away=False)
