@@ -115,3 +115,9 @@ def test_net_unit_stop_waits_for_a_join_to_end():
 def test_net_unit_stop_does_not_kill_a_join_under_way():
     # the service gets the signal alone, so its nmcli goes on to the end
     assert service_section(NET_UNIT)["KillMode"] == "mixed"
+
+
+def test_net_unit_memory_is_limited():
+    sec = service_section(NET_UNIT)
+    assert sec["MemoryMax"] == "100M"
+    assert sec["MemorySwapMax"] == "0"  # MemoryMax does not count swap

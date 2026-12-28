@@ -18,6 +18,10 @@ TimeoutStopSec=240
 Restart=always
 RestartPreventExitStatus=78
 RestartSec=10
+# A leak ends and restarts this service instead of freezing the Pi. These need the
+# memory controller, as those of the main service do: see docs/bench-setup.md.
+MemoryMax=100M
+MemorySwapMax=0
 RuntimeDirectory=bluepowmon-net
 RuntimeDirectoryMode=0750
 StateDirectory=bluepowmon-net
