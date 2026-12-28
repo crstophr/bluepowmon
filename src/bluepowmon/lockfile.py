@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import stat
 from collections.abc import Iterator
 
 log = logging.getLogger(__name__)
@@ -18,9 +19,14 @@ class InUse(Exception):
 def _open(path: str) -> int:
     cloexec = getattr(os, "O_CLOEXEC", 0)  # not on Windows
     try:
-        return os.open(path, os.O_RDWR | os.O_CREAT | cloexec, 0o644)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | cloexec, 0o644)
     except PermissionError:  # made by another user; reading is enough for flock
         return os.open(path, os.O_RDONLY | cloexec)
+    # the umask can have taken away the right to read, for example in a snapshot run by root
+    with contextlib.suppress(OSError):  # a file of another user
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o644:
+            os.fchmod(fd, 0o644)
+    return fd
 
 
 @contextlib.contextmanager

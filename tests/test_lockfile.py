@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -87,12 +88,29 @@ def test_without_its_directory_it_goes_on_with_a_warning(tmp_path, caplog):
     assert entered and "without a lock" in caplog.text
 
 
+@needs_fcntl
+def test_the_file_can_be_read_by_all_whatever_the_umask(db):
+    """Else one made by root is of no use to the service."""
+    before = os.umask(0o077)
+    try:
+        with lockfile.hold(db):
+            pass
+        assert os.stat(db + ".lock").st_mode & 0o777 == 0o644
+        os.chmod(db + ".lock", 0o600)  # made by an earlier version
+        with lockfile.hold(db):
+            pass
+        assert os.stat(db + ".lock").st_mode & 0o777 == 0o644
+    finally:
+        os.umask(before)
+
+
 # --- these run everywhere, with a stand-in for fcntl ----------------------------------
 
 
 def fake_fcntl(monkeypatch, flock):
     monkeypatch.setitem(sys.modules, "fcntl",
                         types.SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4))
+    monkeypatch.setattr(os, "fchmod", lambda _fd, _mode: None, raising=False)  # not on Windows
 
 
 def test_a_held_lock_is_in_use(db, monkeypatch):
@@ -121,6 +139,24 @@ def test_a_file_system_without_locks_does_not_stop_it(db, monkeypatch, caplog):
     with lockfile.hold(db):
         entered = True
     assert entered and "without a lock" in caplog.text
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_file_is_made_readable_if_that_is_possible(db, monkeypatch, caplog, fails):
+    fake_fcntl(monkeypatch, lambda _fd, _how: None)
+    changed, entered = [], False
+
+    def fchmod(_fd, mode):
+        changed.append(mode)
+        if fails:
+            raise PermissionError(errno.EPERM, "not ours")
+
+    Path(db + ".lock").touch()
+    os.chmod(db + ".lock", 0o600)
+    monkeypatch.setattr(os, "fchmod", fchmod, raising=False)
+    with lockfile.hold(db):
+        entered = True
+    assert entered and changed == [0o644] and caplog.text == ""
 
 
 def test_an_error_while_it_is_held_is_passed_on(db, monkeypatch, caplog):
