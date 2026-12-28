@@ -17,7 +17,7 @@ def service_section():
 # How long starting and stopping take depends on the number of devices, so the
 # service asks for more time with every heartbeat. systemd honours that only if
 # the first request comes before the unit's own limit, and then expects the next
-# one within EXTEND_S. A heartbeat can be late while the database is pruned.
+# one within EXTEND_S. A heartbeat can be late while the disk is slow.
 
 def test_first_heartbeats_come_well_before_the_limits():
     for key in ("TimeoutStartSec", "TimeoutStopSec", "WatchdogSec"):

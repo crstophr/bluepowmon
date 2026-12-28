@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS hourly_redo (
 """
 
 HOUR_S = 3600
+DAY_S = 86400
 BACKUP_KEY = "backup"  # state key; see keeper.py
 DROP_ROWS = 2000  # summaries deleted at a time
 
@@ -101,6 +102,11 @@ DROP_ROWS = 2000  # summaries deleted at a time
 def hour_of(ts: float) -> int:
     """The start of its hour."""
     return int(ts // HOUR_S) * HOUR_S
+
+
+def _piece_end(oldest: float, limit: float, max_days: int | None) -> float:
+    """Up to where to prune in one go. An hour is never pruned in part."""
+    return limit if max_days is None else min(limit, hour_of(oldest) + max_days * DAY_S)
 
 
 def intact_from(db: sqlite3.Connection, device: str) -> int:
@@ -784,21 +790,38 @@ class Store:
 
     # --- retention --------------------------------------------------------
 
-    def prune(self, now: float, keep_days: int = 90) -> None:
-        """Roll detail rows older than the cutoff into hourly summaries, and
-        drop events that old.
+    def prune(self, now: float, keep_days: int = 90, *, max_days: int | None = None) -> bool:
+        """Roll readings from before the cutoff, a whole hour, into the summaries of
+        pruning, and drop events that old: all in one transaction.
 
+        With ``max_days`` each device loses only that many days, from its oldest reading on,
+        and so do the events. True if there is more that could be removed at once.
         ``keep_days`` 0 keeps every reading and event. See also keep_until_summarised.
         """
         if keep_days == 0:
-            return
-        cutoff = now - keep_days * 86400
-        with self._db:  # single transaction
-            for device in self.devices_in("battery"):
-                self._prune_battery(device, self._prune_to(device, cutoff))
-            for device in self.devices_in("charger"):
-                self._prune_charger(device, self._prune_to(device, cutoff))
-            self._db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+            return False
+        cutoff = hour_of(now - keep_days * DAY_S)
+        more = False
+        with self._db:
+            for table, roll_up in (("battery", self._prune_battery),
+                                   ("charger", self._prune_charger)):
+                for device in self.devices_in(table):
+                    limit = self._prune_to(device, cutoff)
+                    oldest = self.next_reading(table, device, 0)
+                    if oldest is not None and oldest < limit:
+                        roll_up(device, _piece_end(oldest, limit, max_days))
+                        oldest = self.next_reading(table, device, 0)
+                        more |= oldest is not None and oldest < limit
+            oldest = self._oldest_event()
+            if oldest is not None and oldest < cutoff:
+                self._db.execute("DELETE FROM events WHERE ts < ?",
+                                 (_piece_end(oldest, cutoff, max_days),))
+                oldest = self._oldest_event()
+                more |= oldest is not None and oldest < cutoff
+        return more
+
+    def _oldest_event(self) -> float | None:
+        return self._db.execute("SELECT MIN(ts) FROM events").fetchone()[0]
 
     def _prune_to(self, device: str, cutoff: float) -> float:
         """What is not summarised yet stays: afterwards only a few of the values are left."""

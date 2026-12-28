@@ -574,7 +574,8 @@ def test_short_buckets_use_summaries_only_before_the_oldest_reading(db):
     summarise(s, path, "battery", "battery", T0, T0 + 6 * HOUR)
     asked = (path, "battery", "battery", ["soc"], T0, T0 + 6 * HOUR, 36)
     assert [p["n"] for p in ask(*asked)["points"]] == [2] * 36
-    s.prune(T0 + 2 * HOUR + 1200 + 90 * DAY)
+    with s._db:
+        s._prune_battery("battery", T0 + 2 * HOUR + 1200)  # as earlier versions did
     got = ask(*asked)["points"]
     # the hour in which pruning stopped is summarised as a whole
     assert [(p["ts"] - T0, p["n"]) for p in got] == [

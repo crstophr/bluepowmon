@@ -1,7 +1,7 @@
 """The service: runs a monitor per device, and what they share.
 
 Every battery and charger has a DeviceMonitor (monitor.py) with a loop of its own.
-Beside them run a delivery loop (alerts out, old readings pruned, dead-man ping)
+Beside them run a delivery loop (alerts out, dead-man ping)
 and a heartbeat for systemd. All timers use the injected monotonic clock; the wall
 clock only stamps readings and events. The Store is used from the event-loop
 thread only.
@@ -64,7 +64,6 @@ from bluepowmon.store import Store
 
 log = logging.getLogger(__name__)
 
-PRUNE_EVERY_S = 3600
 INTERNAL_ERROR_AFTER = 3  # consecutive failures of one poll stage raise internal_error
 INTERNAL_ERROR_KEY = "internal_error"
 DATABASE_KEY = "database_unavailable"
@@ -215,7 +214,6 @@ class Service:
         self._delivering: asyncio.Task | None = None
         self._dispatcher = dispatcher
         self._delivered_at = mono()  # when the last delivery round ended
-        self._pruned_at: float | None = None
         self._deadman_at: float | None = None
         self._internal_sent_at: float | None = None  # internal_error active since/last repeat
         self._stalled: frozenset[str] = frozenset()  # as last logged
@@ -674,10 +672,6 @@ class Service:
     async def deliver(self) -> None:
         """One round of everything that is not about a single device."""
         mono, wall = self._mono(), self._wall()
-        with self.stages.stage("prune"):
-            if self._pruned_at is None or mono - self._pruned_at >= PRUNE_EVERY_S:
-                self._pruned_at = mono
-                self._store.prune(wall, keep_days=self.config.keep_days)
         self.delivery.start_round()
         with self.stages.stage("enqueue"):
             await self.delivery.push()

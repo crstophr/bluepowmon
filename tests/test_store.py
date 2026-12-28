@@ -510,6 +510,101 @@ def test_prune_keep_days_sets_the_cutoff(store):
     assert store.latest_battery("battery") is None
 
 
+def test_the_cutoff_is_a_whole_hour(store):
+    hour = 100 * DAY + 7 * HOUR
+    for ts in (hour - 1, hour, hour + 1700):
+        store.add_battery("battery", bat(float(ts)))
+        store.add_charger("charger", chg(float(ts)))
+        store.add_event(float(ts), "", "a", "info", "note", "x")
+    assert store.prune(hour + 1800 + 90 * DAY) is False
+    assert store.next_reading("battery", "battery", 0) == hour
+    assert store.next_reading("charger", "charger", 0) == hour
+    assert len(store.events(0)) == 2
+    assert store.intact_from("battery") == hour
+
+
+def kept(store):
+    """Days with readings of the battery and of the charger, and with events."""
+    return [sorted({int(ts // DAY) for ts, in store._db.execute(f"SELECT ts FROM {table}")})
+            for table in ("battery", "charger", "events")]
+
+
+def in_all(store, table):
+    """Readings that are there or in a summary of pruning."""
+    return store._db.execute(f"SELECT (SELECT COUNT(*) FROM {table}) + "
+                             f"(SELECT COALESCE(SUM(n), 0) FROM {table}_hourly)").fetchone()[0]
+
+
+def test_prune_takes_one_day_at_a_time(store):
+    for day in range(12):
+        for hour in range(0, 24, 5):
+            store.add_battery("battery", bat(float(day * DAY + hour * HOUR)))
+            store.add_charger("charger", chg(float(day * DAY + hour * HOUR)))
+            store.add_event(float(day * DAY + hour * HOUR), "", "a", "info", "note", "x")
+    now = 15 * DAY  # ten of the days are old
+    for call in range(1, 11):
+        assert store.prune(now, keep_days=5, max_days=1) is (call < 10)
+        assert kept(store) == [list(range(call, 12))] * 3
+        assert store.intact_from("battery") == (call - 1) * DAY + 21 * HOUR
+        assert in_all(store, "battery") == in_all(store, "charger") == 60
+    changes = store._db.total_changes
+    assert store.prune(now, keep_days=5, max_days=1) is False
+    assert kept(store) == [[10, 11]] * 3 and store._db.total_changes == changes
+
+
+def test_each_device_loses_its_own_oldest_day(store):
+    for ts in (3 * HOUR + 60, DAY + 3 * HOUR - 1, DAY + 3 * HOUR):  # a day from the first hour on
+        store.add_battery("a", bat(float(ts)))
+    for day in (50, 90):  # and nothing between them
+        store.add_battery("b", bat(float(day * DAY)))
+    store.add_event(70.0 * DAY, "", "a", "info", "note", "x")
+    assert store.prune(200 * DAY, max_days=1) is True
+    assert store.next_reading("battery", "a", 0) == DAY + 3 * HOUR
+    assert store.next_reading("battery", "b", 0) == 90 * DAY
+    assert store.events(0) == []
+    assert store.prune(200 * DAY, max_days=1) is False
+    assert store.devices_in("battery") == []
+
+
+def test_prune_waits_for_the_summaries(store):
+    for hour in range(72):
+        store.add_battery("battery", bat(float(hour * HOUR)))
+    store.keep_until_summarised = {"battery": "sig"}
+    assert store.prune(100 * DAY, max_days=1) is False  # nothing that could go now
+    assert store.next_reading("battery", "battery", 0) == 0
+    store.add_hourly("battery", [], 30 * HOUR, "sig", replaces=(0, 72 * HOUR))
+    assert store.prune(100 * DAY, max_days=1) is True
+    assert store.next_reading("battery", "battery", 0) == 24 * HOUR
+    store.add_battery("battery", bat(26 * HOUR + 60.0))  # that hour is to be done again
+    assert store.prune(100 * DAY, max_days=1) is False
+    assert store.next_reading("battery", "battery", 0) == 26 * HOUR
+    store.add_hourly("battery", [], 30 * HOUR, "sig", replaces=(26 * HOUR, 27 * HOUR))
+    assert store.prune(100 * DAY, max_days=1) is False
+    assert store.next_reading("battery", "battery", 0) == 30 * HOUR
+
+
+def test_a_day_goes_as_a_whole_or_not_at_all(tmp_path):
+    s = Store(str(tmp_path / "x.db"))
+    try:
+        for day in range(3):
+            s.add_battery("battery", bat(float(day * DAY)))
+            s.add_charger("charger", chg(float(day * DAY)))
+        assert s.prune(100 * DAY, max_days=1) is True
+        s._db.execute("CREATE TRIGGER fails BEFORE DELETE ON charger "
+                      "BEGIN SELECT RAISE(ABORT, 'no'); END")
+        with pytest.raises(sqlite3.DatabaseError, match="no"):
+            s.prune(100 * DAY, max_days=1)
+        s.close()
+        s = Store(str(tmp_path / "x.db"))
+        assert kept(s)[:2] == [[1, 2]] * 2 and s.intact_from("battery") == HOUR
+        s._db.execute("DROP TRIGGER fails")
+        assert s.prune(100 * DAY, max_days=1) is True  # goes on where it was
+        assert s.prune(100 * DAY, max_days=1) is False
+        assert kept(s)[:2] == [[], []] and in_all(s, "battery") == in_all(s, "charger") == 3
+    finally:
+        s.close()
+
+
 def test_prune_keep_days_zero_keeps_every_reading(store):
     now = 5000 * DAY
     store.add_battery("battery", bat(10 * DAY, soc=30))
@@ -1139,12 +1234,13 @@ def test_summaries_of_pruned_readings_are_for_good(tmp_path):
             s.add_battery("battery", bat(hour * HOUR + 1))
         s.add_hourly("battery", [summary(h) for h in range(10, 15)], 15 * HOUR, "sig")
         assert s.intact_from("battery") == 0
-        s.prune(12 * HOUR + 60 + DAY, keep_days=1)  # in the hour 12
+        with s._db:
+            s._prune_battery("battery", 12 * HOUR + 60)  # in the hour 12, as versions before did
         for _ in range(2):
             for ts in (3 * HOUR, 11 * HOUR, 12 * HOUR + 99):
                 s.add_battery("battery", bat(ts))
             assert s.intact_from("battery") == 13 * HOUR and s.hours_to_redo("battery") == []
-            s.prune(12 * HOUR + 60 + DAY, keep_days=1)
+            s.prune(13 * HOUR + DAY, keep_days=1)
             s.close()
             s = Store(p)
         s.add_hourly("battery", [summary(h, 9.0) for h in range(10, 15)], 15 * HOUR, "sig",

@@ -1672,17 +1672,6 @@ async def test_the_heartbeat_looks_at_the_clock_too(clock, store):
     assert rig.svc._rt.clock.trusted
 
 
-# --- retention ---------------------------------------------------------------
-
-@pytest.mark.parametrize("keep_days, kept", [(0, True), (7, False), (30, True)])
-async def test_keep_days_from_the_config_sets_what_is_pruned(clock, store, keep_days, kept):
-    old = WALL0 - 20 * 86400
-    store.add_battery("battery", replace(bat(33), ts=old))
-    rig = Rig(clock, store, replace(config(), keep_days=keep_days), FakeBattery([bat(55)]))
-    await rig.polls(1)
-    assert (store.soc_at_or_before("battery", old) == 33) is kept
-
-
 # --- internal failures ---------------------------------------------------------
 
 class SpyStore:

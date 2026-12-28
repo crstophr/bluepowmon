@@ -1,6 +1,6 @@
 """Looks after the database while the service runs: takes it back once it can be opened,
-makes the regular backups, replaces a damaged one by the newest good backup, and keeps the
-hourly summaries up to date.
+makes the regular backups, replaces a damaged one by the newest good backup, keeps the
+hourly summaries up to date and removes old readings.
 
 A database that cannot be opened (card read-only or full, permissions) must not end the
 service. It then goes on with one in memory, and the Keeper tries the file again. So it does
@@ -56,6 +56,7 @@ CUT_OFF_WAIT_S = 3600  # after the start, if a repair did not end in an earlier 
 DOUBT_S = 3600  # after damage that a second look did not confirm, before the next one
 SUMMARY_WAIT_S = 5  # at least, between two pieces of the hourly summaries...
 SUMMARY_WAIT_TIMES = 4  # ...and as many times as long as the last piece took
+PRUNE_WAIT_S = 300  # between two days of old readings that are removed
 CHECKPOINT_PIECES = 4  # that many add about 750 pages to the WAL; see store.checkpoint
 # BACKUP_KEY: {"last": last_backup, "last_good": time, "started": time while one is being made,
 # "alerts": the texts of those active, by key, "own": the names of the backups of this
@@ -212,11 +213,14 @@ class Keeper:
 
     async def run(self, stop: asyncio.Event) -> None:
         """A round every ROUND_S, and at once when the database is found damaged, until
-        ``stop`` is set. The summaries are made between the rounds. Never raises."""
-        more = False
+        ``stop`` is set. The summaries are made between the rounds, and then old readings
+        are removed. All one after the other, so none of it meets a backup or an exchange of
+        the database half-way. Never raises."""
+        more = old_left = False
         while not stop.is_set():
             if not more:
-                await wait_first(self._sleep(ROUND_S), stop, self._wake)
+                await wait_first(
+                    self._sleep(PRUNE_WAIT_S if old_left else ROUND_S), stop, self._wake)
             if stop.is_set():
                 return
             self._wake.clear()
@@ -225,6 +229,7 @@ class Keeper:
             except Exception:
                 log.exception("the look after the database failed")
             more = await self.summarise(stop)
+            old_left = await self.prune()
 
     async def round(self) -> None:
         """One look at the database."""
@@ -515,7 +520,7 @@ class Keeper:
         for monitor in self._service.devices.values():
             hours = rollup.SLICE_HOURS
             try:
-                while self._can_summarise():
+                while self._can_work():
                     if not self._is_due(monitor):
                         self._summaries_work(monitor.name)
                         break
@@ -523,7 +528,7 @@ class Keeper:
                         await wait_first(self._sleep(wait), stop, self._wake)
                         if self._mono() >= until:
                             return True
-                        if stop.is_set() or not self._can_summarise():
+                        if stop.is_set() or not self._can_work():
                             return False
                     begun = self._mono()
                     hours = await self._summarise_piece(monitor, hours)
@@ -556,9 +561,10 @@ class Keeper:
         if self._service.summaries_failing.pop(name, None) is not None:
             log.info("the hourly summaries of %s are made again", name)
 
-    def _can_summarise(self) -> bool:
-        """The clock says which hours are complete. If it proves wrong later, the hours of
-        the readings with the right time are summarised again."""
+    def _can_work(self) -> bool:
+        """On the summaries or old readings. The clock says which hours are complete. If it
+        proves wrong later, the hours of the readings with the right time are summarised
+        again. What it costs then to have removed readings: see prune."""
         return not (self._service.stopping or self._wake.is_set() or self._store.in_memory
                     or self._store.damaged is not None) and self._service.look_at_clock()
 
@@ -650,6 +656,32 @@ class Keeper:
 
     def _stopping(self) -> bool:
         return self._service.stopping
+
+    # --- old readings --------------------------------------------------------------------
+
+    async def prune(self) -> bool:
+        """Remove what is older than ``keep_days``, of each device one day at most. True if
+        there is more; then the next day follows after PRUNE_WAIT_S. Never raises.
+
+        One long transaction would hold up the event loop, and with it the control of
+        charging, and fill the card with its WAL. Nothing is saved about the progress: the
+        oldest reading tells it.
+
+        A clock that is wrong but steady cannot be told. While it is ahead this removes a day
+        of readings every 5 minutes at most, and their hourly summaries stay. After a jump
+        nothing is removed until the clock is trusted again.
+
+        The pages that become free are used again, so the file does not shrink. No VACUUM: it
+        needs the space of the database twice and blocks everything meanwhile."""
+        with self._service.stages.stage("prune"):  # so that failing again and again is told
+            if not self._can_work():
+                return False
+            more = self._store.prune(
+                self._service.now(), self._service.config.keep_days, max_days=1)
+            if more:  # else SQLite does it some time, as with all that is written
+                await asyncio.to_thread(checkpoint, self._path)
+            return more
+        return False
 
     # --- backups -----------------------------------------------------------------------
 

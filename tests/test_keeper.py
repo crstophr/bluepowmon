@@ -2029,13 +2029,18 @@ async def test_the_loop_goes_on_with_the_summaries_after_a_round(hourly):
 
     async def summarise(_stop):
         did.append("summaries")
-        if len(did) == 6:
-            stop.set()
         return len(did) == 2
 
-    s.keeper.round, s.keeper.summarise = a_round, summarise
+    async def prune():
+        did.append("prune")
+        if len(did) == 12:
+            stop.set()
+        return len(did) == 9
+
+    s.keeper.round, s.keeper.summarise, s.keeper.prune = a_round, summarise, prune
     await s.keeper.run(stop)
-    assert did == ["round", "summaries"] * 3 and s.waits == [ROUND_S] * 2
+    assert did == ["round", "summaries", "prune"] * 4
+    assert s.waits == [ROUND_S, ROUND_S, keeper_module.PRUNE_WAIT_S]
 
 
 async def test_damage_or_the_end_breaks_the_catching_up_off(hourly, monkeypatch):
@@ -2146,14 +2151,19 @@ async def test_changed_fields_start_again(hourly, monkeypatch):
         assert db.execute("SELECT DISTINCT field FROM hourly").fetchall() == [("soc",)]
 
 
+def half_pruned(s, hour):
+    """Pruned up to a time within an hour, as earlier versions did."""
+    with s.store._db:
+        s.store._prune_battery("battery", FIRST + hour * HOUR)
+
+
 async def test_old_summaries_are_taken_over(hourly, monkeypatch):
     s = hourly
     monkeypatch.setattr(rollup, "OLD_HOURS", 4)
     for hour in range(10):
         s.at(hour, soc=20)
         s.at(hour + 0.75, soc=40)
-    s.store.keep_until_summarised = ()  # as the version before
-    s.store.prune(FIRST + 9.5 * HOUR + DAY_S, keep_days=1)  # in the middle of the last hour
+    half_pruned(s, 9.5)  # in the middle of the last hour
     s.goto(12)
     await s.summarise()
     assert s.hours() == {**dict.fromkeys(range(9), 30.0), 9: 40}  # its readings win
@@ -2388,7 +2398,7 @@ async def test_the_hour_where_pruning_stopped_keeps_its_summary(hourly):
             s.at(hour + quarter / 4, soc=quarter * 10)
     s.goto(48)
     await s.summarise()
-    s.store.prune(FIRST + 10.6 * HOUR + DAY_S, keep_days=1)
+    half_pruned(s, 10.6)
     before = rows(s)
     s.at(10.9, soc=30)
     s.at(11.9, soc=65)
@@ -2447,8 +2457,7 @@ async def test_a_takeover_that_was_broken_off_goes_on_past_a_stray_reading(hourl
     monkeypatch.setattr(rollup, "OLD_HOURS", 4)
     for hour in range(12):
         s.at(hour, soc=20)
-    s.store.keep_until_summarised = {}
-    s.store.prune(FIRST + 10.5 * HOUR + DAY_S, keep_days=1)
+    half_pruned(s, 10.5)
     s.at(6.5, soc=90)
     s.goto(12)
     s.on_wait = s.keeper._wake.set
@@ -2457,3 +2466,136 @@ async def test_a_takeover_that_was_broken_off_goes_on_past_a_stray_reading(hourl
     s.on_wait = lambda: None
     await s.summarise()
     assert s.hours() == dict.fromkeys(range(12), 20)
+
+
+# --- old readings are removed ------------------------------------------------------------------
+
+def days_left(s):
+    """Days after FIRST with readings, as another process sees them."""
+    with contextlib.closing(sqlite3.connect(s.path)) as db:
+        return sorted({int(ts - FIRST) // DAY_S for ts, in db.execute("SELECT ts FROM battery")})
+
+
+async def old_readings(s, days=10, keep_days=3):
+    """All summarised, and the clock is at the end of them."""
+    s.svc.config = replace(s.svc.config, keep_days=keep_days)
+    for hour in range(0, days * 24, 6):
+        s.at(hour)
+    s.goto(days * 24)
+    await all_done(s)
+    s.waits.clear()
+
+
+async def test_pruning_goes_on_until_done(hourly):
+    s = hourly
+    await old_readings(s)
+    before, stop, left = rows(s), asyncio.Event(), []
+
+    def on_wait():
+        left.append(days_left(s))
+        if len(left) == 8:
+            stop.set()
+
+    s.on_wait = on_wait
+    await s.keeper.run(stop)
+    assert left == [list(range(n, 10)) for n in range(8)]
+    # that all is done is known after the seventh day
+    assert s.waits == [ROUND_S, *[keeper_module.PRUNE_WAIT_S] * 6, ROUND_S]
+    assert rows(s) == before  # the summaries stay
+
+
+async def test_pruning_goes_on_after_a_restart(hourly):
+    s = hourly
+    await old_readings(s)
+    assert [await s.keeper.prune() for _ in range(3)] == [True] * 3
+    s.restart()
+    assert await s.keeper.prune() is False and days_left(s) == list(range(3, 10))
+    s.passes(300)
+    assert [await s.keeper.prune() for _ in range(4)] == [True] * 3 + [False]
+    assert days_left(s) == [7, 8, 9]
+
+
+async def test_nothing_is_pruned_before_the_clock_is_trusted(hourly):
+    s = hourly
+    await old_readings(s, keep_days=30)
+    s.clock.wall_t += 400 * DAY_S
+    s.restart()
+    for minute in range(10):
+        if minute == 2:
+            s.clock.wall_t -= 400 * DAY_S  # network time
+        assert await s.keeper.prune() is False
+        s.clock.advance(60)
+    assert days_left(s) == list(range(10))
+
+
+async def test_a_jump_of_the_clock_stops_pruning_at_once(hourly):
+    s = hourly
+    await old_readings(s)
+    assert await s.keeper.prune() is True
+    s.clock.wall_t += 400 * DAY_S  # nobody has looked at the clock since
+    assert await s.keeper.prune() is False and days_left(s) == list(range(1, 10))
+
+
+@pytest.mark.parametrize(("keep_days", "first"), [(0, 0), (30, 0), (8, 2)])
+async def test_keep_days_sets_what_is_pruned(hourly, keep_days, first):
+    s = hourly
+    await old_readings(s, keep_days=keep_days)
+    while await s.keeper.prune():
+        pass
+    assert days_left(s) == list(range(first, 10))
+
+
+async def test_nothing_is_pruned_while_the_database_is_exchanged_or_at_the_end(hourly):
+    s = hourly
+    await old_readings(s)
+    s.keeper._wake.set()  # damage was noticed: the round comes first
+    assert await s.keeper.prune() is False
+    s.keeper._wake.clear()
+    s.svc._rt.stop.set()
+    assert await s.keeper.prune() is False
+    s.svc._rt.stop.clear()
+    assert days_left(s) == list(range(10))
+    file, memory = s.store._db, Store(":memory:")
+    memory.add_battery("battery", replace(bat(), ts=float(FIRST)))
+    s.store._db, s.store.in_memory = memory._db, True
+    assert await s.keeper.prune() is False
+    assert s.store.next_reading("battery", "battery", 0) == FIRST
+    s.store._db, s.store.in_memory = file, False
+    memory.close()
+
+
+async def test_pruning_that_keeps_failing_is_told(hourly, monkeypatch):
+    s = hourly
+    await old_readings(s)
+
+    def fails(*args, **kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "prune", fails)
+        for _ in range(3):
+            assert await s.keeper.prune() is False
+        await s.svc.deliver()
+        [event] = s.rig.raised("internal_error")
+        assert "prune" in event.message and "full" in event.message
+    assert await s.keeper.prune() is True
+    await s.svc.deliver()
+    assert s.events("internal_error") == ["raised", "cleared"]
+
+
+async def test_the_wal_is_emptied_in_the_thread_while_pruning(hourly, monkeypatch):
+    s = hourly
+    await old_readings(s)
+    real, threads = keeper_module.checkpoint, []
+
+    def checkpoint(path):
+        real(path)
+        threads.append(threading.current_thread() is threading.main_thread())
+        with contextlib.closing(sqlite3.connect(f"file:{path}?immutable=1", uri=True)) as db:
+            threads.append(db.execute("SELECT MIN(ts) FROM battery").fetchone()[0])
+
+    monkeypatch.setattr(keeper_module, "checkpoint", checkpoint)
+    while await s.keeper.prune():
+        pass
+    # what is left is in the file itself each time; a small rest is left to SQLite
+    assert threads == [x for day in range(1, 7) for x in (False, FIRST + day * DAY_S + 7.0)]
