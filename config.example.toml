@@ -159,7 +159,8 @@ deadman_fail_suffix = "/fail"
 # or the present length of a silence. An alert that keeps coming back (raised 3 times
 # within 6 hours) is one alert until it has stayed away for 6 hours; an urgent one is
 # sent when it comes back, at most once in this time, and repeated while its cause is present.
-# After a restart it is sent at once if its cause is there at the first reading.
+# After a restart it is sent at once if its cause is there at the first reading, unless it
+# is known to have been sent within the last hour.
 urgent_repeat_s = 1800
 
 [alerts]

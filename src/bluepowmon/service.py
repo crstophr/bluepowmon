@@ -72,6 +72,7 @@ INTERNAL_ERROR_KEY = "internal_error"
 DATABASE_KEY = "database_unavailable"
 NOT_KEPT_KEY = "state_not_kept"
 KEPT_UNREAD_KEY = "kept_options_unread"
+MODE_CHANGED_KEY = "mode_changed_back"
 STUCK_KEY = "kept_file_not_removed"
 # systemd is told every HEARTBEAT_S that all is well. While starting and stopping,
 # which take longer the more devices there are, each heartbeat also asks for
@@ -190,7 +191,10 @@ class Service:
         # what that left, while this run has not had the database; see Kept.base
         self._carried: Kept | None = None
         self._kept_unread = False  # see kept_options_unread
-        self.mode_unsure: set[str] = set()  # see kept_options_unread
+        self.mode_unsure: set[str] = set()  # see kept_options_unread and _show_changed_back
+        # the modes in force that came from an old file, until the saved ones apply
+        self._outdated_modes: dict[str, str] = {}
+        self._changed_back: dict[str, tuple[str, str]] = {}  # (from, to) of these batteries
         self._taking_over = False  # see database_returned
         self._file = cfg  # as in the config file; options are always applied to this
         self._store = store
@@ -318,8 +322,11 @@ class Service:
     def may_confirm(self, target: str, key: str) -> bool:
         """Whether the saved value of an option may be another one than that in force. Then
         setting the present value says that it is right, and so does removing an override
-        that is not in force."""
-        return (self.saved_options_due or self._options_unread
+        that is not in force. While the database is away, what an earlier run left in the file
+        may be older than what the database has; but not what has been set in this run."""
+        if self.database_error is not None and (target, key) in self._changed_here:
+            return False
+        return (self.saved_options_due or self._options_unread or self._carried is not None
                 or (target, key) in self.waiting_options()
                 or (key == "mode" and target in self.mode_unsure))
 
@@ -441,9 +448,12 @@ class Service:
             self._changed_here.add((target, key))
         self._use(target, options, cfg)
         self.keep_safe()
-        if key == "mode" and target in self.mode_unsure:
-            self.mode_unsure.discard(target)
-            self._show_unsure()
+        if key == "mode":
+            self._outdated_modes.pop(target, None)
+            if target in self.mode_unsure:
+                self.mode_unsure.discard(target)
+                self._show_unsure()
+                self._show_changed_back()
         log.info("%s: option %s: %s", target, key, "removed" if value is None else value)
 
     def _file_device(self, name: str) -> Device:
@@ -595,6 +605,22 @@ class Service:
         self._changed = set(self._changed_here)
         if done != kept.id:
             self._changed |= kept.changed_since
+        self._outdated_modes = {
+            b.name: b.mode.value for b in self.batteries
+            if _controllable(b.driver) and (b.name, "mode") not in self._changed}
+
+    def _show_changed_back(self) -> None:
+        """The mode of a battery is another one since the database opened, and nobody has asked
+        for that. This stays until its mode is set, also to the one in force, or this run ends."""
+        self._changed_back = {
+            name: modes for name, modes in self._changed_back.items() if name in self.mode_unsure}
+        changes = "; ".join(f"{name}: from {old} to {new}"
+                            for name, (old, new) in sorted(self._changed_back.items()))
+        self.alerts.set(
+            MODE_CHANGED_KEY, Tier.WARNING, "mode changed without a request", None if not changes
+            else "When the database could be opened, the mode saved in it came into force "
+            f"({changes}). Until then the service used an older one from the file beside the "
+            "database. Set the mode, also if the present one is right")
 
     def _forget_changes(self) -> None:
         self._changed.clear()
@@ -765,6 +791,12 @@ class Service:
         except Exception:
             log.exception("the saved options could not be applied")
             self._note_unread()  # so that _save_options keeps them
+        before, self._outdated_modes = self._outdated_modes, {}
+        for name, old in before.items():
+            if (new := self.devices[name].mode.value) != old:
+                self._changed_back[name] = (old, new)
+                self.mode_unsure.add(name)
+        self._show_changed_back()
 
     def _apply_saved_options(self, saved: dict[str, Any]) -> None:
         for target in (SERVICE, *self.devices):

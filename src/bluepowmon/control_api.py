@@ -268,6 +268,11 @@ def _reason(d: Decision, m: BatteryMonitor) -> str:
     if m.limits_refused is not None:
         why += ("; charging is switched neither on nor off at the moment, because the battery "
                 "reports cold limits that are not accepted")
+    elif d.cold_blocked and m.first_warm_due:
+        why += "; held back until the first reading at or above the battery's recover temperature"
+        if m.limits is not None:
+            why += f" ({m.limits.recover_c:g} C)"
+        why += ", because nothing is saved about this battery yet"
     elif d.cold_blocked:
         why += ("; held back because the cells are too cold, or their temperature or limit "
                 "is not known")

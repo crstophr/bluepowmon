@@ -2,6 +2,7 @@
 with the options, which also says that the cold state is not known. Each start here is
 `bluepowmon run`."""
 import asyncio
+import contextlib
 import errno
 import json
 import os
@@ -1222,6 +1223,34 @@ def test_no_battery_is_charged_between_trip_and_recover_whatever_is_lost(
         assert expected or battery.writes == []  # nor at the end
 
 
+@pytest.mark.parametrize("new", [True, False], ids=["new install", "new battery"])
+def test_the_status_says_what_a_battery_waits_for_about_which_nothing_is_saved(
+        tmp_path, monkeypatch, no_wait, new):
+    seen = []
+
+    def look(svc):
+        device = ControlApi(svc, svc._store, "x.db").status()["devices"]["battery"]
+        seen.append(device["decision"]["reason"])
+
+    first = ("held back until the first reading at or above the battery's recover temperature "
+             "(2 C), because nothing is saved about this battery yet")
+    cool = tmp_path / "cool"
+    if not new:
+        Store(str(tmp_path / "x.db")).close()
+    assert run_once(tmp_path, monkeypatch, between(), look) == []
+    assert first in seen[0]
+    # afterwards the latch is saved, as that of any cold battery
+    assert run_once(tmp_path, monkeypatch, between(), look) == []
+    assert "held back because the cells are too cold" in seen[1] and first not in seen[1]
+    cool.mkdir()
+    run_once(cool, monkeypatch, FakeBattery([bat(45, on=False, temp=2.0)]), look)
+    assert "held back" not in seen[2]
+    with monkeypatch.context() as patch:  # then it is not known what is saved
+        cannot_open(patch)
+        run_once(cool, patch, between(), look)
+    assert "held back because the cells are too cold" in seen[3] and first not in seen[3]
+
+
 # --- the latch and the command -----------------------------------------------------------------
 
 @pytest.mark.parametrize("database", ["good", "refuses", "away"])
@@ -1492,6 +1521,145 @@ def test_an_old_file_that_cannot_be_deleted_does_not_make_its_mode_the_saved_one
     assert json.loads(state_of(tmp_path, "options"))["battery"] == {
         "mode": "storage", "low_soc": 41, **changed}
     assert not path.exists()
+
+
+def old_file_and_newer_database(folder):
+    """The file was taken over, and it could be neither removed nor emptied."""
+    warm_database(folder, safety_done="a")
+    kept(folder, options={"battery": {"mode": "travel"}})
+
+
+def after_the_return(patch, look):
+    """Call it once the run has the database again."""
+    real = service.Service.database_returned
+
+    def returned(self):
+        real(self)
+        look(self)
+
+    patch.setattr(service.Service, "database_returned", returned)
+
+
+def mode_state(svc):
+    battery = ControlApi(svc, svc._store, "x.db").status()["devices"]["battery"]
+    return battery["mode"], battery["mode_unsure"], [
+        a["key"] for a in svc.alerts.active() if a["key"] != "database_unavailable"]
+
+
+def set_mode(svc, mode):
+    """As the page does it."""
+    api = ControlApi(svc, svc._store, "x.db")
+
+    async def change():
+        found = await api.propose("battery", "mode", mode)
+        return (await api.apply(found["change_id"]))["result"]
+
+    coro = change()  # nothing in it waits for an option
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return done.value
+    raise AssertionError("it waits")
+
+
+def test_the_old_mode_can_be_confirmed_while_the_database_is_away(
+        tmp_path, monkeypatch, no_wait):
+    old_file_and_newer_database(tmp_path)
+    seen = []
+
+    def confirm(svc):
+        seen.append(mode_state(svc))
+        assert set_mode(svc, "travel") == "applied"
+        seen.append(mode_state(svc))
+        with pytest.raises(ApiError, match="already"):
+            set_mode(svc, "travel")
+
+    with monkeypatch.context() as patch:
+        after_the_return(monkeypatch, lambda svc: seen.append(mode_state(svc)))
+        cannot_open(patch)
+        run_until_it_opens(tmp_path, patch, warm(), confirm)
+    assert seen == [("travel", True, []), ("travel", False, []), ("travel", False, [])]
+    assert json.loads(state_of(tmp_path, "options"))["battery"]["mode"] == "travel"
+
+
+def test_the_mode_can_be_confirmed_once_more_if_the_options_cannot_be_read_when_it_opens(
+        tmp_path, monkeypatch, no_wait):
+    """That saves it at once, although it has been set while the database was away."""
+    old_file_and_newer_database(tmp_path)
+    seen, real = [], service.Service._read_options
+
+    def look(svc):
+        monkeypatch.setattr(service.Service, "_read_options", real)
+        seen.append(mode_state(svc)[:2])
+        assert set_mode(svc, "travel") == "applied"
+        seen.append(json.loads(svc._store.get_state("options"))["battery"])
+
+    def fails(self):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    after_the_return(monkeypatch, look)
+    with monkeypatch.context() as patch:
+        cannot_open(patch)
+        run_until_it_opens(tmp_path, patch, warm(), lambda svc: (
+            set_mode(svc, "travel"), monkeypatch.setattr(service.Service, "_read_options", fails)))
+    assert seen == [("travel", True), {"mode": "travel", "low_soc": 41}]
+
+
+@pytest.mark.parametrize("mode", ["storage", "travel"])
+def test_a_mode_that_changes_when_the_database_opens_is_told(
+        tmp_path, monkeypatch, no_wait, mode):
+    """Nobody has asked for it. It ends when the mode is set, also to the one in force."""
+    old_file_and_newer_database(tmp_path)
+    seen = []
+
+    def look(svc):
+        seen.append(mode_state(svc))
+        [text] = [a["message"] for a in svc.alerts.active() if a["key"] == "mode_changed_back"]
+        assert "battery: from travel to storage" in text
+        svc.set_option("battery", "low_soc", 42)
+        seen.append(mode_state(svc))
+        assert set_mode(svc, mode) == "applied"
+        seen.append(mode_state(svc))
+
+    after_the_return(monkeypatch, look)
+    with monkeypatch.context() as patch:
+        cannot_open(patch)
+        run_until_it_opens(tmp_path, patch, warm())
+    told = ("storage", True, ["mode_changed_back"])
+    assert seen == [told, told, (mode, False, [])]
+    assert json.loads(state_of(tmp_path, "options"))["battery"]["mode"] == mode
+    with contextlib.closing(sqlite3.connect(tmp_path / "x.db")) as db:
+        events = [kind for (kind,) in db.execute(
+            "SELECT kind FROM events WHERE key = 'mode_changed_back' ORDER BY rowid")]
+    assert events == ["raised", "cleared"]
+
+
+def test_a_mode_from_a_file_that_the_database_needs_changes_nothing_when_it_opens(
+        tmp_path, monkeypatch, no_wait):
+    warm_database(tmp_path, safety_done="b")
+    kept(tmp_path, options={"battery": {"mode": "travel"}})
+    seen = []
+    after_the_return(monkeypatch, lambda svc: seen.append(mode_state(svc)))
+    with monkeypatch.context() as patch:
+        cannot_open(patch)
+        run_until_it_opens(tmp_path, patch, warm(), lambda svc: seen.append(mode_state(svc)))
+    assert seen == [("travel", True, []), ("travel", False, [])]  # it cannot know before
+
+
+@pytest.mark.parametrize("change", [("low_soc", 33), ("mode", "travel")])
+def test_a_change_of_an_earlier_run_without_the_database_is_kept_when_it_opens(
+        tmp_path, monkeypatch, no_wait, change):
+    """Although the file which that run began with is older than the database."""
+    old_file_and_newer_database(tmp_path)
+    seen = []
+    after_the_return(monkeypatch, lambda svc: seen.append(mode_state(svc)[2]))
+    with monkeypatch.context() as patch:
+        cannot_open(patch)
+        run_once(tmp_path, patch, warm(), lambda svc: svc.set_option("battery", *change))
+        run_until_it_opens(tmp_path, patch, warm())
+    expected = {"mode": "storage", "low_soc": 41, **dict([change])}
+    assert json.loads(state_of(tmp_path, "options"))["battery"] == expected
+    assert seen == [[] if change[0] == "mode" else ["mode_changed_back"]]
 
 
 def test_a_new_file_wins_also_after_starts_without_the_database(tmp_path, monkeypatch, no_wait):

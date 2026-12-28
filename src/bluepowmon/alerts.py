@@ -13,7 +13,7 @@ An alert that keeps coming back is reported once. Its FLAP_COUNT-th raise within
 FLAP_WINDOW_S makes it recurring: from then on it stays active, and its returns and
 clears are not sent, until it has stayed away for FLAP_WINDOW_S. Only an urgent one
 is sent when it returns, at most once per repeat time, and when it is there at the first
-reading after a restart.
+reading after a restart, unless it was sent within RESTART_QUIET_S.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from operator import ge, gt, le, lt
 
+from bluepowmon.clock import JUMP_S, MIN_PLAUSIBLE_WALL
 from bluepowmon.controller import TEMP_RANGE_C, Decision, Mode
 from bluepowmon.drivers import COLD_TRIP_RANGE_C
 from bluepowmon.readings import (
@@ -85,6 +86,7 @@ class Context:
     limits_refused: ColdLimits | None = None  # NaN: not known which
     # that was before the service restarted, and they have not been read since
     limits_refused_before: bool = False
+    clock_trusted: bool = False  # whether wall can be compared with times of an earlier run
 
 
 # Names are the [alerts] config keys: <key> raise value, <key>_clear clear value,
@@ -647,6 +649,7 @@ _EVENT_MESSAGES: dict[str, str] = {
 }
 _NOTE_KEYS = ("expected_cold_charge", "expected_over_voltage")
 _MAX_WALL = 1e11  # a saved time beyond this (the year 5138) is not one
+RESTART_QUIET_S = 3600  # see _sent_lately
 _AWAY = -1  # in place of a trigger's number: the timer of a recurring alert that is away
 
 
@@ -678,6 +681,9 @@ class AlertEngine:
         self._unseen: set[str] = set()
         # likewise, and there has been no reading yet
         self._unread: set[str] = set()
+        # (wall, monotonic) time of the last message about each urgent alert. Persisted for
+        # the recurring ones, so it changes the saved state only when one is sent
+        self._sent: dict[str, tuple[float, float]] = {}
         self._cold_warm_since: float | None = None
         self._messages: dict[str, str] = {}
         if saved:
@@ -723,6 +729,7 @@ class AlertEngine:
             "members": {key: sorted(flags) for key, flags in self._members.items()},
             "recurring": sorted(self._recurring),
             "raises": {key: [wall for _, wall in times] for key, times in self._raises.items()},
+            "sent": {key: list(at) for key, at in self._sent.items() if key in self._recurring},
         }
 
     def _restore(self, saved: dict) -> None:
@@ -748,6 +755,12 @@ class AlertEngine:
         if isinstance(recurring, list):
             self._recurring = {k for k in recurring if isinstance(k, str) and k in self._active}
             self._unseen, self._unread = set(self._recurring), set(self._recurring)
+        sent = saved.get("sent")
+        if isinstance(sent, dict):
+            for key, at in sent.items():
+                if key in self._recurring and isinstance(at, list) and len(at) == 2 and all(
+                        type(t) in (int, float) and 0 <= t < _MAX_WALL for t in at):
+                    self._sent[key] = (at[0], at[1])
         raises = saved.get("raises")
         if isinstance(raises, dict):
             for key, walls in raises.items():
@@ -837,6 +850,7 @@ class AlertEngine:
         self._messages.pop(key, None)
         self._members.pop(key, None)
         self._recurring.discard(key)
+        self._sent.pop(key, None)
         for keys in (self._away, self._told, self._untold, self._unseen, self._unread):
             keys.discard(key)
         self._stop_timers(rule)
@@ -860,7 +874,7 @@ class AlertEngine:
         if joined or worse:
             return self._tell(rule, v, "raised")
         if self._active[key] is Tier.URGENT:
-            if first:
+            if first and not self._sent_lately(key, v.ctx):
                 # The cause of the alert may be that of the restart, so do not wait. It may
                 # have been away meanwhile. Not a repeat, see below
                 return self._tell(rule, v, "returned", "Still active: ")
@@ -885,9 +899,28 @@ class AlertEngine:
         self._unread.discard(rule.key)
         return True
 
+    def _sent_lately(self, key: str, ctx: Context) -> bool:
+        """Whether an earlier run is known to have sent it within RESTART_QUIET_S: a service
+        that restarts over and over would send it each time."""
+        if key not in self._sent:
+            return False
+        wall, mono = self._sent[key]
+        if ctx.wall >= MIN_PLAUSIBLE_WALL and abs(
+                (ctx.wall - ctx.mono) - (wall - mono)) <= JUMP_S:
+            # Only the service has restarted: the monotonic clock goes on, and the wall clock
+            # has not jumped. That one is not trusted yet, as in the first minutes of each run
+            age = ctx.mono - mono
+        elif ctx.clock_trusted:
+            age = ctx.wall - wall
+        else:
+            return False
+        return 0 <= age < RESTART_QUIET_S
+
     def _tell(self, rule: Rule, v: _View, kind: str, prefix: str = "") -> AlertEvent:
         """A message about an active alert. The time to its next repeat starts."""
         key = rule.key
+        if self._active[key] is Tier.URGENT:
+            self._sent[key] = (v.ctx.wall, v.ctx.mono)
         self._last_repeat[key] = v.ctx.mono
         self._told.add(key)
         self._untold.discard(key)

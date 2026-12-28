@@ -105,6 +105,9 @@ SOC_LOOKBACK_GAP_S = 7200
 ENDED = "none"
 # As the "cold_seen" state: the cold state of earlier runs was lost, so take it as cold.
 COLD_UNKNOWN = "unknown"
+# why the state of the controller cannot be read; see _load_controller
+NOTHING_SAVED = "nothing is saved about this battery, as at its first start"
+STATE_LOST = "the database was lost or could not be opened"
 
 T = TypeVar("T")
 
@@ -776,6 +779,7 @@ class ChargerMonitor(DeviceMonitor):
             decision=NO_DECISION, limits=UNKNOWN_LIMITS, soc_24h_ago=None,
             cell_temp_rise_per_min=None, max_full_ah=None, charger_enabled=True,
             shore_power_in_storage=False, age_known=self.reading_at is not None,
+            clock_trusted=self._rt.clock.trusted,
         )
 
 
@@ -817,6 +821,8 @@ class BatteryMonitor(DeviceMonitor):
         self._limits_missed: DeviceNotFound | None = None
         # that the saved limits cannot be used, while the battery's are not read either
         self._limits_warned = False
+        # charging waits for the first warm reading, because nothing was saved about the battery
+        self.first_warm_due = False
         self._new = False  # the latest reading was obtained in this poll
         # cell temperatures with their times: the last one, and as far back as one
         # that is TEMP_RISE_WINDOW_S[0] older
@@ -1021,6 +1027,7 @@ class BatteryMonitor(DeviceMonitor):
                 self._save_cold_seen()
                 return
             latched = self.controller.cold_latched
+            self.first_warm_due = self.first_warm_due and latched
             snapshot = self.controller.snapshot()
             if latched or not self._latch_synced:
                 self._latch_clear_at = None
@@ -1064,9 +1071,7 @@ class BatteryMonitor(DeviceMonitor):
         except Exception as exc:
             return None, f"database error: {exc}"
         if text is None:
-            return None, ("the database was lost or could not be opened"
-                          if self._rt.saved_state_lost else
-                          "nothing is saved about this battery, as at its first start")
+            return None, STATE_LOST if self._rt.saved_state_lost else NOTHING_SAVED
         try:
             saved = {k: v for k, v in json.loads(text).items() if isinstance(v, str)}
         except Exception as exc:
@@ -1266,6 +1271,9 @@ class BatteryMonitor(DeviceMonitor):
         self.limits, self.controller = limits, controller
 
     def _warn_controller_unreadable(self, fault: str) -> None:
+        # with a database that is away it is not known whether something is saved
+        self.first_warm_due = (
+            fault in (NOTHING_SAVED, STATE_LOST) and not self._rt.store.in_memory)
         log.warning("%s: whether a cell was cold before is not known (%s); charging is held "
                     "until the battery is seen warm (at its recover temperature or above)",
                     self.name, fault)
@@ -1530,6 +1538,7 @@ class BatteryMonitor(DeviceMonitor):
             limits_unread_s=self._limits_unread_s(mono),
             limits_refused=self.limits_refused,
             limits_refused_before=self._refused_before,
+            clock_trusted=self._rt.clock.trusted,
         )
 
     def _soc_24h_ago(self, wall: float) -> int | None:

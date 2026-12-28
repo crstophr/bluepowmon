@@ -3791,21 +3791,21 @@ async def test_a_power_cut_between_two_writes_does_not_end_a_latch_too_early(clo
         if rows not in seen:
             seen.append(rows)
 
-    def watched(real):
-        def write(*args, **kwargs):
-            real(*args, **kwargs)
-            look()
-        return write
-
-    look()
-    for name in ("set_state", "set_cold_state", "put"):
-        if hasattr(s, name):
-            setattr(s, name, watched(getattr(s, name)))
+    looks = []
+    # before each statement, also those within a method of the store
+    s._db.set_trace_callback(lambda sql: (look(), looks.append(sql)))
     clock.advance(60)
     await rig.polls(1)
+    s._db.set_trace_callback(None)
+    look()
     s.close()
+    assert sum("state" in sql for sql in looks) >= 2 and "COMMIT" in looks
     latched = [json.loads(rows["controller"])["cold_latched"] for rows in seen]
     assert "0" in latched and "1" in latched
+    old, new = seen[0]["limits"], seen[-1]["limits"]
+    assert old != new
+    assert [rows for rows, latch in zip(seen, latched, strict=True)
+            if (latch, rows["limits"]) == ("1", old)] == []
     for rows, latch in zip(seen, latched, strict=True):
         with contextlib.closing(Store(":memory:")) as after:
             after.put(rows)
@@ -4097,3 +4097,20 @@ async def test_a_stage_that_fails_twice_in_a_poll_counts_once(clock, store, monk
     store.set_state = set_state
     await rig.polls(1)
     assert rig.svc.failing() is None
+
+
+async def test_a_service_that_restarts_all_day_does_not_send_an_alert_each_time(clock, store):
+    """The clock is not trusted in the first 5 minutes of each run."""
+    store.set_state("alerts", json.dumps({
+        "active": {"soc_urgent": "urgent"}, "recurring": ["soc_urgent"]}))
+
+    async def run(polls):
+        rig = Rig(clock, store, config(mode="travel"), FakeBattery([bat(14)]))
+        await rig.polls(polls)
+        clock.advance(60)
+        return [e.kind for e in rig.rec.events if e.key == "soc_urgent"]
+
+    sent = [await run(5) for _ in range(288)]
+    assert sent[0] == ["returned"] and sum(map(len, sent)) == 24
+    clock.advance(3 * 3600)
+    assert await run(1) == ["returned"]
