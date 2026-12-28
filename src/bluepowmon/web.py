@@ -12,7 +12,10 @@ import inspect
 import ipaddress
 import json
 import logging
-from collections.abc import Callable, Coroutine, Iterator
+import math
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import suppress
 from importlib import resources
 from importlib.resources.abc import Traversable
@@ -28,12 +31,13 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
-from bluepowmon.control_api import MAX_ROWS, ApiError, ControlApi
+from bluepowmon.control_api import CHANGES_S, MAX_CHANGES, MAX_ROWS, ApiError, ControlApi
 from bluepowmon.net.client import WifiClient, WifiTimeout, WifiUnavailable
 
 log = logging.getLogger(__name__)
 
 MIN_POINTS = 10  # for a chart; fewer is a mistake
+MAX_WIFI_REQUESTS = 3  # in progress, all clients together; each holds a connection
 # frame-ancestors, and X-Frame-Options for old browsers: another site could show the page
 # invisibly and guide clicks onto its buttons
 _CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
@@ -52,6 +56,7 @@ _WIFI_STATUS = {"invalid": 400, "refused": 403, "busy": 409, "failed": 502}
 _NO_WIFI_SERVICE = "the Wi-Fi service is not running or did not answer"
 _WIFI_SLOW = "the Wi-Fi service did not answer in time"
 _WIFI_LATE = f"{_WIFI_SLOW}; the change may still have been made"
+_WIFI_UNDONE = (400, 403, 409, 503)  # a change that is answered so has not been begun
 
 
 class Wifi(Protocol):
@@ -226,7 +231,60 @@ async def _ask_wifi(wifi: Wifi, op: str, **fields: object) -> dict:
     return {key: value for key, value in answer.items() if key != "ok"}
 
 
-def _wifi_routes(api: ControlApi, wifi: Wifi, route: Callable[..., Route]) -> list[Route]:
+class _WifiLimits:
+    """Keeps a client from taking all connections with requests that wait, and from
+    wearing out the card with changes."""
+
+    def __init__(self, mono: Callable[[], float]) -> None:
+        self._mono = mono
+        self._asked = 0  # requests in progress
+        self._changing = 0  # changes in progress
+        self._changed: deque[float] = deque()  # when the last changes were made
+
+    def few(self, call: Callable[[Request], Awaitable[dict]]) -> Callable[[Request], Any]:
+        """``call``, refused while MAX_WIFI_REQUESTS others are in progress."""
+        async def limited(request: Request) -> dict:
+            await request.body()  # first: one that comes slowly must not take a place
+            if self._asked >= MAX_WIFI_REQUESTS:
+                raise HTTPException(409, "busy with other Wi-Fi requests; try again in a moment")
+            self._asked += 1
+            try:
+                return await call(request)
+            finally:
+                self._asked -= 1
+
+        return limited
+
+    async def change(self, ask: Callable[..., Awaitable[dict]], op: str, **fields: object) -> dict:
+        """``ask``, refused after MAX_CHANGES changes. As with the changes of ControlApi,
+        those in progress count, and those that were refused do not."""
+        now = self._mono()
+        while self._changed and now - self._changed[0] >= CHANGES_S:
+            self._changed.popleft()
+        if len(self._changed) + self._changing >= MAX_CHANGES:
+            wait = CHANGES_S - (now - self._changed[0]) if self._changed else CHANGES_S
+            raise ApiError(
+                f"at most {MAX_CHANGES} Wi-Fi changes can be made in {CHANGES_S // 60} minutes; "
+                f"nothing was changed, try again in {math.ceil(wait)} s")
+        self._changing += 1
+        counts = True
+        try:
+            answer = await ask(op, **fields)
+            counts = not answer.get("unchanged")
+            return answer
+        except HTTPException as exc:
+            counts = exc.status_code not in _WIFI_UNDONE
+            raise
+        finally:
+            self._changing -= 1
+            if counts:
+                self._changed.append(self._mono())
+
+
+def _wifi_routes(api: ControlApi, wifi: Wifi, route: Callable[..., Route],
+                 mono: Callable[[], float]) -> list[Route]:
+    limits = _WifiLimits(mono)
+
     async def ask(op: str, **fields: object) -> dict:
         """For a POST: no answer is a fault."""
         try:
@@ -256,12 +314,12 @@ def _wifi_routes(api: ControlApi, wifi: Wifi, route: Callable[..., Route]) -> li
         except WifiUnavailable:
             return {"available": False}
 
-    async def scan(_request: Request) -> dict:
-        return await ask("scan")
+    async def scan(request: Request) -> dict:
+        return await _while_connected(request, ask("scan"))
 
     async def add(request: Request) -> dict:
         fields = await _fields(request, {"ssid": (str,), "password": (str,), "join": (bool,)})
-        answer = await ask("add", **fields)
+        answer = await limits.change(ask, "add", **fields)
         joining = ", to be joined now" if fields["join"] else ""
         note(f'network "{fields["ssid"]}" added{joining}')
         return answer
@@ -270,7 +328,7 @@ def _wifi_routes(api: ControlApi, wifi: Wifi, route: Callable[..., Route]) -> li
         fields = await _fields(request, {}, {"password": (str,), "autoconnect": (bool,)})
         uuid = request.path_params["uuid"]
         name = await name_of(uuid)
-        answer = await ask("change", uuid=uuid, **fields)
+        answer = await limits.change(ask, "change", uuid=uuid, **fields)
         done = []
         if "password" in fields:
             done.append("password changed" if fields["password"] else "password removed")
@@ -279,15 +337,19 @@ def _wifi_routes(api: ControlApi, wifi: Wifi, route: Callable[..., Route]) -> li
         note(f"{name} {', '.join(done)}")
         return answer
 
-    def on_network(op: str, done: str) -> Callable[[Request], Any]:
-        async def act(request: Request) -> dict:
-            uuid = request.path_params["uuid"]
-            name = await name_of(uuid)
-            answer = await ask(op, uuid=uuid)
-            note(f"{name} {done}")
-            return answer
+    async def remove(request: Request) -> dict:
+        uuid = request.path_params["uuid"]
+        name = await name_of(uuid)
+        answer = await limits.change(ask, "remove", uuid=uuid)
+        note(f"{name} removed")
+        return answer
 
-        return act
+    async def join(request: Request) -> dict:
+        uuid = request.path_params["uuid"]
+        name = await name_of(uuid)
+        answer = await ask("join", uuid=uuid)
+        note(f"{name} asked to be joined")
+        return answer
 
     async def keep(request: Request) -> dict:
         # whether the page was reached over Wi-Fi is for this side to say, not the browser
@@ -298,7 +360,9 @@ def _wifi_routes(api: ControlApi, wifi: Wifi, route: Callable[..., Route]) -> li
 
     async def hotspot(request: Request) -> dict:
         fields = await _fields(request, {}, {"name": (str,), "password": (str,)})
-        answer = await ask("hotspot", **fields)
+        answer = await limits.change(ask, "hotspot", **fields)
+        if answer.get("unchanged"):
+            return answer
         done = []
         if "name" in fields:
             done.append(f'name set to "{fields["name"]}"')
@@ -310,27 +374,28 @@ def _wifi_routes(api: ControlApi, wifi: Wifi, route: Callable[..., Route]) -> li
     async def set_option(request: Request) -> dict:
         fields = await _fields(request, {"key": (str,),
                                          "value": (str, int, float, bool, type(None))})
-        answer = await ask("set_option", **fields)
-        note(f"option {fields['key']} set to {fields['value']}")
+        answer = await limits.change(ask, "set_option", **fields)
+        if not answer.get("unchanged"):
+            note(f"option {fields['key']} set to {fields['value']}")
         return answer
 
     return [
         route("/api/wifi", state),
-        route("/api/wifi/scan", scan, "POST"),
-        route("/api/wifi/networks", add, "POST"),
-        route("/api/wifi/networks/{uuid}", change, "POST"),
-        route("/api/wifi/networks/{uuid}/remove", on_network("remove", "removed"), "POST"),
-        route("/api/wifi/networks/{uuid}/join", on_network("join", "asked to be joined"),
-              "POST"),
+        route("/api/wifi/scan", limits.few(scan), "POST"),
+        route("/api/wifi/networks", limits.few(add), "POST"),
+        route("/api/wifi/networks/{uuid}", limits.few(change), "POST"),
+        route("/api/wifi/networks/{uuid}/remove", limits.few(remove), "POST"),
+        route("/api/wifi/networks/{uuid}/join", limits.few(join), "POST"),
+        # without any limit: a refusal can cut the owner off
         route("/api/wifi/keep", keep, "POST"),
-        route("/api/wifi/hotspot", hotspot, "POST"),
-        route("/api/wifi/options", set_option, "POST"),
+        route("/api/wifi/hotspot", limits.few(hotspot), "POST"),
+        route("/api/wifi/options", limits.few(set_option), "POST"),
     ]
 
 
 # --- the routes ---------------------------------------------------------------
 
-def _routes(api: ControlApi, wifi: Wifi) -> list[Route]:
+def _routes(api: ControlApi, wifi: Wifi, mono: Callable[[], float]) -> list[Route]:
     def route(path: str, call: Callable[[Request], Any], method: str = "GET") -> Route:
         async def endpoint(request: Request) -> Response:
             # also keeps other sites' forms out: they cannot send this type
@@ -373,7 +438,7 @@ def _routes(api: ControlApi, wifi: Wifi) -> list[Route]:
         route("/api/changes", propose, "POST"),
         # ControlApi shields the write, so a browser that goes away does not cancel it
         route("/api/changes/{id}/apply", lambda r: api.apply(r.path_params["id"]), "POST"),
-        *_wifi_routes(api, wifi, route),
+        *_wifi_routes(api, wifi, route, mono),
     ]
 
 
@@ -425,10 +490,11 @@ class _Files:
         await response(scope, receive, send)
 
 
-def build_app(api: ControlApi, wifi: Wifi | None = None) -> Starlette:
+def build_app(api: ControlApi, wifi: Wifi | None = None,
+              mono: Callable[[], float] = time.monotonic) -> Starlette:
     """``wifi`` None: the Wi-Fi service on its usual socket."""
     app = Starlette(
-        routes=_routes(api, wifi or WifiClient()), middleware=[Middleware(_Answers)],
+        routes=_routes(api, wifi or WifiClient(), mono), middleware=[Middleware(_Answers)],
         exception_handlers={ApiError: _api_error, HTTPException: _http_error})
     app.router.redirect_slashes = False
     app.router.default = _Files()

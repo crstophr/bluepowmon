@@ -662,6 +662,167 @@ async def test_demo_has_a_wifi_part(rig, tmp_path):
     await asyncio.wait_for(ticking, 5)
 
 
+# --- the limits on Wi-Fi requests -----------------------------------------------------
+
+WIFI_BUSY = {"error": "busy with other Wi-Fi requests; try again in a moment"}
+LIMITED = ("add", "change", "remove", "hotspot", "set_option")
+
+
+class HeldWifi(StubWifi):
+    """Answers the ops in ``held`` only when ``release`` is set."""
+
+    def __init__(self, *held, **answers):
+        super().__init__(**answers)
+        self.held, self.release, self.cancelled = held, asyncio.Event(), 0
+
+    async def request(self, op, **fields):
+        answer = await super().request(op, **fields)
+        if op in self.held:
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+        return answer
+
+
+async def waiting_for(wifi, op, count):
+    async with asyncio.timeout(5):
+        while [asked for asked, _ in wifi.asked].count(op) < count:
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.parametrize("held", ["scan", "join", "set_option"])
+async def test_only_so_many_wifi_requests_wait_but_keep_is_never_refused(rig, held):
+    wifi = HeldWifi(held)
+    async with client_for(web.build_app(rig.api, wifi)) as client:
+        asks = [asyncio.create_task(post(client, *DONE[held][:2]))
+                for _ in range(web.MAX_WIFI_REQUESTS)]
+        await waiting_for(wifi, held, len(asks))
+        for op in DONE:
+            if op != "keep":
+                assert await post(client, *DONE[op][:2], 409) == WIFI_BUSY
+        assert (await api(client, "GET", "/api/wifi"))["available"]
+        await post(client, *DONE["keep"][:2])
+        wifi.release.set()
+        await asyncio.gather(*asks)
+        await post(client, *DONE["scan"][:2])  # there is room again
+
+
+async def test_a_wifi_request_that_fails_makes_room(wclient, wifi):
+    wifi.answers["scan"] = WifiUnavailable("no answer on x")
+    for _ in range(web.MAX_WIFI_REQUESTS + 1):
+        await post(wclient, "/api/wifi/scan", {}, 503)
+
+
+async def test_a_wifi_body_that_comes_slowly_takes_no_place(rig, wifi):
+    async def slow():
+        await asyncio.Event().wait()
+        yield b"{}"
+
+    async with client_for(web.build_app(rig.api, wifi)) as client:
+        asks = [asyncio.create_task(client.post("/api/wifi/options", content=slow(), headers=JSON))
+                for _ in range(web.MAX_WIFI_REQUESTS)]
+        await asyncio.sleep(0.05)
+        await post(client, "/api/wifi/scan", {})
+        for ask in asks:
+            ask.cancel()
+        await asyncio.gather(*asks, return_exceptions=True)
+
+
+async def test_a_wifi_scan_ends_when_its_client_goes_away(rig):
+    wifi = HeldWifi("scan")
+    app, gone = web.build_app(rig.api, wifi), asyncio.Event()
+    scope = {"type": "http", "method": "POST", "path": "/api/wifi/scan", "query_string": b"",
+             "headers": [(b"content-type", b"application/json")], "http_version": "1.1",
+             "scheme": "http", "server": ("pi.local", 80), "client": ("192.0.2.9", 5),
+             "root_path": ""}
+
+    async def scan():
+        messages = [{"type": "http.request", "body": b"{}", "more_body": False}]
+
+        async def receive():
+            if messages:
+                return messages.pop()
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(_message):
+            pass
+
+        await app(scope, receive, send)
+
+    scans = [asyncio.create_task(scan()) for _ in range(web.MAX_WIFI_REQUESTS)]
+    await waiting_for(wifi, "scan", len(scans))
+    gone.set()
+    await asyncio.wait_for(asyncio.gather(*scans), 5)
+    assert wifi.cancelled == len(scans)
+    wifi.release.set()
+    async with client_for(app) as client:
+        await post(client, "/api/wifi/scan", {})
+
+
+async def test_wifi_changes_have_a_budget_of_their_own(rig, wifi):
+    now = [1000.0]
+    app = web.build_app(rig.api, wifi, mono=lambda: now[0])
+    async with client_for(app) as client:
+        for i in range(web.MAX_CHANGES):
+            await post(client, *DONE[LIMITED[i % len(LIMITED)]][:2])
+            now[0] += 1
+        asked, noted = len(wifi.asked), len(await notes(client))
+        assert noted == web.MAX_CHANGES
+        for op in LIMITED:
+            assert await post(client, *DONE[op][:2], 400) == {
+                "error": "at most 10 Wi-Fi changes can be made in 10 minutes; nothing was "
+                         "changed, try again in 590 s"}
+        assert not [op for op, _ in wifi.asked[asked:] if op != "state"]
+        assert len(await notes(client)) == noted
+        for op in ("scan", "join", "keep"):
+            await post(client, *DONE[op][:2])
+        # the changes of batteries and options have theirs
+        proposal = await post(client, "/api/changes", CHANGE)
+        await post(client, f"/api/changes/{proposal['change_id']}/apply", {})
+        now[0] += 590
+        await post(client, *DONE["set_option"][:2])
+        await post(client, *DONE["set_option"][:2], 400)
+
+
+@pytest.mark.parametrize("answer, status, counts", [
+    ({"ok": False, "code": "invalid", "error": "x"}, 400, False),
+    ({"ok": False, "code": "refused", "error": "x"}, 403, False),
+    ({"ok": False, "code": "busy", "error": "x"}, 409, False),
+    (WifiUnavailable("no answer on x"), 503, False),
+    ({"ok": True, "unchanged": True}, 200, False),
+    ({"ok": False, "code": "failed", "error": "x"}, 502, True),  # may be done in part
+    (WifiTimeout("no answer in time on x"), 504, True),
+])
+async def test_what_counts_as_a_wifi_change(wclient, wifi, answer, status, counts):
+    url, body = DONE["set_option"][:2]
+    wifi.answers["set_option"] = answer
+    for _ in range(web.MAX_CHANGES):
+        await post(wclient, url, body, status)
+    wifi.answers["set_option"] = {"ok": True}
+    await post(wclient, url, body, 400 if counts else 200)
+
+
+async def test_wifi_changes_in_progress_count(rig, monkeypatch):
+    monkeypatch.setattr(web, "MAX_CHANGES", 1)
+    wifi = HeldWifi("remove")
+    async with client_for(web.build_app(rig.api, wifi)) as client:
+        ask = asyncio.create_task(post(client, *DONE["remove"][:2]))
+        await waiting_for(wifi, "remove", 1)
+        await post(client, *DONE["set_option"][:2], 400)
+        wifi.release.set()
+        await ask
+
+
+@pytest.mark.parametrize("op", ["set_option", "hotspot"])
+async def test_a_wifi_change_that_changes_nothing_leaves_no_note(wclient, wifi, op):
+    wifi.answers[op] = {"ok": True, "unchanged": True}
+    await post(wclient, *DONE[op][:2])
+    assert await notes(wclient) == []
+
+
 # --- the files of the page ----------------------------------------------------------
 
 @pytest.fixture
