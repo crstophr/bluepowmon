@@ -28,6 +28,9 @@ Rules, in priority order (spec section 6):
    retries slow to write_failed_retry_s. After write_failed latches, "on" is still
    re-sent, backing off: write_failed_retry_s, then double each time up to
    write_failed_retry_max_s; "off" stays latched.
+   If the battery switches charging on again after each "off" (OFF_REVERSALS times in a
+   row), the decision reports off_reversed (an alert), and the next "off" waits in the
+   same way. That never holds back an "on".
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ LOW_CELL_WAIT_S = 86400  # a full charge this recent does not have to be repeate
 CALIBRATION_RETRY_DAYS = 3  # after a timeout, or calibration_days if that is less
 CALIBRATION_STEP_MAX_S = 300  # the most that one step adds to the time of a calibration
 CALIBRATION_SAVE_S = 1800  # that time is saved in steps of this, to write seldom
+OFF_REVERSALS = 3  # in a row, then "off" is sent less and less often
 GUARD_DOUBLINGS = 3  # of the guard's release time: at most 8 times
 GUARD_OVERSHOOT_SOC = 3  # points the guard may add above the band before it ends sooner
 GUARD_EARLY_ENDS = 2  # of that kind in a chain of guards
@@ -85,6 +89,7 @@ class Decision:
     # high_soc, once loads have kept charging on well above it in this chain; else None
     guard_above_soc: int | None = None
     guard_chain: bool = False  # the guard is on, or was in the last discharge_guard_linger_s
+    off_reversed: bool = False  # the battery switches charging on again after each "off"
 
 
 def _cell_temp(reading: BatteryReading) -> float | None:
@@ -156,6 +161,7 @@ class ChargeController:
         if value != self._charging:
             self._charging = value
             self._reset_attempts()
+            self._reset_reversals()
 
     def __init__(
         self, cfg: ControlConfig, limits: ColdLimits, saved: dict[str, str] | None = None,
@@ -217,6 +223,7 @@ class ChargeController:
         self._undelivered_since: float | None = None  # first undelivered send of this run
         self._write_undelivered = False
         self._attempt_key: tuple[object, bool] | None = None
+        self._reset_reversals()
         if saved:
             self._restore(saved)
 
@@ -604,6 +611,31 @@ class ChargeController:
         self._undelivered_since = None
         self._write_undelivered = False
 
+    def _reset_reversals(self) -> None:
+        self._reversals = 0  # in a row: the battery was on again after our "off" had worked
+        self._off_sent_at: float | None = None  # the last "off" that the battery accepted
+        self._off_since: float | None = None  # it has worked since then
+
+    def _update_reversals(self, mono: float, r: BatteryReading) -> None:
+        """While "off" is wanted. An "off" that holds for write_failed_retry_max_s ends the
+        row: one that comes back less often than that needs no back-off."""
+        if not r.charge_mos_on and self._off_since is None and self._off_sent_at is not None:
+            self._off_since = mono
+        if self._off_since is None:
+            return
+        if mono - self._off_since >= self._cfg.write_failed_retry_max_s:
+            self._reversals = 0
+        if r.charge_mos_on:
+            self._reversals += 1
+            self._off_since = None
+
+    def _off_must_wait(self, mono: float) -> bool:
+        if self._reversals < OFF_REVERSALS or self._off_sent_at is None:
+            return False
+        gap = min(self._cfg.write_failed_retry_s * 2 ** (self._reversals - OFF_REVERSALS),
+                  self._cfg.write_failed_retry_max_s)
+        return self._attempts == 0 and mono - self._off_sent_at < gap
+
     # --- public API ----------------------------------------------------------
 
     def step(
@@ -651,6 +683,9 @@ class ChargeController:
         if (mode, wanted) != self._attempt_key:
             self._attempt_key = (mode, wanted)
             self._reset_attempts()
+            self._reset_reversals()
+        if not wanted:
+            self._update_reversals(mono, r)
         # Sends that never reach the battery for write_undelivered_s: reported
         # to the alerts, and the retry rate drops to write_failed_retry_s.
         self._write_undelivered = (
@@ -696,7 +731,7 @@ class ChargeController:
             self._cfg.write_failed_retry_s if self._write_undelivered else self._cfg.write_retry_s
         )
         due = self._last_send is None or mono - self._last_send >= interval
-        if not due:
+        if not due or (not wanted and self._off_must_wait(mono)):
             return self._decision(Command.NONE, wanted, events)
         if self._attempts >= self._cfg.write_attempts:
             self._write_failed = True
@@ -730,6 +765,8 @@ class ChargeController:
         if self._last_send is not None:
             self._last_send = max(self._last_send, mono)
         if delivered:
+            if ok and command is Command.CHARGE_OFF:
+                self._off_sent_at, self._off_since = mono, None
             self._undelivered_since = None
             if self._write_failed and command is Command.CHARGE_ON:
                 self._failed_resends += 1  # back off only on re-sends that went out
@@ -809,4 +846,5 @@ class ChargeController:
             events=tuple(events),
             guard_above_soc=self._cfg.high_soc if self._above else None,
             guard_chain=self._chain_soc is not None,
+            off_reversed=self._reversals >= OFF_REVERSALS,
         )

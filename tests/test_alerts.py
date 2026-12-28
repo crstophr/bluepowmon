@@ -99,6 +99,7 @@ ROWS = [
      {"battery": None, "battery_age_s": 7200.0}, {}),
     ("write_failed", Tier.URGENT, {"decision": dec(write_failed=True)}, {}),
     ("write_undelivered", Tier.URGENT, {"decision": dec(write_undelivered=True)}, {}),
+    ("charge_off_reversed", Tier.WARNING, {"decision": dec(off_reversed=True)}, {}),
     ("limits_unread_urgent", Tier.URGENT, {"limits_unread_s": 21600.0}, {}),
     ("limits_unread", Tier.WARNING, {"limits_unread_s": 1800.0}, {}),
     ("limits_refused_urgent", Tier.URGENT, {"limits_refused": ColdLimits(15.0, 17.0)}, {}),

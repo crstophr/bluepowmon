@@ -318,6 +318,82 @@ def test_write_failed_off_stays_latched():
     assert d.write_failed is True
 
 
+def _reversing(c, end, on_after_s, start=0, step_s=60):
+    """A battery that switches charging back on so long after each "off". (times of the
+    "off" commands, times at which the alert is asked for)"""
+    sends, told, off_at = [], [], None
+    for t in range(start, end, step_s):
+        if off_at is not None and t - off_at >= on_after_s:
+            off_at = None
+        d = step(c, t, S, reading(soc=61, charge_on=off_at is None, ts=t))
+        if d.command is not Command.NONE:
+            assert d.command is Command.CHARGE_OFF
+            sends.append(t)
+            c.confirm_sent(t, d.command, ok=True)
+            off_at = t
+        if d.off_reversed:
+            told.append(t)
+    return sends, told
+
+
+def test_off_backs_off_when_the_battery_switches_on_again_each_time():
+    c = ctl(mode="storage")
+    sends, told = _reversing(c, 90_000, 120)
+    assert sends[:3] == [0, 120, 240]
+    assert [b - a for a, b in zip(sends[2:], sends[3:], strict=False)] == [
+        600, 1200, 2400, 4800, 9600, 19200, 21600, 21600]
+    assert told[0] == 360 and told[-1] == 90_000 - 60  # the third time, and from then on
+
+
+def test_an_off_that_holds_ends_the_count_of_reversals():
+    c = ctl(mode="storage")
+    sends, told = _reversing(c, 4000, 120)
+    assert told
+    end = 4000 + 21_600 + 60
+    for t in range(4000, end, 60):
+        d = step(c, t, S, reading(soc=61, charge_on=False, ts=t))
+        assert d.command is Command.NONE
+    assert not d.off_reversed
+    # that it is on now is the first of a new row
+    sends, told = _reversing(c, end + 240, 120, start=end)
+    assert sends == [end, end + 120] and told == []
+
+
+def test_a_reversal_now_and_then_is_no_reason_to_back_off():
+    sends, told = _reversing(ctl(mode="storage"), 200_000, 21_720)
+    assert sends == list(range(0, 200_000, 21_720)) and told == []
+
+
+def test_reversals_do_not_change_when_on_is_sent():
+    c = ctl(mode="storage")
+    _, told = _reversing(c, 4000, 120)
+    assert told
+    d = step(c, 4000, S, reading(soc=50, charge_on=False, ts=4000))
+    assert d.command is Command.CHARGE_ON and not d.off_reversed
+    c.confirm_sent(4000, d.command, ok=True)
+    # wanted off anew: at once, as ever
+    d = step(c, 4060, S, reading(soc=60, charge_on=True, ts=4060))
+    assert d.command is Command.CHARGE_OFF
+
+
+def test_a_changed_charging_option_ends_the_back_off_of_off():
+    c = ctl(mode="storage")
+    _reversing(c, 4000, 120)
+    assert step(c, 4000, S, reading(soc=61, ts=4000)).command is Command.NONE
+    c.set_charging("off")
+    assert step(c, 4001, S, reading(soc=61, ts=4001)).command is Command.CHARGE_OFF
+
+
+def test_an_off_that_was_not_ours_is_no_reversal():
+    c = ctl(mode="storage")
+    for t in range(0, 1200, 60):  # someone switches it off and on with a phone app
+        on = t % 120 == 0
+        d = step(c, t, S, reading(soc=61, charge_on=on, ts=t))
+        if d.command is not Command.NONE:
+            c.confirm_sent(t, d.command, ok=False)  # as in a dry run
+        assert not d.off_reversed
+
+
 def test_write_failed_on_retry_that_lands_clears_failure():
     c = ctl()
     off = reading(charge_on=False)

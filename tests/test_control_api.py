@@ -786,6 +786,7 @@ async def test_status_says_from_which_age_on_a_reading_is_stale(rig):
     ({"self_protecting": True}, "refuses"),
     ({"write_failed": True}, "does not follow"),
     ({"write_undelivered": True}, "do not reach"),
+    ({"off_reversed": True}, "switched charging back on"),
     ({"wanted_on": False}, "60%"),
 ])
 async def test_the_reason_of_a_decision(rig, change, text):

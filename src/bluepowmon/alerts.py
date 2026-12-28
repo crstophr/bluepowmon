@@ -114,6 +114,7 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
     "battery_silent": 1800, "battery_silent_hold_s": 0,
     "limits_unread": 1800, "limits_unread_hold_s": 0,
     "limits_refused_hold_s": 0,
+    "charge_off_reversed_hold_s": 0,
     "soc_low": 25, "soc_low_clear": 28, "soc_low_hold_s": 60,
     "cell_spread": 0.050, "cell_spread_clear": 0.040, "cell_spread_hold_s": 600,
     "cell_spread_rest_a": 1.0,
@@ -525,6 +526,11 @@ RULES: list[Rule] = [
           of_silence=True),
     _rule("limits_refused", "Charge low-temperature limit not accepted", W,
           _limits_refused, _not(_limits_refused), _limits_refused_text, of_silence=True),
+    _rule("charge_off_reversed", "Battery switches charging back on", W,
+          _flag("off_reversed"), _not(_flag("off_reversed")),
+          lambda v: "The battery has switched charging back on each time after it was "
+                    "switched off, so it is switched off less and less often now. The charge "
+                    "can go above the limit that is set"),
     _band("soc_low", "Low state of charge", W, SOC, True,
           lambda v: f"State of charge {SOC(v)}% (limit {v.th['soc_low']:g}%)"),
     _rule("cell_spread", "Cell imbalance", W, _when_battery(_cell_spread),

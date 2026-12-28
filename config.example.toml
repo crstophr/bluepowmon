@@ -96,7 +96,9 @@ write_attempts = 3
 write_retry_s = 15
 # After giving up, keep re-sending "charge on" this often (s).
 write_failed_retry_s = 600
-# Each further re-send waits twice as long as the last, up to this many seconds.
+# Each further re-send waits twice as long as the last, up to this many seconds. "Charge off"
+# is sent again in the same rhythm if the battery has switched charging back on after it 3 times
+# in a row; the alert charge_off_reversed then warns.
 write_failed_retry_max_s = 21600
 # Sends that never reach the battery for this long (s) raise an alert and slow to write_failed_retry_s.
 write_undelivered_s = 600

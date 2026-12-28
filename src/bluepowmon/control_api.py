@@ -282,6 +282,9 @@ def _reason(d: Decision, m: BatteryMonitor) -> str:
         why += "; the battery does not follow the command"
     if d.write_undelivered:
         why += "; commands do not reach the battery"
+    if d.off_reversed:
+        why += ("; the battery has switched charging back on each time, so it is switched off "
+                "less and less often")
     if not m.allow_writes:
         why += "; nothing is sent, because allow_writes is false"
     return why
