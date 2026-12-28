@@ -7,6 +7,7 @@ import { NumberForm } from "./settings.js";
 
 const POLL_MS = 5000;
 const SLOW_POLL_MS = 15000; // for the Keep banner, when the card is not shown
+const ABSENT_POLL_MS = 300000; // likewise, if there has been no Wi-Fi service at all
 const POLL_TIMEOUT_MS = 12000; // the service is given 10 s to answer
 const SCAN_TIMEOUT_MS = 40000; // a scan can take 30 s
 const MOVED_MS = 20000; // by then a change of network has begun
@@ -46,6 +47,8 @@ export function useWifi(on, fast) {
   const [data, setData] = useState(null);
   const [lost, setLost] = useState(null);
   const [version, setVersion] = useState(0); // grows to poll at once
+  // once there, it is asked for as before: after a restart it can have a network on trial
+  const seen = useRef(false);
 
   useEffect(() => {
     if (!on) return undefined;
@@ -61,6 +64,7 @@ export function useWifi(on, fast) {
           { timeout: POLL_TIMEOUT_MS, signal: abort.signal });
         if (abort.signal.aborted) return;
         available = found.available;
+        seen.current ||= available;
         if (found.slow) setLost(SLOW); // what was shown last is still the best there is
         else {
           setData({ found, at });
@@ -71,7 +75,8 @@ export function useWifi(on, fast) {
         setLost(error.message);
       }
       busy = false;
-      timer = setTimeout(poll, fast && available ? POLL_MS : SLOW_POLL_MS);
+      timer = setTimeout(poll, fast ? (available ? POLL_MS : SLOW_POLL_MS)
+        : available || seen.current ? SLOW_POLL_MS : ABSENT_POLL_MS);
     };
     document.addEventListener("visibilitychange", poll);
     poll();
