@@ -100,7 +100,7 @@ def fill_restored(store: Store, source: Path, aside: Path, now: float,
     own = _in_own(_own_of(_saved_backup_state(store)), source)
     store.put({**replaced_state(devices, {}, False), BACKUP_KEY: _backup_text(
         source, own, _restored(now, source, aside, options=True)),
-        **({} if kept is None else {DONE_KEY: kept.mark})})
+        **({} if kept is None or kept.id is None else {DONE_KEY: kept.id})})
 
 
 def _saved_backup_state(store: Store) -> dict:
@@ -161,8 +161,8 @@ class Keeper:
         database has the old format, and this is how converting it failed. damage: what is
         wrong with a damaged one; then ``rescued`` is what could be saved of it, and its
         state was in the store, in memory, when the service was made. conversions: how often
-        that was broken off by the disk. sidecar: another place for what must not be forgotten
-        than beside the database. carried: see Service.keep_in."""
+        that was broken off by the disk. sidecar: another place for the file with the
+        options than beside the database. carried: see Service.keep_in."""
         self._service = service
         self._store = store
         self._path = cfg.db_path
@@ -192,6 +192,8 @@ class Keeper:
         self._restored: dict[str, object] | None = None
         self._own: list[str] | None = None
         store.on_damage = self._wake.set
+        # an earlier run may have learned that the cold limits in the file do not hold
+        self._limits_doubted = carried is not None
         service.keep_in(sidecar or Sidecar(self._path), carried)
         # --- hourly summaries: the signature of the fields of each device that has any
         self._signatures = {m.name: rollup.signature(m.driver.fields)
@@ -247,9 +249,9 @@ class Keeper:
 
     async def last_try(self) -> None:
         """After the service has shut down: save what is only in memory, such as readings, if
-        the file can be opened now. The cold state and the options do not depend on this: see
-        Service.keep_safe. Never raises. Takes little
-        longer than LAST_TRY_S: a database in the old format is not converted here."""
+        the file can be opened now. The options and the cold rule do not depend on this, see
+        safety.py. Never raises. Takes little longer than LAST_TRY_S: a database in the old
+        format is not converted here."""
         if self._service.database_error is None:
             return
         try:
@@ -282,6 +284,9 @@ class Keeper:
                     self._service.save_known()
                     sent = self._rescued.outbox
                 try:
+                    if self._limits_doubted:  # those known to this run are written after it
+                        file.put({key: None for key, value in replaced_state(
+                            self._devices, {}, False).items() if value is None})
                     file.add_rows_of(self._store, state=self._newer_states(), sent=sent)
                 except sqlite3.Error as exc:
                     if file.damaged is not None:
@@ -295,6 +300,7 @@ class Keeper:
         log.info("the database can be used again; what was kept in memory is in it")
         replaced = self._rescued is not None
         self._rescued, self._newer, self._confirmed = None, frozenset(), False
+        self._limits_doubted = False
         self._load_backup_state()
         if options_due and replaced and self._restored is not None and self._restored["options"]:
             for b in self._service.batteries:

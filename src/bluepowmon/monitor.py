@@ -631,9 +631,6 @@ class BatteryMonitor(DeviceMonitor):
         self._unread_s = 0.0  # see _limits_unread_s
         self._unread_seen: float | None = None  # the last poll, if it counts
         self.controller: ChargeController | None = None
-        self._controller_text: str | None = None  # its state as last saved, or tried to
-        # what the database says about refused limits has been read, or is overruled
-        self._refusal_known = not rt.saved_state_lost
         self._latch_synced = False  # a set cold latch is on the disk, by a synced write
         self._latch_clear_at: float | None = None  # clear since then, but not on the disk
         self._limits_warned = False  # that the saved limits cannot be used
@@ -791,32 +788,14 @@ class BatteryMonitor(DeviceMonitor):
         self._save_limits()
         self._rt.keep_safe()
 
-    def safety_state(self) -> dict[str, str]:
-        """What the cold rule needs of this run, as rows of the state for the next one.
-        What this run does not know is left out."""
-        if not self.driver.controls_charge:
-            return {}
-        state = {}
-        if self.controller is not None:
-            state["controller"] = self._controller_text or json.dumps(self.controller.snapshot())
-            state["cold_seen"] = ENDED
-        elif self._load_controller()[1] is not None:  # there may have been a latch
-            state["cold_seen"] = COLD_UNKNOWN
-        else:
-            state["cold_seen"] = self._cold_text(self._coldest_before)
-        if self.limits is not None:
-            state["limits"] = self._limits_text(self.limits)
-        if self.limits_refused is not None:
-            state["limits_refused"] = self._limits_text(self.limits_refused)
-        elif self._refusal_known or self._limits_at is not None:
-            state["limits_refused"] = ENDED
-        return {self._state_key(what): text for what, text in state.items()}
-
     @property
     def safety_unsaved(self) -> bool:
         """The database did not take the last change of what the cold rule needs."""
-        return any(self._state_key(what) in self.unsaved
-                   for what in ("controller", "cold_seen", "limits", "limits_refused"))
+        waiting = {"controller", "limits"}
+        if self.controller is None:  # else that has taken it over
+            waiting.add("cold_seen")
+        return ((self.limits_refused is not None) != self._refused_saved
+                or any(self._state_key(what) in self.unsaved for what in waiting))
 
     @staticmethod
     def _cold_text(coldest: float) -> str:
@@ -846,8 +825,7 @@ class BatteryMonitor(DeviceMonitor):
                 if not stopping and mono - self._latch_clear_at < LATCH_CLEAR_S:
                     latched = True
                     snapshot["cold_latched"] = "1"
-            self._controller_text = json.dumps(snapshot)
-            self._save_state(self._state_key("controller"), self._controller_text,
+            self._save_state(self._state_key("controller"), json.dumps(snapshot),
                              durable=latched and not self._latch_synced)
             self._latch_synced = latched
 
@@ -924,7 +902,7 @@ class BatteryMonitor(DeviceMonitor):
         except Exception:
             log.warning("%s: saved refusal of the cold limits not read", self.name, exc_info=True)
             refused = UNKNOWN_LIMITS
-        self._refused_saved, self._refusal_known = refused is not None, True
+        self._refused_saved = refused is not None
         # limits accepted or refused in this run are newer than that
         if refused is not None and self.limits_refused is None and self._limits_at is None:
             self.limits_refused, self._refused_before = refused, True

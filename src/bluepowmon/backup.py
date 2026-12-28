@@ -357,19 +357,26 @@ def _give_to_owner(path: Path) -> None:
 
 
 def tidy(db_path: str, source: Path | None = None, folder: Path | None = None) -> None:
-    """Remove what a restore that was cut off left, and the oldest of the damaged files until
-    the disk has LOW_SPACE_BYTES and, if a copy of ``source`` is to be made in ``folder``, the
-    space for that. Never the newest: it can be the only one with the last readings."""
+    """Remove what a restore that was cut off left. And, if the disk has less than
+    LOW_SPACE_BYTES, or less than a copy of ``source`` in ``folder`` needs, the oldest of the
+    damaged files until it has that. None if all of them would not be enough: they can hold
+    readings that nothing else has. Never the newest, for the same reason."""
     remove_partial(db_path + ".partial")
-    parent, needed = Path(db_path).parent, LOW_SPACE_BYTES
+    parent, copy = Path(db_path).parent, 0
     if source is not None:
         folder = parent if folder is None or not folder.is_dir() else folder
         with contextlib.suppress(FileNotFoundError):
             if folder.stat().st_dev == parent.stat().st_dev:  # or it would not help
-                needed = max(needed, _space_needed(source))
-    for path in reversed(files_put_aside(db_path, "corrupt")[1:]):
+                copy = _space_needed(source)
+    old = [[p for end in ("", "-wal", "-shm") if (p := Path(f"{path}{end}")).exists()]
+           for path in reversed(files_put_aside(db_path, "corrupt")[1:])]
+    possible = shutil.disk_usage(parent).free + sum(
+        p.stat().st_size for files in old for p in files)
+    # if it cannot be as much as we want, then at least the copy
+    needed = next((n for n in (max(LOW_SPACE_BYTES, copy), copy) if n <= possible), 0)
+    for files in old:
         if shutil.disk_usage(parent).free >= needed:
             return
-        for suffix in ("", "-wal", "-shm"):
-            Path(f"{path}{suffix}").unlink(missing_ok=True)
-        log.warning("little space is left; old damaged database removed: %s", path)
+        for path in files:
+            path.unlink(missing_ok=True)
+        log.warning("little space is left; old damaged database removed: %s", files[0])

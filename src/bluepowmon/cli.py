@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ from bluepowmon.keeper import Keeper, backup_folder, date_of, fill_restored
 from bluepowmon.listener import serve, unless_stopped
 from bluepowmon.monitor import cold_unknown, replaced_state
 from bluepowmon.notify import HTTP_TIMEOUT_S
-from bluepowmon.safety import DONE_KEY, OPTIONS_KEY, Kept, Sidecar, take_over
+from bluepowmon.safety import OPTIONS_KEY, Kept, Sidecar, take_over
 from bluepowmon.service import Service, build_dispatcher
 from bluepowmon.store import (
     ConversionBrokenOff,
@@ -233,32 +233,35 @@ def warn_insecure(cfg: Config) -> None:
 @dataclass(frozen=True)
 class _Opened:
     """fault: why the store is one in memory. rescued: what could be saved of a damaged file.
-    carried: what an earlier run kept beside the database, which could not take it. Both are
-    in the store too."""
+    carried: what an earlier run kept beside the database, which could not take it; its options
+    are in the store too. unread: there was such a file, but it could not be read."""
 
     store: Store
     fault: Exception | None = None
     rescued: backup.Salvaged | None = None
     carried: Kept | None = None
+    unread: bool = False
 
 
 async def _open_database(cfg: Config) -> _Opened:
-    """The batteries must be looked after also without a database. What the last run kept
-    beside it comes before anything else."""
+    """The batteries must be looked after also without a database. If the last run left a file
+    beside it, the cold state is not known, whatever the database says."""
     path = cfg.db_path
     sidecar = Sidecar(path)
-    kept = sidecar.read(cold_unknown(cfg.devices))
+    kept = sidecar.read()
+    unread = kept is not None and kept.id is None
+    unknown = replaced_state(cfg.devices, {}, False)  # no limits either
     error: Exception
     for last in (False, True):
         try:
             store = open_store(path, new=cold_unknown(cfg.devices))
             try:
                 if kept is not None:
-                    take_over(store, sidecar, kept)
+                    take_over(store, sidecar, kept, unknown)
             except BaseException:
                 store.close()
                 raise
-            return _Opened(store)
+            return _Opened(store, unread=unread)
         except (sqlite3.Error, OSError) as exc:
             error = exc
         if isinstance(error, DatabaseDamaged) or (
@@ -268,16 +271,16 @@ async def _open_database(cfg: Config) -> _Opened:
             found = backup.salvage(path)
             store = Store(":memory:")
             state = replaced_state(cfg.devices, found.state, found.state_complete)
-            if kept is not None and found.state.get(DONE_KEY) == kept.mark:
-                kept = None  # it could not be removed, and the database was newer
             if kept is not None:
-                rows = kept.over(found.state)
-                state |= rows
-                if kept.options is None and OPTIONS_KEY not in found.state:
-                    rows.pop(OPTIONS_KEY, None)  # only a part of them: see Service, changed
+                rows = kept.rows(found.state)
+                state |= {**unknown, **rows}
+                if OPTIONS_KEY not in rows:  # it has none, or they are in the database already
+                    kept = replace(kept, options=None, changes={})
+                elif kept.options is None and OPTIONS_KEY not in found.state:
+                    del rows[OPTIONS_KEY]  # only a part of them: see Service, changed
                 found.state |= rows
             store.put(state, found.changes, found.outbox)
-            return _Opened(store, error, found, kept)
+            return _Opened(store, error, found, kept, unread)
         log.error("cannot open database %s: %s", path, error)
         if isinstance(error, ConversionFailed | ConversionBrokenOff):
             break  # it would rewrite the whole file once more
@@ -286,8 +289,8 @@ async def _open_database(cfg: Config) -> _Opened:
     log.error("going on without the database; it is tried again while the service runs")
     store = Store(":memory:")
     if kept is not None:
-        store.put(kept.over({}))
-    return _Opened(store, error, None, kept)
+        store.put({**unknown, **kept.rows({})})
+    return _Opened(store, error, None, kept, unread)
 
 
 async def _run(cfg: Config) -> int:
@@ -318,6 +321,8 @@ async def _run(cfg: Config) -> int:
                 raise
             print(f"error: {exc}", file=sys.stderr)  # e.g. unknown [alerts] key
             return EXIT_CONFIG
+        if opened.unread:
+            service.kept_options_unread()
         saved = service.option_overrides()
         for d in service.config.enabled("battery"):  # with the saved options, unlike cfg
             source = "saved option" if "mode" in saved.get(d.name, {}) else "config file"
@@ -345,7 +350,7 @@ def _restore(cfg: Config, chosen: str | None) -> int:
 
     now, folder = time.time(), backup_folder(cfg)
     sidecar = Sidecar(cfg.db_path)
-    kept = sidecar.read({})
+    kept = sidecar.read()
     try:
         if chosen is None:
             source = backup.newest_good(folder, never)

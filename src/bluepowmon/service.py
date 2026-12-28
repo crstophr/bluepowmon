@@ -69,6 +69,7 @@ INTERNAL_ERROR_AFTER = 3  # consecutive failures of one poll stage raise interna
 INTERNAL_ERROR_KEY = "internal_error"
 DATABASE_KEY = "database_unavailable"
 NOT_KEPT_KEY = "state_not_kept"
+KEPT_UNREAD_KEY = "kept_options_unread"
 # systemd is told every HEARTBEAT_S that all is well. While starting and stopping,
 # which take longer the more devices there are, each heartbeat also asks for
 # EXTEND_S more, so the limits in deploy/bluepowmon.service fit any number of
@@ -119,17 +120,6 @@ def build_dispatcher(
     return Dispatcher(store, notifiers, wall=wall, mono=mono)
 
 
-def _lasting(facts: Kept) -> Kept:
-    """Without what changes all the time and is not worth a write of its own."""
-    def text(key: str, value: str) -> str:
-        if key.partition(":")[0] != "controller":
-            return value
-        return json.dumps({k: v for k, v in json.loads(value).items()
-                           if k != "calibration_elapsed_s"})
-
-    return Kept({k: text(k, v) for k, v in facts.state.items()}, facts.options, facts.changes)
-
-
 def _controllable(driver: Driver) -> bool:
     return isinstance(driver, BatteryDriver) and driver.controls_charge
 
@@ -170,10 +160,12 @@ class Service:
         self._changed = set(changed)  # options changed while it is away
         # --- see keep_safe
         self._sidecar: Sidecar | None = None  # None: there is no place for one
-        self._carried: Mapping[str, str] = {}  # the cold state that an earlier run kept
-        self._kept_mark: str | None = None  # of the file, if there is one
-        self._kept: Kept | None = None  # what is in it, or was tried last
-        self._kept_failed = False
+        self._kept_there = False  # there is a file, which the database must end
+        self._kept_id: str | None = None  # its id, if known
+        self._kept_tried: Kept | None = None  # what was written last, or failed to be
+        self._kept_failed = False  # that failed
+        self._end_failed = False  # the last try to end it
+        self._taking_over = False  # see database_returned
         self._file = cfg  # as in the config file; options are always applied to this
         self._store = store
         self._mono = mono
@@ -368,6 +360,7 @@ class Service:
             self._changed.add((target, key))
         self._use(target, options, cfg)
         self.keep_safe()
+        self.alerts.set(KEPT_UNREAD_KEY, Tier.WARNING, "latest options not read", None)
         log.info("%s: option %s: %s", target, key, "removed" if value is None else value)
 
     def _file_device(self, name: str) -> Device:
@@ -470,7 +463,16 @@ class Service:
     def database_returned(self) -> None:
         """The store has the database again (call this within quiet(), right after
         Store.attach). Take over what was saved in it before and is not known here, and
-        write what this run knows. Does not raise if the database fails."""
+        write what this run knows. Does not raise if the database fails. The file beside it
+        stays until all batteries have done so."""
+        self._taking_over = True
+        try:
+            self._take_over_database()
+        finally:
+            self._taking_over = False
+        self.keep_safe()
+
+    def _take_over_database(self) -> None:
         self.database_error = None
         self._dispatcher.forget_queue()
         if self.saved_options_due:
@@ -487,88 +489,92 @@ class Service:
             b.save_options()
         self._report_cut_off()  # no operation runs, so these are from an earlier run
         self.alerts.set(DATABASE_KEY, Tier.URGENT, "database unavailable", None)
-        self.keep_safe()
 
-    # --- what must not be forgotten without the database, see safety.py
+    # --- for the next start, while there is no database to write into: see safety.py
 
     def keep_in(self, sidecar: Sidecar, carried: Kept | None = None) -> None:
-        """The place for it. carried: what an earlier run left there, if the database could
-        not take it; its state is in the store in memory."""
+        """The place for the file. carried: what an earlier run left there, if the database
+        could not take it; its options are in the store in memory."""
         self._sidecar = sidecar
         if carried is not None:
-            self._carried, self._kept_mark = carried.state, carried.mark
+            self._kept_there, self._kept_id = True, carried.id
         self.keep_safe()
 
     def keep_safe(self, again: bool = False) -> None:
-        """Call this when a fact that must not be forgotten may have changed. Writes the file
-        beside the database if there is no database that takes them, and only if they are
-        others than last time; ``again``: also if that failed. Removes the file when the
-        database has them. Never raises."""
-        if self._sidecar is None:
+        """Call this when an option may have changed, or whether the database takes what the
+        cold rule needs. Without a database that does, there is to be a file beside it with
+        the present options: it is written when that begins and when an option changes, at once
+        and only once. Removes the file when the database has it all. ``again``: try also what
+        has failed before. Never raises."""
+        if self._sidecar is None or self._taking_over:
             return
+        if self._database_has_all() and (
+                not self._kept_there or ((again or not self._end_failed) and self._end_kept())):
+            self._kept_tried = None
+            self._kept_works()
+            return
+        facts = self._facts()
+        if facts == self._kept_tried and not (again and self._kept_failed):
+            return
+        self._kept_tried = facts
         try:
-            if self._database_has_facts():
-                if self._kept_mark is not None:
-                    self._end_kept()
-                self._kept_works()
-                return
-            facts = self._facts()
-            if self._kept is not None and _lasting(facts) == _lasting(self._kept) and not (
-                    again and self._kept_failed):
-                return
-            self._kept = facts
-            self._kept_mark = self._sidecar.write(facts)
+            self._kept_id = self._sidecar.write(facts)
         except Exception as exc:
             if not self._kept_failed:
-                log.error("the cold state and the options could not be kept beside the "
-                          "database either: %r", exc)
+                log.error("the options could not be kept beside the database either: %r", exc)
             self._kept_failed = True
+            also = "" if self._kept_there else (
+                ". It would also forget that a cell was cold, if the database can be used then")
             self.alerts.set(
-                NOT_KEPT_KEY, Tier.WARNING, "cold state and options not saved",
-                "The cold state and the options are only in memory: neither the database nor a "
-                f"file beside it can be written ({exc}). A restart or a power cut loses them")
+                NOT_KEPT_KEY, Tier.WARNING, "options not saved",
+                f"Neither the database nor the file beside it can be written ({exc}). A changed "
+                f"mode or other option may not survive a restart or a power cut{also}")
         else:
+            self._kept_there = True
             self._kept_works()
 
-    def _database_has_facts(self) -> bool:
+    def _database_has_all(self) -> bool:
         return not (self.database_error is not None or self._store.in_memory
                     or (self.saved_options_due and self._changed)
                     or any(b.safety_unsaved or b.options_unsaved for b in self.batteries))
 
     def _facts(self) -> Kept:
-        state = dict(self._carried)
-        for b in self.batteries:
-            state.update(b.safety_state())
         if not self.saved_options_due and not self._options_unread:
-            return Kept(state, self._with_unused(self._unused_options))
+            return Kept(self._with_unused(self._unused_options))
         present, changes = self.option_overrides(), {}
         for target, key in sorted(self._changed):
             changes.setdefault(target, {})[key] = present.get(target, {}).get(key)
-        return Kept(state, None, changes)
+        return Kept(None, changes)
 
-    def _end_kept(self) -> None:
-        """The facts and the mark together, synced; only then the file may go."""
+    def _end_kept(self) -> bool:
+        """Only when the database has all. This write is synced, and with it all before it;
+        only then the file may go. False if it failed."""
         assert self._sidecar is not None
-        facts = self._facts()
         try:
-            self._store.put({**Kept(facts.state).over(self._store.states()),
-                             DONE_KEY: self._kept_mark})
+            self._store.put({DONE_KEY: self._kept_id or ""})
         except sqlite3.Error as exc:
-            log.warning("what is kept beside the database stays there: %s", exc)
-            if self._kept is None or _lasting(facts) != _lasting(self._kept):
-                # the next start will use it
-                self._kept = facts
-                self._kept_mark = self._sidecar.write(facts)
-            return
+            if not self._end_failed:
+                log.warning("the file beside the database stays there: %s", exc)
+            self._end_failed = True
+            return False
         self._sidecar.remove()
-        self._kept = self._kept_mark = None
-        self._carried = {}
+        self._kept_there = self._end_failed = False
+        self._kept_id = None
+        return True
 
     def _kept_works(self) -> None:
         if not self._kept_failed:
             return
         self._kept_failed = False
-        self.alerts.set(NOT_KEPT_KEY, Tier.WARNING, "cold state and options not saved", None)
+        self.alerts.set(NOT_KEPT_KEY, Tier.WARNING, "options not saved", None)
+
+    def kept_options_unread(self) -> None:
+        """An earlier run left such a file, and it could not be read. The warning stays until
+        an option is changed, or this run ends."""
+        self.alerts.set(
+            KEPT_UNREAD_KEY, Tier.WARNING, "latest options not read",
+            "The file with the options changed while the database could not be used cannot be "
+            "read. Such a change, also of the mode, is lost: check the mode and the options")
 
     def retry_saved_options(self) -> None:
         """If the database is back but the saved options could not be read then."""

@@ -578,7 +578,7 @@ async def test_a_good_controller_state_in_the_file_is_not_unknown(system):
                state={"controller": CONTROLLER})
     await s.polls()
     await s.back()
-    assert s.saved("cold_seen") == ENDED
+    assert s.saved("cold_seen") is None
     assert await next_start(s) == [True]
 
 

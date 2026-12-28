@@ -473,7 +473,7 @@ def test_tidy_removes_damaged_files_only_when_space_is_short(tmp_path, monkeypat
     for name in ("x.db", "x.db.partial", "x.db.before-restore-1", "x.db.corrupt-notes"):
         (tmp_path / name).write_bytes(b"")
     for n in (9, 10, 11, 12):
-        (tmp_path / f"x.db.corrupt-{n}").write_bytes(b"")
+        (tmp_path / f"x.db.corrupt-{n}").write_bytes(b"x")
     (tmp_path / "x.db.corrupt-9-wal").write_bytes(b"")
     usage = namedtuple("usage", "total used free")
     monkeypatch.setattr(backup.shutil, "disk_usage", lambda p: usage(0, 0, 500_000_000))
@@ -490,13 +490,13 @@ def test_tidy_makes_the_space_that_a_copy_needs(tmp_path, monkeypatch):
     db = tmp_path / "x.db"
     db.write_bytes(b"")
     for n in (9, 10, 11, 12):
-        (tmp_path / f"x.db.corrupt-{n}").write_bytes(b"")
+        (tmp_path / f"x.db.corrupt-{n}").write_bytes(b"x" * 800)
     usage = namedtuple("usage", "total used free")
     needs = 2_600_000_000
 
     def free(_path):
         gone = 4 - len(list(tmp_path.glob("*.corrupt-*")))
-        return usage(0, 0, 1_000_000_000 + 800_000_000 * gone)
+        return usage(0, 0, needs - 1000 + 800 * gone)
 
     monkeypatch.setattr(backup.shutil, "disk_usage", free)
     backup.tidy(str(db))
@@ -504,9 +504,39 @@ def test_tidy_makes_the_space_that_a_copy_needs(tmp_path, monkeypatch):
     monkeypatch.setattr(backup, "_space_needed", lambda path: needs)
     backup.tidy(str(db), db, tmp_path / "backups")
     assert names(tmp_path) == ["x.db", "x.db.corrupt-11", "x.db.corrupt-12"]
-    needs = 10**12
+
+
+def test_tidy_deletes_nothing_if_that_does_not_make_enough_space(tmp_path, monkeypatch):
+    """Those files can hold readings that nothing else has."""
+    db = tmp_path / "x.db"
+    db.write_bytes(b"")
+    for n in (9, 10, 11, 12):
+        (tmp_path / f"x.db.corrupt-{n}").write_bytes(b"x" * 1000)
+    (tmp_path / "x.db.corrupt-10-wal").write_bytes(b"x" * 500)
+    usage = namedtuple("usage", "total used free")
+
+    def free(_path):
+        left = sum(p.stat().st_size for p in tmp_path.glob("*.corrupt-*"))
+        return usage(0, 0, start + 4500 - left)
+
+    monkeypatch.setattr(backup.shutil, "disk_usage", free)
+    monkeypatch.setattr(backup, "_space_needed", lambda path: needs)
+    low = backup.LOW_SPACE_BYTES
+    # all but the newest are 3500 bytes; one too few, for the copy or without one
+    start, needs = 10 * low, 10 * low + 3501
     backup.tidy(str(db), db)
-    assert names(tmp_path) == ["x.db", "x.db.corrupt-12"]  # the newest, whatever is needed
+    start = low - 3501
+    backup.tidy(str(db))
+    assert len(names(tmp_path)) == 6
+    # too few for LOW_SPACE_BYTES, but the copy fits: only what that takes
+    start, needs = low - 4000, low - 3000
+    backup.tidy(str(db), db)
+    assert names(tmp_path) == ["x.db", "x.db.corrupt-10", "x.db.corrupt-10-wal",
+                               "x.db.corrupt-11", "x.db.corrupt-12"]
+    # exactly enough
+    start, needs = 10 * low, 10 * low + 3500
+    backup.tidy(str(db), db)
+    assert names(tmp_path) == ["x.db", "x.db.corrupt-12"]
 
 
 def test_tidy_deletes_nothing_for_a_copy_on_another_disk(tmp_path, monkeypatch):
