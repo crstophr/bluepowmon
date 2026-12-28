@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -79,7 +80,24 @@ CREATE TABLE IF NOT EXISTS changes (
     ts REAL NOT NULL, target TEXT NOT NULL, key TEXT NOT NULL, old TEXT NOT NULL,
     new TEXT NOT NULL, result TEXT NOT NULL, detail TEXT NOT NULL
 );
+-- see rollup.py; "field" is the key of a Field of the device's driver
+CREATE TABLE IF NOT EXISTS hourly (
+    device TEXT NOT NULL, field TEXT NOT NULL, hour INTEGER NOT NULL,
+    n INTEGER NOT NULL, avg REAL, min REAL, max REAL,
+    PRIMARY KEY (device, field, hour)) WITHOUT ROWID;
+-- done_to: the start of the first hour that is not summarised; fields: the
+-- rollup.signature of the fields that the summaries are of
+CREATE TABLE IF NOT EXISTS hourly_progress (
+    device TEXT PRIMARY KEY, done_to INTEGER NOT NULL, fields TEXT NOT NULL);
 """
+
+HOUR_S = 3600
+DROP_ROWS = 2000  # summaries deleted at a time
+
+
+def hour_of(ts: float) -> int:
+    """The start of its hour."""
+    return int(ts // HOUR_S) * HOUR_S
 
 
 def _columns(db: sqlite3.Connection, table: str) -> list[str]:
@@ -237,6 +255,9 @@ class Store:
         self.damaged: sqlite3.DatabaseError | None = None
         self.on_damage: Callable[[], None] = lambda: None  # called when that is set
         self.generation = 0  # raised by attach(): what was read before is of another database
+        # devices whose readings prune() leaves alone until they are summarised
+        self.keep_until_summarised: Collection[str] = ()
+        self._forget_hourly()
         self._db = sqlite3.connect(path, factory=_Connection)
         self._db.on_damage = self.note_damage
         try:
@@ -265,6 +286,7 @@ class Store:
         self._db.on_damage, other._db.on_damage = self.note_damage, None
         self.in_memory, self.damaged = other.in_memory, other.damaged
         self.generation += 1
+        self._forget_hourly()
         other.close()
 
     def note_damage(self, exc: sqlite3.DatabaseError) -> None:
@@ -310,7 +332,11 @@ class Store:
         """Copy the readings, events, changes and outbox of ``other``, the last three with
         new ids, and those of its states whose keys are in ``state``: all or, on a failure,
         nothing. ``sent``: queued events that ``other`` has taken over before, so they are
-        removed here."""
+        removed here. The hours that readings are added to are summarised again."""
+        reopen = [(device, late) for table in ("battery", "charger")
+                  for device in other.devices_in(table)
+                  if (late := other.next_reading(
+                      table, device, self._oldest_hour(table, device))) is not None]
         with self._durable():
             # a write even if there is nothing to copy: a read-only file must fail here
             self._db.execute("DELETE FROM outbox WHERE id < 0")
@@ -326,6 +352,8 @@ class Store:
                 self._db.executemany(
                     f"INSERT OR REPLACE INTO {table} ({names}) VALUES ({marks})",
                     other._db.execute(f"SELECT {names} FROM {table} ORDER BY rowid"))
+            for device, ts in reopen:
+                self._reopen(device, ts)
 
     def trim(self, before: float) -> None:
         """Drop readings and events older than ``before`` without a summary."""
@@ -348,7 +376,8 @@ class Store:
     # --- readings ---------------------------------------------------------
 
     def add_battery(self, device: str, r: BatteryReading) -> None:
-        self._db.execute(
+        self._add_reading(
+            "battery", device, r.ts,
             f"INSERT OR REPLACE INTO battery (device, {_BATTERY_COLS}) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -359,10 +388,10 @@ class Store:
                 json.dumps(r.faults), json.dumps(r.warnings), json.dumps(r.details),
             ),
         )
-        self._db.commit()
 
     def add_charger(self, device: str, r: ChargerReading) -> None:
-        self._db.execute(
+        self._add_reading(
+            "charger", device, r.ts,
             f"INSERT OR REPLACE INTO charger (device, {_CHARGER_COLS}) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -372,7 +401,14 @@ class Store:
                 r.model, json.dumps(r.registers), json.dumps(r.details),
             ),
         )
-        self._db.commit()
+
+    def _add_reading(self, table: str, device: str, ts: float, sql: str, values: tuple) -> None:
+        """One that is late, because the clock went back, opens its hour again."""
+        late = self._is_late(table, device, ts)
+        with self._db:
+            self._db.execute(sql, values)
+            if late:
+                self._reopen(device, ts)
 
     def latest_battery(self, device: str) -> BatteryReading | None:
         row = self._db.execute(
@@ -414,6 +450,114 @@ class Store:
             found.append(name)
             name = self._db.execute(query + " WHERE device > ?", (name,)).fetchone()[0]
         return found
+
+    # --- hourly summaries: the Keeper has them made, see rollup.py -----------------
+
+    def _forget_hourly(self) -> None:
+        self._done: dict[str, tuple[int, str] | None] = {}  # what hourly_done has read
+        self._oldest: dict[str, int] = {}  # what _oldest_hour has found
+        self._lowest: dict[str, float] = {}  # of the readings added since watch_hourly
+
+    def hourly_done(self, device: str) -> tuple[int, str] | None:
+        """The start of the first hour that is not summarised, and the signature of the
+        fields that the summaries are of."""
+        if device not in self._done:
+            self._done[device] = self._db.execute(
+                "SELECT done_to, fields FROM hourly_progress WHERE device = ?",
+                (device,)).fetchone()
+        return self._done[device]
+
+    def next_reading(self, table: str, device: str, ts: float) -> float | None:
+        """The time of the first one at or after ``ts``."""
+        return self._db.execute(f"SELECT MIN(ts) FROM {table} WHERE device = ? AND ts >= ?",
+                                (device, ts)).fetchone()[0]
+
+    def has_old_summaries(self, table: str, device: str, start: int, end: int) -> bool:
+        """Whether pruning has left any of the hours start <= hour < end."""
+        return self._db.execute(
+            f"SELECT 1 FROM {table}_hourly WHERE device = ? AND hour >= ? AND hour < ? LIMIT 1",
+            (device, start, end)).fetchone() is not None
+
+    def watch_hourly(self, device: str) -> None:
+        """Call this before reading what is summarised: add_hourly then does not count an
+        hour as done that has got another reading in between."""
+        self._lowest[device] = math.inf
+
+    def add_hourly(self, device: str, rows: Sequence[tuple], done_to: int, fields: str,
+                   start: int | None = None, keys: Collection[str] = ()) -> None:
+        """Rows as rollup.summarise gives them, and the progress: all or, on a failure,
+        nothing. With ``start`` they take the place of all that ``keys`` have from there to
+        ``done_to``: a value can be gone if its field has changed."""
+        lowest = self._lowest.pop(device, math.inf)
+        opened = done_to if lowest >= done_to else hour_of(lowest)
+        try:
+            with self._db:
+                if start is not None:
+                    self._db.executemany(
+                        "DELETE FROM hourly WHERE device = ? AND field = ? AND hour >= ? "
+                        "AND hour < ?", [(device, key, start, done_to) for key in keys])
+                self._db.executemany(
+                    "INSERT OR REPLACE INTO hourly (device, field, hour, n, avg, min, max) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)", [(device, *row) for row in rows])
+                self._db.execute(
+                    "INSERT OR REPLACE INTO hourly_progress (device, done_to, fields) "
+                    "VALUES (?, ?, ?)", (device, opened, fields))
+        finally:
+            self._done.pop(device, None)
+
+    def reopen_hourly(self, device: str, hour: int) -> None:
+        """Have the hours from this one on summarised again."""
+        with self._db:
+            self._reopen(device, hour)
+
+    def hourly_fields(self, device: str) -> list[str]:
+        """The keys that have summaries, one step in the primary key for each."""
+        found: list[str] = []
+        field = ""
+        while True:
+            field = self._db.execute(
+                "SELECT MIN(field) FROM hourly WHERE device = ? AND field > ?",
+                (device, field)).fetchone()[0]
+            if field is None:
+                return found
+            found.append(field)
+
+    def drop_hourly(self, device: str, field: str) -> None:
+        """Delete the oldest DROP_ROWS summaries of a field."""
+        with self._db:
+            self._db.execute(
+                "DELETE FROM hourly WHERE device = ? AND field = ? AND hour IN (SELECT hour "
+                "FROM hourly WHERE device = ? AND field = ? ORDER BY hour LIMIT ?)",
+                (device, field, device, field, DROP_ROWS))
+
+    def _reopen(self, device: str, ts: float) -> None:
+        """In the caller's transaction."""
+        self._done.pop(device, None)
+        hour = hour_of(ts)
+        self._db.execute("UPDATE hourly_progress SET done_to = ? WHERE device = ? AND done_to > ?",
+                         (hour, device, hour))
+
+    def _is_late(self, table: str, device: str, ts: float) -> bool:
+        """Whether a reading that is about to be added belongs to an hour that is done.
+        Not if it is older than all others: the readings of such an hour can have been
+        pruned, and its summary must not be replaced by one of this reading alone."""
+        done = self.hourly_done(device)
+        late = done is not None and ts < done[0]
+        if late and ts < self._oldest_hour(table, device):
+            return False
+        if device in self._lowest:
+            self._lowest[device] = min(ts, self._lowest[device])
+        return late
+
+    def _oldest_hour(self, table: str, device: str) -> int:
+        """That of the oldest reading. Found once, so that a reading with a wrong time does
+        not become the oldest for those after it."""
+        if device not in self._oldest:
+            oldest = self.next_reading(table, device, 0)
+            if oldest is None:
+                return 0
+            self._oldest[device] = hour_of(oldest)
+        return self._oldest[device]
 
     # --- settings snapshots (about ten rows a day; never pruned) ----------
 
@@ -609,53 +753,68 @@ class Store:
         """Roll detail rows older than the cutoff into hourly summaries, and
         drop events that old.
 
-        ``keep_days`` 0 keeps every reading and event.
+        ``keep_days`` 0 keeps every reading and event. See also keep_until_summarised.
         """
         if keep_days == 0:
             return
         cutoff = now - keep_days * 86400
-        db = self._db
-        with db:  # single transaction
-            db.execute(
-                "INSERT INTO battery_hourly (device, hour, n, soc_avg, soc_min, soc_max, "
-                "voltage_avg, voltage_min, voltage_max, current_avg, current_min, "
-                "current_max, cell_temp_min, cell_temp_max, full_ah_max) "
-                "SELECT device, CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
-                "AVG(soc), MIN(soc), MAX(soc), AVG(voltage), MIN(voltage), "
-                "MAX(voltage), AVG(current), MIN(current), MAX(current), "
-                "MIN(cell_temp_c), MAX(cell_temp_c), MAX(full_ah) "
-                "FROM battery WHERE ts < ? GROUP BY device, h "
-                "ON CONFLICT(device, hour) DO UPDATE SET "
-                f"soc_avg = {_avg('soc_avg')}, soc_min = {_lo('soc_min')}, "
-                f"soc_max = {_hi('soc_max')}, "
-                f"voltage_avg = {_avg('voltage_avg')}, "
-                f"voltage_min = {_lo('voltage_min')}, voltage_max = {_hi('voltage_max')}, "
-                f"current_avg = {_avg('current_avg')}, "
-                f"current_min = {_lo('current_min')}, current_max = {_hi('current_max')}, "
-                f"cell_temp_min = {_lo('cell_temp_min')}, "
-                f"cell_temp_max = {_hi('cell_temp_max')}, "
-                f"full_ah_max = {_hi('full_ah_max')}, "
-                "n = n + excluded.n",
-                (cutoff,),
-            )
-            db.execute("DELETE FROM battery WHERE ts < ?", (cutoff,))
-            db.execute(
-                "INSERT INTO charger_hourly (device, hour, n, voltage_avg, voltage_min, "
-                "voltage_max, current_avg, current_max) "
-                "SELECT device, CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
-                "AVG(battery_voltage), MIN(battery_voltage), MAX(battery_voltage), "
-                "AVG(charge_current), MAX(charge_current) "
-                "FROM charger WHERE ts < ? GROUP BY device, h "
-                "ON CONFLICT(device, hour) DO UPDATE SET "
-                f"voltage_avg = {_avg('voltage_avg')}, "
-                f"voltage_min = {_lo('voltage_min')}, voltage_max = {_hi('voltage_max')}, "
-                f"current_avg = {_avg('current_avg')}, "
-                f"current_max = {_hi('current_max')}, "
-                "n = n + excluded.n",
-                (cutoff,),
-            )
-            db.execute("DELETE FROM charger WHERE ts < ?", (cutoff,))
-            db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+        self._oldest.clear()
+        with self._db:  # single transaction
+            for device in self.devices_in("battery"):
+                self._prune_battery(device, self._prune_to(device, cutoff))
+            for device in self.devices_in("charger"):
+                self._prune_charger(device, self._prune_to(device, cutoff))
+            self._db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+
+    def _prune_to(self, device: str, cutoff: float) -> float:
+        """What is not summarised yet stays: afterwards only a few of the values are left."""
+        if device not in self.keep_until_summarised:
+            return cutoff
+        done = self.hourly_done(device)
+        return min(cutoff, 0 if done is None else done[0])
+
+    def _prune_battery(self, device: str, cutoff: float) -> None:
+        self._db.execute(
+            "INSERT INTO battery_hourly (device, hour, n, soc_avg, soc_min, soc_max, "
+            "voltage_avg, voltage_min, voltage_max, current_avg, current_min, "
+            "current_max, cell_temp_min, cell_temp_max, full_ah_max) "
+            "SELECT device, CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
+            "AVG(soc), MIN(soc), MAX(soc), AVG(voltage), MIN(voltage), "
+            "MAX(voltage), AVG(current), MIN(current), MAX(current), "
+            "MIN(cell_temp_c), MAX(cell_temp_c), MAX(full_ah) "
+            "FROM battery WHERE device = ? AND ts < ? GROUP BY device, h "
+            "ON CONFLICT(device, hour) DO UPDATE SET "
+            f"soc_avg = {_avg('soc_avg')}, soc_min = {_lo('soc_min')}, "
+            f"soc_max = {_hi('soc_max')}, "
+            f"voltage_avg = {_avg('voltage_avg')}, "
+            f"voltage_min = {_lo('voltage_min')}, voltage_max = {_hi('voltage_max')}, "
+            f"current_avg = {_avg('current_avg')}, "
+            f"current_min = {_lo('current_min')}, current_max = {_hi('current_max')}, "
+            f"cell_temp_min = {_lo('cell_temp_min')}, "
+            f"cell_temp_max = {_hi('cell_temp_max')}, "
+            f"full_ah_max = {_hi('full_ah_max')}, "
+            "n = n + excluded.n",
+            (device, cutoff),
+        )
+        self._db.execute("DELETE FROM battery WHERE device = ? AND ts < ?", (device, cutoff))
+
+    def _prune_charger(self, device: str, cutoff: float) -> None:
+        self._db.execute(
+            "INSERT INTO charger_hourly (device, hour, n, voltage_avg, voltage_min, "
+            "voltage_max, current_avg, current_max) "
+            "SELECT device, CAST(ts / 3600 AS INTEGER) * 3600 AS h, COUNT(*), "
+            "AVG(battery_voltage), MIN(battery_voltage), MAX(battery_voltage), "
+            "AVG(charge_current), MAX(charge_current) "
+            "FROM charger WHERE device = ? AND ts < ? GROUP BY device, h "
+            "ON CONFLICT(device, hour) DO UPDATE SET "
+            f"voltage_avg = {_avg('voltage_avg')}, "
+            f"voltage_min = {_lo('voltage_min')}, voltage_max = {_hi('voltage_max')}, "
+            f"current_avg = {_avg('current_avg')}, "
+            f"current_max = {_hi('current_max')}, "
+            "n = n + excluded.n",
+            (device, cutoff),
+        )
+        self._db.execute("DELETE FROM charger WHERE device = ? AND ts < ?", (device, cutoff))
 
 
 # Only these mean the file itself is damaged; locked, full or I/O errors must
@@ -698,6 +857,15 @@ def is_missing(path: str) -> bool:
     except FileNotFoundError:
         return True
     return False
+
+
+def checkpoint(path: str) -> None:
+    """Take the WAL into the database, for a thread. Otherwise a commit of the Store does it,
+    each time the WAL has 1000 pages, and the event loop waits for the disk. Nobody waits
+    for this one."""
+    uri = Path(path).absolute().as_uri() + "?mode=rw"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
 
 
 def remove_partial(partial: str) -> None:

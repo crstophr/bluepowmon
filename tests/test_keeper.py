@@ -1,5 +1,6 @@
 """The service without its database, and how it takes the file back."""
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -11,13 +12,14 @@ from types import SimpleNamespace
 import pytest
 from test_service import WALL0, Clock, Rig, bat, chg, config
 
-from bluepowmon import backup, control_api
+from bluepowmon import backup, control_api, rollup
 from bluepowmon import keeper as keeper_module
 from bluepowmon import store as store_module
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.backup import DAY_S, Damaged
 from bluepowmon.config import BackupConfig
 from bluepowmon.control_api import ApiError, ControlApi
+from bluepowmon.drivers import Field
 from bluepowmon.drivers.fake import FakeBattery, FakeCharger
 from bluepowmon.keeper import MEMORY_KEEP_S, ROUND_S, Keeper
 from bluepowmon.monitor import ENDED
@@ -1827,3 +1829,429 @@ async def test_a_file_found_damaged_when_the_card_is_back(system):
     assert [c["key"] for c in s.store.changes()] == ["k"]
     await s.polls(2)
     assert b.writes == [] and await next_start(s) == []  # the latch is set after a restore
+
+
+# --- hourly summaries --------------------------------------------------------------------------
+
+HOUR = 3600
+FIRST = int(WALL0) // DAY_S * DAY_S + 2 * DAY_S  # of the readings below
+
+
+class Summaries(Backups):
+    """Waits are only noted, and the clocks go on by them."""
+
+    async def start(self):
+        await super().start()
+        self.waits, self.slices, self.on_wait = [], [], lambda: None
+        self.restart()
+        self.passes(3600)
+        return self
+
+    def restart(self):
+        super().restart()
+        self.keeper._sleep = self.wait
+
+    async def wait(self, seconds):
+        self.waits.append(seconds)
+        self.clock.advance(seconds)
+        self.on_wait()
+
+    def watch(self, monkeypatch, seconds=0.0):
+        """Note each slice as (start hour, hours) after FIRST; each takes so long."""
+        real = rollup.summarise
+
+        def summarise(path, kind, device, fields, start, end, stop):
+            self.slices.append(((start - FIRST) // HOUR, (end - start) // HOUR))
+            self.clock.advance(seconds)
+            return real(path, kind, device, fields, start, end, stop)
+
+        monkeypatch.setattr(rollup, "summarise", summarise)
+
+    def at(self, hour, **values):
+        """A reading so many hours after FIRST."""
+        self.store.add_battery("battery", replace(bat(), ts=FIRST + hour * HOUR + 7.0, **values))
+
+    def goto(self, hour, minutes=5):
+        self.passes(FIRST + hour * HOUR + minutes * 60 - self.clock.wall())
+
+    async def summarise(self):
+        return await self.keeper.summarise(asyncio.Event())
+
+    def hours(self, field="soc", device="battery"):
+        """hour -> avg of the summaries as another process sees them."""
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            return {(hour - FIRST) // HOUR: avg for hour, avg in db.execute(
+                "SELECT hour, avg FROM hourly WHERE device = ? AND field = ? ORDER BY hour",
+                (device, field))}
+
+    def done(self):
+        return (self.store.hourly_done("battery")[0] - FIRST) // HOUR
+
+
+@pytest.fixture
+async def hourly(tmp_path):
+    s = await Summaries(tmp_path).start()
+    s.store._db.execute("DELETE FROM battery")
+    s.store._db.commit()
+    yield s
+    s.store.close()
+
+
+async def test_only_complete_hours_are_summarised(hourly):
+    s = hourly
+    for hour in (0, 1, 1.5, 2):
+        s.at(hour, soc=int(hour * 10))
+    s.goto(2, minutes=4.9)
+    assert await s.summarise() is False
+    assert s.hours() == {0: 0} and s.done() == 1
+    s.goto(2, minutes=5)
+    await s.summarise()
+    assert s.hours() == {0: 0, 1: 12.5} and s.done() == 2
+    assert s.hours("power").keys() == {0, 1} and s.waits == []
+    changes = s.store._db.total_changes
+    await s.summarise()  # nothing to do, and nothing written
+    assert s.store._db.total_changes == changes
+
+
+async def test_ten_days_are_caught_up_in_ten_slices(hourly, monkeypatch):
+    s = hourly
+    s.watch(monkeypatch, seconds=3.0)
+    for hour in range(240):
+        s.at(hour)
+    s.goto(240, minutes=5)
+    assert await s.summarise() is False
+    assert s.slices == [(24 * day, 24) for day in range(10)]
+    assert s.waits == [12.0] * 9  # four times as long
+    assert len(s.hours()) == 240 and s.done() == 240
+
+
+async def test_a_short_slice_is_followed_by_a_wait_too(hourly):
+    s = hourly
+    s.at(0)
+    s.at(24)
+    s.goto(100)
+    await s.summarise()
+    assert s.waits == [keeper_module.SUMMARY_WAIT_S]
+
+
+async def test_stretches_without_readings_are_skipped(hourly, monkeypatch):
+    s = hourly
+    s.watch(monkeypatch)
+    for hour in (0, 30, 400):
+        s.at(hour)
+    s.goto(500)
+    await s.summarise()
+    assert s.slices == [(0, 24), (30, 24), (400, 24)] and s.done() == 424
+
+
+async def test_a_round_is_not_held_up_and_a_restart_goes_on(hourly, monkeypatch):
+    s = hourly
+    s.watch(monkeypatch, seconds=100.0)  # and 400 of wait
+    for hour in range(120):
+        s.at(hour)
+    s.goto(120, minutes=5)
+    assert await s.summarise() is True  # there is more
+    assert s.slices == [(0, 24), (24, 24)]
+    s.restart()
+    assert await s.summarise() is False and len(s.slices) == 2  # the clock is not trusted yet
+    s.passes(300)
+    while await s.summarise():
+        pass
+    assert s.slices == [(24 * day, 24) for day in range(5)] and len(s.hours()) == 120
+
+
+async def test_the_loop_goes_on_with_the_summaries_after_a_round(hourly):
+    s, stop, did = hourly, asyncio.Event(), []
+
+    async def a_round():
+        did.append("round")
+
+    async def summarise(_stop):
+        did.append("summaries")
+        if len(did) == 6:
+            stop.set()
+        return len(did) == 2
+
+    s.keeper.round, s.keeper.summarise = a_round, summarise
+    await s.keeper.run(stop)
+    assert did == ["round", "summaries"] * 3 and s.waits == [ROUND_S] * 2
+
+
+async def test_damage_or_the_end_breaks_the_catching_up_off(hourly, monkeypatch):
+    s = hourly
+    s.watch(monkeypatch)
+    for hour in range(100):
+        s.at(hour)
+    s.goto(200)
+    s.on_wait = s.keeper._wake.set
+    assert await s.summarise() is False and len(s.slices) == 1
+    s.keeper._wake.clear()
+    s.on_wait = s.svc._rt.stop.set
+    assert await s.summarise() is False and len(s.slices) == 2
+
+
+async def test_no_summaries_with_a_clock_that_jumps(hourly):
+    s = hourly
+    s.at(0)
+    s.goto(5)
+    s.clock.wall_t += 40  # nobody has looked at the clock since
+    assert await s.summarise() is False and s.hours() == {}
+    s.passes(300)
+    await s.summarise()
+    assert s.hours().keys() == {0}
+
+
+async def test_readings_from_the_future_wait_for_their_time(hourly):
+    s = hourly
+    for hour in (0, 50):
+        s.at(hour)
+    s.goto(10)
+    await s.summarise()
+    assert s.hours().keys() == {0} and s.done() == 10
+    s.at(10)
+    s.goto(12)
+    await s.summarise()
+    assert s.hours().keys() == {0, 10} and s.done() == 12
+    s.goto(52)
+    await s.summarise()
+    assert s.hours().keys() == {0, 10, 50}
+
+
+async def test_hours_done_with_a_clock_that_was_ahead_are_done_again(hourly):
+    s = hourly
+    s.at(0)
+    s.at(48, soc=1)
+    s.goto(60)
+    await s.summarise()
+    s.clock.wall_t -= 55 * HOUR
+    s.passes(300)
+    s.at(5)
+    s.goto(7)
+    await s.summarise()
+    assert s.hours() == {0: 55, 5: 55, 48: 1} and s.done() == 7
+    s.at(48.5, soc=3)
+    s.goto(60)
+    await s.summarise()
+    assert s.hours()[48] == 2  # nothing twice
+
+
+async def test_a_late_reading_is_included(hourly, monkeypatch):
+    s = hourly
+    for hour in range(30):
+        s.at(hour)
+    s.goto(30, minutes=5)
+    await s.summarise()
+    s.at(20.5, soc=65)
+    s.watch(monkeypatch)
+    await s.summarise()
+    assert s.slices == [(20, 10)] and s.hours()[20] == 60 and s.done() == 30
+
+
+async def test_a_late_reading_during_a_slice_is_included(hourly, monkeypatch):
+    s = hourly
+    for hour in range(3):
+        s.at(hour)
+    s.goto(4)
+    real = asyncio.to_thread
+
+    async def to_thread(*args):
+        result = await real(*args)
+        monkeypatch.undo()
+        s.at(1.5, soc=65)
+        return result
+
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
+    await s.summarise()
+    assert s.hours() == {0: 55, 1: 60, 2: 55} and s.done() == 4
+
+
+async def test_changed_fields_start_again(hourly, monkeypatch):
+    s = hourly
+    for hour in range(30):
+        s.at(hour)
+    s.goto(30, minutes=5)
+    await s.summarise()
+    [monitor] = s.svc.devices.values()
+    fields = (Field("soc", "S", "", "G", ("column", "soc"), scale=2.0),
+              Field("power", "P", "", "G", ("json", "details", "$.p")))  # without a value now
+    monkeypatch.setattr(type(monitor.driver), "fields", fields)
+    s.restart()
+    s.passes(300)
+    s.watch(monkeypatch)
+    await s.summarise()
+    assert s.slices == [(0, 24), (24, 6)]
+    assert set(s.hours().values()) == {110} and s.hours("power") == {}
+    with contextlib.closing(sqlite3.connect(s.path)) as db:  # the others are gone
+        assert db.execute("SELECT DISTINCT field FROM hourly").fetchall() == [("soc",)]
+
+
+async def test_old_summaries_are_taken_over(hourly, monkeypatch):
+    s = hourly
+    monkeypatch.setattr(rollup, "OLD_HOURS", 4)
+    for hour in range(10):
+        s.at(hour, soc=20)
+        s.at(hour + 0.75, soc=40)
+    s.store.keep_until_summarised = ()  # as the version before
+    s.store.prune(FIRST + 9.5 * HOUR + DAY_S, keep_days=1)  # in the middle of the last hour
+    s.goto(12)
+    await s.summarise()
+    assert s.hours() == {**dict.fromkeys(range(9), 30.0), 9: 40}  # its readings win
+    assert s.hours("power").keys() == {9} and s.done() == 12
+    assert len(s.waits) == 3
+
+
+async def test_nothing_is_pruned_before_it_is_summarised(hourly):
+    s = hourly
+    for hour in (0, 1):
+        s.at(hour)
+    now = FIRST + 30 * DAY_S
+    s.store.prune(now, keep_days=7)
+    assert s.store.next_reading("battery", "battery", 0) is not None
+    s.goto(3)
+    await s.summarise()
+    s.store.prune(now, keep_days=7)
+    assert s.store.next_reading("battery", "battery", 0) is None
+    await s.summarise()
+    assert s.hours("power").keys() == {0, 1}
+
+
+async def test_summaries_for_batteries_and_chargers_alike(tmp_path):
+    clock, path = Clock(), str(tmp_path / "x.db")
+    store = Store(path)
+    try:
+        for n in range(3):
+            store.add_battery("battery", replace(bat(), ts=WALL0 + n * HOUR))
+            store.add_charger("charger", replace(chg(), ts=WALL0 + n * HOUR))
+        cfg = replace(config(charger=True), db_path=path, keep_days=0)
+        rig = Rig(clock, store, cfg, FakeBattery([bat()]), charger=FakeCharger([chg()]))
+        waits = []
+
+        async def sleep(seconds):
+            waits.append(seconds)
+
+        keeper = Keeper(rig.svc, store, cfg, mono=clock.mono, sleep=sleep)
+        clock.advance(4 * HOUR)
+        await keeper.summarise(asyncio.Event())
+        assert store._db.execute("SELECT device, COUNT(*) FROM hourly WHERE field IN "
+                                 "('soc', 'battery_voltage') GROUP BY device").fetchall() == [
+            ("battery", 3), ("charger", 3)]
+        assert len(waits) == 1  # also between two devices
+    finally:
+        store.close()
+
+
+async def test_an_hour_that_cannot_be_read_is_left_out(hourly, caplog):
+    s = hourly
+    for hour in range(6):
+        s.at(hour)
+    s.store._db.execute("UPDATE battery SET cell_voltages = '[' WHERE ts = ?",
+                        (FIRST + 2 * HOUR + 7.0,))
+    s.store._db.commit()
+    s.goto(7)
+    await s.summarise()
+    assert s.hours().keys() == {0, 1, 3, 4, 5} and s.done() == 7
+    assert "malformed JSON" in caplog.text
+
+
+async def test_a_database_that_is_busy_or_full_is_tried_again(hourly, monkeypatch, caplog):
+    s = hourly
+    s.at(0)
+    s.goto(3)
+
+    def fails(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "add_hourly", fails)
+        assert await s.summarise() is False
+    assert "database is locked" in caplog.text and s.store.hourly_done("battery") is None
+    await s.summarise()
+    assert s.hours().keys() == {0}
+
+
+async def test_damage_met_by_the_summaries_is_noticed(hourly):
+    s = hourly
+    s.at(0, details={"x": MARK * 100})
+    s.goto(3)
+    s.store._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    lose_page(s.path, MARK)
+    await s.summarise()
+    assert s.store.damaged is not None and s.keeper._wake.is_set()
+    assert await s.summarise() is False  # nothing before the round
+
+
+async def test_no_summaries_in_memory(system):
+    s = system(FakeBattery([bat(55)]))
+    await s.polls()
+    s.clock.advance(DAY_S)
+    s.svc._rt.clock.observe()
+    assert await s.keeper.summarise(asyncio.Event()) is False
+    assert s.store.hourly_done("battery") is None
+
+
+async def test_summaries_after_the_file_was_away(tmp_path):
+    s = Summaries(tmp_path)
+    try:
+        old = Store(s.prepared)
+        for hour in range(5):
+            old.add_battery("battery", replace(bat(), ts=FIRST + hour * HOUR + 7.0))
+        old.add_hourly("battery", [("soc", FIRST + hour * HOUR, 1, 55, 55, 55)
+                                   for hour in range(5)], FIRST + 5 * HOUR,
+                       rollup.signature(s.bat.driver.fields))
+        old.close()
+        s.at(3.5, soc=65)  # in memory; the clock was behind
+        s.at(20)
+        await s.start()
+        s.goto(30)
+        await s.summarise()
+        assert {h: v for h, v in s.hours().items() if h < 30} == {
+            0: 55, 1: 55, 2: 55, 3: 60, 4: 55, 20: 55}
+    finally:
+        s.store.close()
+
+
+async def test_summaries_after_a_repair(hourly, monkeypatch):
+    s = hourly
+    for hour in range(5):
+        s.at(hour)
+    s.goto(6)
+    await s.summarise()
+    s.at(6)  # in the backup, but not summarised
+    s.passes(HOUR)
+    assert MADE in await s.round()
+    for hour in range(7, 150):
+        s.at(hour)
+    s.goto(150, minutes=5)
+    while await s.summarise():
+        pass
+    assert s.done() == 150
+    damage_live(s)
+    notice(s)
+    await s.keeper.round()
+    assert not s.store.in_memory and s.done() == 6
+    s.at(151)
+    s.goto(153)
+    s.watch(monkeypatch)
+    s.keeper._wake.clear()  # as run() does
+    await s.summarise()
+    assert s.slices == [(6, 24), (151, 2)]  # the week that is missing costs nothing
+    assert s.hours().keys() == {0, 1, 2, 3, 4, 6, 151}
+
+
+async def test_the_wal_is_emptied_in_the_thread_while_catching_up(hourly, monkeypatch):
+    s = hourly
+    monkeypatch.setattr(keeper_module, "CHECKPOINT_PIECES", 3)
+    real, threads = keeper_module.checkpoint, []
+
+    def checkpoint(path):
+        real(path)
+        with open(path, "rb") as f:  # what was summarised is in the file itself now
+            threads.append((threading.current_thread() is threading.main_thread(),
+                            b"warning_battery_mode" in f.read()))
+
+    monkeypatch.setattr(keeper_module, "checkpoint", checkpoint)
+    for hour in range(24 * 7):
+        s.at(hour, details={"warning": {"battery_mode": 1}})
+    s.goto(24 * 7)
+    await s.summarise()
+    assert threads == [(False, True)] * 2 and len(s.hours()) == 24 * 7

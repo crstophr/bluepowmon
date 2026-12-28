@@ -193,7 +193,7 @@ def check_fields(fields: Sequence[Field]) -> None:
 
 def field_values(fields: Sequence[Field], reading: Any) -> dict[str, int | float | str]:
     """The present value of each field in ``reading``, by key: the number history
-    gives for the same reading once stored, so this follows history._value. A
+    gives for the same reading once stored, so this follows history.value_sql. A
     field without a value is left out. A text counts only for a stepped field.
     """
     declared = {f.key: f for f in fields}

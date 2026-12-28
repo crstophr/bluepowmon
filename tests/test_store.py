@@ -1041,3 +1041,182 @@ def test_which_failures_are_those_of_the_conversion(tmp_path, monkeypatch, code,
     assert isinstance(caught.value, store_module.ConversionFailed) == failed
     with pytest.raises(store_module.NeedsConversion):
         Store(path, convert=False)
+
+
+# --- hourly summaries -----------------------------------------------------------
+
+def hourly(s, device="battery"):
+    return s._db.execute("SELECT field, hour, n, avg, min, max FROM hourly WHERE device = ? "
+                         "ORDER BY hour, field", (device,)).fetchall()
+
+
+def summary(hour, value=1.0, key="soc"):
+    return key, hour * HOUR, 60, value, value, value
+
+
+@pytest.fixture
+def summarised(store):
+    """Readings of the hours 10 to 14, all summarised."""
+    for hour in range(10, 15):
+        store.add_battery("battery", bat(hour * HOUR + 1))
+    store.add_hourly("battery", [summary(h) for h in range(10, 15)], 15 * HOUR, "sig")
+    return store
+
+
+def test_a_database_of_the_version_before_gets_the_summary_tables(tmp_path):
+    p = str(tmp_path / "old.db")
+    s = Store(p)
+    s.add_battery("battery", bat(1000.0))
+    s._db.executescript("DROP TABLE hourly; DROP TABLE hourly_progress")
+    columns = {t: store_module._columns(s._db, t) for t in store_module._TABLES}
+    s.close()
+    s = open_store(p)
+    try:
+        assert s.hourly_done("battery") is None and hourly(s) == []
+        assert store_module._columns(s._db, "hourly") == [
+            "device", "field", "hour", "n", "avg", "min", "max"]
+        # the version before can still write to it: nothing about its tables has changed
+        assert {t: store_module._columns(s._db, t) for t in store_module._TABLES} == columns
+        s._db.execute("INSERT INTO charger_hourly (device, hour, n) VALUES ('charger', 0, 1)")
+        assert s.latest_battery("battery").ts == 1000.0
+    finally:
+        s.close()
+
+
+def test_summaries_and_their_progress_are_one_transaction(store):
+    store.add_hourly("battery", [summary(1), summary(2)], 3 * HOUR, "sig")
+    assert store.hourly_done("battery") == (3 * HOUR, "sig")
+    with pytest.raises(sqlite3.Error):
+        store.add_hourly("battery", [summary(3), ("soc", None, 1, 1, 1, 1)], 9 * HOUR, "new")
+    assert store.hourly_done("battery") == (3 * HOUR, "sig")
+    assert [r[1] for r in hourly(store)] == [HOUR, 2 * HOUR]
+    store.add_hourly("battery", [summary(2, 5.0)], 4 * HOUR, "new")
+    assert hourly(store) == [("soc", HOUR, 60, 1, 1, 1), ("soc", 2 * HOUR, 60, 5, 5, 5)]
+    assert store.hourly_done("battery") == (4 * HOUR, "new")
+    assert store.hourly_done("other") is None
+
+
+def test_what_the_same_hours_had_before_is_removed(store):
+    store.add_hourly("battery", [summary(h, key=k) for h in (1, 2, 3) for k in ("a", "b")],
+                     4 * HOUR, "sig")
+    store.add_hourly("battery", [summary(2, 7.0, "a")], 3 * HOUR, "sig", start=2 * HOUR,
+                     keys=("a", "b"))
+    assert [(r[0], r[1] // HOUR, r[3]) for r in hourly(store)] == [
+        ("a", 1, 1), ("b", 1, 1), ("a", 2, 7), ("a", 3, 1), ("b", 3, 1)]
+
+
+def test_a_late_reading_opens_its_hour_again(summarised):
+    s = summarised
+    s.add_battery("battery", bat(15 * HOUR))  # not late
+    s.add_battery("other", bat(11 * HOUR))
+    assert s.hourly_done("battery") == (15 * HOUR, "sig")
+    s.add_battery("battery", bat(12 * HOUR + 99))
+    assert s.hourly_done("battery") == (12 * HOUR, "sig")
+    s.add_battery("battery", bat(13 * HOUR + 99))
+    assert s.hourly_done("battery") == (12 * HOUR, "sig")
+    s.reopen_hourly("battery", 14 * HOUR)  # never forward
+    assert s.hourly_done("battery") == (12 * HOUR, "sig")
+
+
+def test_a_late_charger_reading_opens_its_hour_again(store):
+    store.add_charger("charger", chg(HOUR))
+    store.add_hourly("charger", [], 9 * HOUR, "sig")
+    store.add_charger("charger", chg(5 * HOUR + 1))
+    assert store.hourly_done("charger") == (5 * HOUR, "sig")
+
+
+def test_hours_whose_readings_are_gone_are_not_opened_again(summarised):
+    summarised.prune(12 * HOUR + DAY, keep_days=1)
+    for ts in (3 * HOUR, 11 * HOUR, 3 * HOUR + 1):  # the first is then the oldest reading
+        summarised.add_battery("battery", bat(ts))
+        assert summarised.hourly_done("battery") == (15 * HOUR, "sig")
+    summarised.add_battery("battery", bat(13 * HOUR + 9))
+    assert summarised.hourly_done("battery") == (13 * HOUR, "sig")
+
+
+def test_a_reading_that_comes_during_the_work_is_not_lost(summarised):
+    s = summarised
+    s.watch_hourly("battery")
+    s.add_battery("battery", bat(16 * HOUR + 5))
+    s.add_hourly("battery", [], 20 * HOUR, "sig")
+    assert s.hourly_done("battery") == (16 * HOUR, "sig")
+    s.watch_hourly("battery")
+    s.add_battery("battery", bat(12 * HOUR + 5))  # opened again, and it stays so
+    s.add_hourly("battery", [], 20 * HOUR, "sig")
+    assert s.hourly_done("battery") == (12 * HOUR, "sig")
+    s.watch_hourly("battery")
+    s.add_hourly("battery", [], 20 * HOUR, "sig")
+    assert s.hourly_done("battery") == (20 * HOUR, "sig")
+
+
+def test_readings_without_late_ones_cost_no_other_write(tmp_path):
+    s = Store(str(tmp_path / "x.db"))
+    try:
+        s.add_battery("battery", bat(HOUR))
+        s.add_hourly("battery", [], 2 * HOUR, "sig")
+        s.add_battery("battery", bat(3 * HOUR))
+        before, seen = s._db.total_changes, []
+        s._db.set_trace_callback(seen.append)
+        s.add_battery("battery", bat(3 * HOUR + 60))
+        assert s._db.total_changes == before + 1
+        assert [q.split()[0] for q in seen] == ["BEGIN", "INSERT", "COMMIT"]
+    finally:
+        s._db.set_trace_callback(None)
+        s.close()
+
+
+def test_rows_added_from_memory_open_their_hours_again(tmp_path):
+    memory, file = Store(":memory:"), Store(str(tmp_path / "x.db"))
+    try:
+        for hour in range(10, 15):
+            file.add_battery("battery", bat(hour * HOUR))
+        file.add_charger("charger", chg(10 * HOUR))
+        for name in ("battery", "charger"):
+            file.add_hourly(name, [], 15 * HOUR, "sig")
+        for hour in (2, 12, 14):  # the first is older than all in the file
+            memory.add_battery("battery", bat(hour * HOUR + 9))
+        memory.add_charger("charger", chg(20 * HOUR))
+        memory.add_battery("new", bat(1.0))
+        file.add_rows_of(memory)
+        assert file.hourly_done("battery") == (12 * HOUR, "sig")
+        assert file.hourly_done("charger") == (15 * HOUR, "sig")
+        assert file.hourly_done("new") is None
+        memory.attach(file)  # nothing of the other database is remembered
+        assert memory.hourly_done("battery") == (12 * HOUR, "sig")
+    finally:
+        memory.close()
+        file.close()
+
+
+def test_readings_wait_for_their_summary_before_they_are_pruned(summarised):
+    s = summarised
+    s.add_battery("gone", bat(10 * HOUR))
+    s.reopen_hourly("battery", 12 * HOUR)
+    s.add_charger("charger", chg(10 * HOUR))
+    s.keep_until_summarised = {"battery", "charger"}
+    s.prune(100 * DAY, keep_days=1)
+    assert s.next_reading("battery", "battery", 0) == 12 * HOUR + 1
+    assert s.next_reading("charger", "charger", 0) == 10 * HOUR  # not summarised at all
+    assert s.next_reading("battery", "gone", 0) is None
+    s.add_hourly("battery", [], 90 * DAY, "sig")
+    s.prune(100 * DAY, keep_days=1)
+    assert s.next_reading("battery", "battery", 0) is None
+    assert s._db.execute("SELECT SUM(n) FROM battery_hourly").fetchone() == (6,)
+
+
+def test_next_reading(summarised):
+    assert summarised.next_reading("battery", "battery", 11 * HOUR + 1) == 11 * HOUR + 1
+    assert summarised.next_reading("battery", "battery", 11 * HOUR + 2) == 12 * HOUR + 1
+    assert summarised.next_reading("battery", "battery", 15 * HOUR) is None
+
+
+def test_summaries_of_fields_that_are_gone_are_dropped_in_pieces(store, monkeypatch):
+    monkeypatch.setattr(store_module, "DROP_ROWS", 2)
+    store.add_hourly("battery", [summary(h, key=k) for h in range(3) for k in "abcd"], HOUR, "s")
+    store.add_hourly("other", [summary(1, key="a")], HOUR, "s")
+    store.drop_hourly("battery", "a")
+    assert [r[1] for r in hourly(store) if r[0] == "a"] == [2 * HOUR]
+    assert store.hourly_fields("battery") == ["a", "b", "c", "d"]
+    store.drop_hourly("battery", "a")
+    assert store.hourly_fields("battery") == ["b", "c", "d"] and len(hourly(store)) == 9
+    assert store.hourly_fields("other") == ["a"] and store.hourly_fields("none") == []

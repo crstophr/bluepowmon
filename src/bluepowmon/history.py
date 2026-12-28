@@ -40,11 +40,11 @@ def _where(time_range: str) -> str:
     return f"WHERE device = :device AND {time_range}"
 
 
-def _value(field: Field, declared: Mapping[str, Field]) -> str:
+def value_sql(field: Field, declared: Mapping[str, Field]) -> str:
     """SQL for the shown value of ``field`` in one reading row."""
     form, *args = field.source
     if form == "product":
-        return " * ".join(f"({_value(declared[key], declared)})" for key in args)
+        return " * ".join(f"({value_sql(declared[key], declared)})" for key in args)
     column = args[0]
     if form == "column":
         sql = column
@@ -55,7 +55,7 @@ def _value(field: Field, declared: Mapping[str, Field]) -> str:
     return sql if field.scale == 1 else f"({sql}) * {float(field.scale)!r}"
 
 
-def _hourly(kind: str, field: Field) -> tuple[str, str, str] | None:
+def hourly_sql(kind: str, field: Field) -> tuple[str, str, str] | None:
     """SQL for avg, min and max of ``field`` in an hourly row; None if not held."""
     if field.stepped or field.source[0] != "column":
         return None
@@ -73,10 +73,10 @@ def _sql(kind: str, fields: Sequence[Field], declared: Mapping[str, Field]) -> s
     """
     raw = detail = hourly = totals = picked = ""
     for i, field in enumerate(fields):
-        value = _value(field, declared)
+        value = value_sql(field, declared)
         raw += f", {value} AS v{i}"
         detail += f", v{i} AS a{i}, v{i} AS lo{i}, v{i} AS hi{i}"
-        avg, low, high = _hourly(kind, field) or ("NULL", "NULL", "NULL")
+        avg, low, high = hourly_sql(kind, field) or ("NULL", "NULL", "NULL")
         hourly += f", {avg} AS a{i}, {low} AS lo{i}, {high} AS hi{i}"
         if field.stepped:
             # the time of the last value in the bucket; the value is looked up there
@@ -149,7 +149,7 @@ def query_history(
         db.set_progress_handler(stop, STOP_CHECK_STEPS)
         db.execute("BEGIN")  # both statements see the database as it was at one time
         rows = db.execute(_sql(kind, wanted, declared), params).fetchall()
-        if any(_hourly(kind, field) is None for field in wanted):
+        if any(hourly_sql(kind, field) is None for field in wanted):
             [oldest] = db.execute(f"SELECT MIN(ts) FROM {kind} WHERE device = ?",
                                   (device,)).fetchone()
     points = []

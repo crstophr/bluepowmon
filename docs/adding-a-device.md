@@ -99,6 +99,8 @@ The source says where a stored reading holds the value. Readings are stored in t
 
 The value shown is the stored one times `scale` (1 unless given), for a number stored in another unit: `Field(..., "V", ..., ("json", "registers", "$[10]"), scale=0.1)`. It must be finite and not 0, and a product or stepped field has none. Whatever reads a source applies it, to the factors of a product too. Do not declare anything that holds a serial number or other identity. A driver with a bad field is refused when it is loaded.
 
+The service keeps hourly summaries of every numeric field. If you change the key, source, scale or `stepped` of a field, or add or remove one, all summaries of the device are made again from the stored readings, in the background. Those of readings that `keep_days` has removed stay as they are, except that a removed field loses its summaries.
+
 ## The web page
 
 The [web page](web-ui.md) is built from what the driver declares (its fields and settings), so a new device needs no change to its JavaScript. What it makes of the declarations:

@@ -6,6 +6,8 @@ db_path = "/var/lib/bluepowmon/bluepowmon.db"
 # Days to keep every reading in full. Older readings are reduced to hourly
 # summaries, which leave out the cell voltages and the board temperature.
 # 0 keeps everything (about 1 GB a year at one poll a minute).
+# Hourly summaries of all values are kept as well, in any case and for good: about 20 MB a
+# year for each device. The charts do not use them yet.
 keep_days = 90
 
 # Several batteries or chargers: see "More devices" at the end of this file.

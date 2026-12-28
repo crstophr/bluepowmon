@@ -495,6 +495,10 @@ class Service:
     def clock_trusted(self) -> bool:
         return self._rt.clock.trusted
 
+    def look_at_clock(self) -> bool:
+        """Whether the wall clock can be trusted now, not only at the last heartbeat."""
+        return self._rt.clock.observe()
+
     @property
     def file_config(self) -> Config:
         """The config file, without any option changed while running."""

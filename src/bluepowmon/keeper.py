@@ -1,5 +1,6 @@
 """Looks after the database while the service runs: takes it back once it can be opened,
-makes the regular backups, and replaces a damaged one by the newest good backup.
+makes the regular backups, replaces a damaged one by the newest good backup, and keeps the
+hourly summaries up to date.
 
 A database that cannot be opened (card read-only or full, permissions) must not end the
 service. It then goes on with one in memory, and the Keeper tries the file again. So it does
@@ -17,18 +18,22 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from bluepowmon import backup
+from bluepowmon import backup, rollup
 from bluepowmon.alerts import AlertEvent, Tier
 from bluepowmon.config import Config, Device
-from bluepowmon.monitor import cold_unknown, replaced_state, state_key, wait_first
+from bluepowmon.monitor import DeviceMonitor, cold_unknown, replaced_state, state_key, wait_first
 from bluepowmon.notify import Dispatcher
 from bluepowmon.service import OPTIONS_KEY, Service
 from bluepowmon.store import (
+    HOUR_S,
     ConversionFailed,
     DatabaseDamaged,
     NeedsConversion,
     Store,
+    checkpoint,
     files_put_aside,
+    hour_of,
+    is_corrupt,
     is_missing,
     open_store,
 )
@@ -44,6 +49,9 @@ REPAIRS_MAX = 3  # in REPAIRS_S; more would only wear out a card that is failing
 REPAIRS_S = 86400
 CUT_OFF_WAIT_S = 3600  # after the start, if a repair did not end in an earlier run
 DOUBT_S = 3600  # after damage that a second look did not confirm, before the next one
+SUMMARY_WAIT_S = 5  # at least, between two pieces of the hourly summaries...
+SUMMARY_WAIT_TIMES = 4  # ...and as many times as long as the last piece took
+CHECKPOINT_PIECES = 4  # that many add about 750 pages to the WAL; see store.checkpoint
 # state key: {"last": last_backup, "last_good": time, "started": time while one is being made,
 # "alerts": the texts of those active, by key, "own": the names of the backups of this
 # database, if there are others that it must not remove, else null, "restored": the last
@@ -123,6 +131,15 @@ def _failed_text(error: str) -> str:
     return f"The database could not be backed up: {error}. It is tried again after a day"
 
 
+@dataclass(frozen=True)
+class _Piece:
+    """Hours of a device to summarise in one go: from ``start`` up to ``end``."""
+
+    start: int
+    end: int
+    old: bool  # from the summaries that pruning made, as the readings are gone
+
+
 class Keeper:
     def __init__(self, service: Service, store: Store, cfg: Config, *,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -161,6 +178,11 @@ class Keeper:
         self._restored: dict[str, object] | None = None
         self._own: list[str] | None = None
         store.on_damage = self._wake.set
+        # --- hourly summaries: the signature of the fields of each device that has any
+        self._signatures = {m.name: rollup.signature(m.driver.fields)
+                            for m in service.devices.values() if m.driver.fields}
+        self._tidied: dict[str, int] = {}  # generation in which no summaries were left over
+        store.keep_until_summarised = self._signatures.keys()
         if damage is not None or store.damaged is not None:
             self._wake.set()
         # --- backups
@@ -173,9 +195,11 @@ class Keeper:
 
     async def run(self, stop: asyncio.Event) -> None:
         """A round every ROUND_S, and at once when the database is found damaged, until
-        ``stop`` is set. Never raises."""
+        ``stop`` is set. The summaries are made between the rounds. Never raises."""
+        more = False
         while not stop.is_set():
-            await wait_first(self._sleep(ROUND_S), stop, self._wake)
+            if not more:
+                await wait_first(self._sleep(ROUND_S), stop, self._wake)
             if stop.is_set():
                 return
             self._wake.clear()
@@ -183,6 +207,7 @@ class Keeper:
                 await self.round()
             except Exception:
                 log.exception("the look after the database failed")
+            more = await self.summarise(stop)
 
     async def round(self) -> None:
         """One look at the database."""
@@ -432,6 +457,121 @@ class Keeper:
                          "was changed since the start")
         return AlertEvent(wall=keep.now, key="database_repaired", tier=Tier.URGENT, kind="note",
                           message=f"{text}. The damaged file is kept as {aside}")
+
+    # --- hourly summaries ----------------------------------------------------------------
+
+    async def summarise(self, stop: asyncio.Event) -> bool:
+        """Summarise the hours that are complete, see rollup.py, in pieces with waits between
+        them. True if it was broken off because the next round is due. Never raises.
+
+        What is due is told by the progress saved with the summaries. The store moves that
+        back when it gets a reading of an hour that is done."""
+        until, wait, pieces = self._mono() + ROUND_S, 0.0, 0
+        for monitor in self._service.devices.values():
+            hours = rollup.SLICE_HOURS
+            try:
+                while self._can_summarise() and self._is_due(monitor):
+                    if wait:
+                        await wait_first(self._sleep(wait), stop, self._wake)
+                        if self._mono() >= until:
+                            return True
+                        if stop.is_set() or not self._can_summarise():
+                            return False
+                    begun = self._mono()
+                    hours = await self._summarise_piece(monitor, hours)
+                    pieces += 1
+                    if pieces % CHECKPOINT_PIECES == 0:
+                        await asyncio.to_thread(checkpoint, self._path)
+                    wait = max(SUMMARY_WAIT_S, SUMMARY_WAIT_TIMES * (self._mono() - begun))
+            except Exception as exc:
+                if self._service.stopping:
+                    return False
+                if isinstance(exc, sqlite3.DatabaseError) and is_corrupt(exc):
+                    self._store.note_damage(exc)
+                    return False
+                # tried again after the next round; the other devices go on
+                log.warning("the hourly summaries of %s could not be made: %s", monitor.name, exc,
+                            exc_info=not isinstance(exc, (sqlite3.Error, OSError)))
+        return False
+
+    def _can_summarise(self) -> bool:
+        """The clock says which hours are complete. If it proves wrong later, the readings
+        with the right time open their hours again."""
+        return not (self._service.stopping or self._wake.is_set() or self._store.in_memory
+                    or self._store.damaged is not None) and self._service.look_at_clock()
+
+    def _is_due(self, monitor: DeviceMonitor) -> bool:
+        return (self._next_piece(monitor, rollup.SLICE_HOURS) is not None
+                or self._left_over(monitor) is not None)
+
+    def _left_over(self, monitor: DeviceMonitor) -> str | None:
+        """A field with summaries that the driver no longer has."""
+        name = monitor.name
+        if name not in self._signatures or self._tidied.get(name) == self.generation:
+            return None
+        known = {f.key for f in monitor.driver.fields}
+        for field in self._store.hourly_fields(name):
+            if field not in known:
+                return field
+        self._tidied[name] = self.generation
+        return None
+
+    def _next_piece(self, monitor: DeviceMonitor, hours: int) -> _Piece | None:
+        """A few steps in the indexes, however large the database is."""
+        store, name, kind = self._store, monitor.name, monitor.kind
+        if name not in self._signatures:
+            return None
+        limit = rollup.complete_to(self._service.now())
+        start, fields = store.hourly_done(name) or (0, None)
+        if fields is not None and fields != self._signatures[name]:
+            oldest = store.next_reading(kind, name, 0)
+            if oldest is not None:  # again from there on
+                start = min(start, hour_of(oldest))
+        if start >= limit:
+            return None
+        reading = store.next_reading(kind, name, start)
+        first = limit if reading is None else min(hour_of(reading), limit)
+        if store.has_old_summaries(kind, name, start, first):
+            return _Piece(start, first, old=True)
+        if first >= limit:
+            return None
+        return _Piece(first, min(first + hours * HOUR_S, limit), old=False)
+
+    async def _summarise_piece(self, monitor: DeviceMonitor, hours: int) -> int:
+        """At most so many hours. How many to take next."""
+        store, name, fields = self._store, monitor.name, monitor.driver.fields
+        piece = self._next_piece(monitor, hours)
+        if piece is None:
+            field = self._left_over(monitor)
+            if field is not None:
+                store.drop_hourly(name, field)
+            return hours
+        store.watch_hourly(name)
+        source = self._path, monitor.kind, name, fields, piece.start
+        if piece.old:
+            rows, end = await asyncio.to_thread(
+                rollup.old_summaries, *source, piece.end, self._stopping)
+            store.add_hourly(name, rows, end, self._signatures[name])
+            return hours
+        try:
+            rows = await asyncio.to_thread(rollup.summarise, *source, piece.end, self._stopping)
+        except sqlite3.Error as exc:
+            # not of the disk or a lock, but for example JSON that makes no sense
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+                raise
+            if piece.end - piece.start > HOUR_S:
+                return 1  # find the hour
+            log.warning("no hourly summary of %s for %s: %s", name,
+                        datetime.fromtimestamp(piece.start, UTC).strftime("%Y-%m-%d %H:%M UTC"),
+                        exc)
+            rows = []
+            hours = rollup.SLICE_HOURS
+        store.add_hourly(name, rows, piece.end, self._signatures[name], start=piece.start,
+                         keys=[f.key for f in fields])
+        return hours
+
+    def _stopping(self) -> bool:
+        return self._service.stopping
 
     # --- backups -----------------------------------------------------------------------
 
