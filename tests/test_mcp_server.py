@@ -319,6 +319,8 @@ async def test_the_status_has_the_faults_of_the_service(tmp_path):
         tools = {t.name: t.description for t in (await client.list_tools()).tools}
         assert "service.faults" in tools["get_status"] and "user" in tools["get_status"]
         assert "service.faults" in client.instructions
+        assert "one problem, not two" in tools["get_status"]
+        assert "database beside the devices is null unless" in tools["get_status"]
         service = answer(await client.call_tool("get_status", {}))["service"]
     assert [(f["key"], f["message"]) for f in service["faults"]] == [("k", "Something is wrong")]
     assert service["delivery"]["waiting"] == 1

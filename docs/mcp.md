@@ -223,17 +223,21 @@ In `get_status`, `first_reading` of a device is the time at which its history be
 
 Each device in `get_status` also has `failures`, how many polls in a row have given no reading, and `poll_interval_s`, how often it is asked at present: a device that does not answer is asked less often. A battery has `limits_fresh`: true if its cold limits have been read from it since the service started, are not in doubt and are not older than about a day. It is false for a battery whose charging cannot be switched, because its limits are not read. It is only information; whether charging may be switched on is decided by stricter rules.
 
+So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
+
+If you edit the config file so that an override no longer fits, the service ignores the override and logs a warning.
+
 ### Faults of the service
 
 `service` in `get_status` gathers what is known about the service itself. `service.faults` is what is wrong with it, most urgent first, then the oldest first. The list is empty if all is well. Each fault has `key`, `tier` (`urgent` or `warning`), `message`, a sentence to be shown as it is, and `since`, or null if that is not known. Faults of a device are not repeated here: they are in the `alerts` of that device.
 
 | `key` | Means |
 |---|---|
-| any key in `alerts` beside the devices, such as `database_unavailable` or `backup_failed` | That alert about the service is active |
+| any key in `alerts` beside the devices, such as `database_unavailable` or `backup_failed` | That alert about the service is active. It is in both places, and is one problem, not two |
 | `internal_error` | A step of the service has failed three times in a row. The message names the step and the last error. Until the serial number of every device is known, it only refers to the service log, because an error can contain one |
 | `alerts_waiting` | An alert has waited for more than 10 minutes to be sent |
 | `alerts_dropped` | In the last 24 hours the server for alerts refused one for good, for example because the token is wrong |
-| `dead_man` | No dead-man ping has got through for more than three intervals (`deadman_interval_s`, or `poll.interval_s` if that is longer) |
+| `dead_man` | No dead-man ping has got through for more than three intervals (`deadman_interval_s`, rounded up to a multiple of `poll.interval_s`, because the service looks only that often whether one is due) |
 | `clock` | The clock of the Pi has not been trusted for more than 10 minutes. After a start or a jump this normally takes 5 |
 | `status_incomplete` | A part of the status could not be made. The message names it, and it is null or empty below |
 
@@ -255,10 +259,6 @@ The other fields of `service`:
 | `clock_trusted` | Whether the clock of the Pi can be trusted at present |
 
 This has been tried only with made-up devices and servers, not on a Pi.
-
-So if you edit a value in the config file and nothing happens, an override may be in the way. `get_options` shows the source of each value, and the service lists all overrides in its log when it starts. To go back to the config file, ask the LLM to remove the override. This is a change like any other, with a proposal and your yes.
-
-If you edit the config file so that an override no longer fits, the service ignores the override and logs a warning.
 
 ## Change log
 

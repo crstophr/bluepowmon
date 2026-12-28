@@ -843,8 +843,9 @@ class Service:
         ok_at = self._deadman_ok_at
         silent = mono - (self._begun if ok_at is None else ok_at)
         configured = bool(cfg.notify.deadman_url)
-        # one is only sent in a delivery round
-        interval = max(cfg.notify.deadman_interval_s, cfg.poll.interval_s)
+        # one is only sent in a delivery round, so the time between two is a number of those
+        interval = math.ceil(
+            cfg.notify.deadman_interval_s / cfg.poll.interval_s) * cfg.poll.interval_s
         overdue = configured and silent > DEADMAN_MISSED * interval
         tried = ok_at is not None or self._deadman_failure is not None
         return {"configured": configured, "overdue": overdue, "silent_s": silent,

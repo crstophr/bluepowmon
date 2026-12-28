@@ -2007,6 +2007,42 @@ async def test_pings_as_rare_as_the_polls_are_no_fault(rig):
     assert "dead_man" in faults(rig)
 
 
+@pytest.mark.parametrize("poll, deadman", [(60, 300), (110, 120), (100, 110), (110, 30)])
+async def test_one_ping_that_fails_is_no_fault_but_three_are(rig, poll, deadman):
+    """The real time between two pings is a whole number of delivery rounds."""
+    rig.cfg = replace(rig.cfg, poll=PollConfig(interval_s=poll), notify=NotifyConfig(
+        deadman_url=DEADMAN, deadman_interval_s=deadman))
+    rig.build()
+    server = with_server(rig, status=200)
+    codes = []  # what each ping got
+
+    def handler(request):
+        codes.append(server.status)
+        return httpx.Response(server.status)
+
+    rig.svc._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def next_round():
+        rig.clock.advance(poll)
+        for m in rig.svc.devices.values():
+            m.progress_at = rig.clock.mono()
+        failed_before = codes.count(503) if "dead_man" in faults(rig) else None
+        await rig.svc._deadman(rig.clock.mono())
+        return failed_before
+
+    await rig.svc._deadman(rig.clock.mono())
+    server.status = 503
+    while codes.count(503) < 1:
+        assert await next_round() is None
+    server.status = 200
+    while codes.count(200) < 2:
+        assert await next_round() is None
+    server.status = 503
+    while (failed := await next_round()) is None:
+        assert codes.count(503) < 10
+    assert failed == 1 + 3
+
+
 async def test_a_clock_that_is_not_set_is_a_fault(rig):
     rig.clock.wall_t = 1000.0
     pass_time(rig, 600)
@@ -2076,6 +2112,62 @@ async def test_one_broken_part_does_not_lose_the_rest(rig, monkeypatch, name):
         "faults", "delivery", "dead_man", "database", "bluetooth", "clock_trusted"}
     if name in ("delivery", "dead_man"):
         assert status["service"][name] is None
+
+
+def broken_parts(rig):
+    """By what is broken: the owner and the name of what each part of the status asks."""
+    return {
+        "alerts": (rig.svc.alerts, "active"), "backup": (rig.api, "_backup_status"),
+        "bluetooth": (rig.api, "_bluetooth_status"), "delivery": (rig.svc.delivery, "waiting"),
+        "dead_man": (rig.svc, "dead_man"), "database": (Service, "in_memory"),
+        "clock_trusted": (Service, "clock_trusted"), "clock": (Service, "clock_untrusted_s"),
+        "internal_error": (rig.svc, "failing"), "alerts_dropped": (rig.svc, "last_drop")}
+
+
+@pytest.mark.parametrize("name", [
+    "alerts", "backup", "bluetooth", "delivery", "dead_man", "database", "clock_trusted",
+    "clock", "internal_error", "alerts_dropped"])
+async def test_a_broken_part_is_logged_once(rig, monkeypatch, caplog, name):
+    def broken(*args):
+        raise RuntimeError("boom")
+
+    def logged():
+        found = [r.getMessage() for r in caplog.records
+                 if r.name == "bluepowmon.service_status"]
+        caplog.clear()
+        return found
+
+    owner, what = broken_parts(rig)[name]
+    for _ in range(2):  # and again when it breaks again
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, what, property(broken) if owner is Service else broken)
+            assert "status_incomplete" in faults(rig)
+            first = logged()
+            assert first and len(set(first)) == len(first)  # one line for each part
+            for _ in range(9):
+                assert "status_incomplete" in faults(rig)
+            assert logged() == []
+        assert "status_incomplete" not in faults(rig)
+
+
+async def test_a_status_looks_for_identities_once(rig, monkeypatch):
+    fail_stage(rig, RuntimeError("boom"))
+    asked, settings_time = [], rig.store.settings_time
+    monkeypatch.setattr(rig.store, "settings_time",
+                        lambda name: asked.append(name) or settings_time(name))
+    assert "boom" in fault(rig, "internal_error")["message"]
+    assert asked == ["house", "second", "dcdc"]
+
+
+async def test_a_status_learns_a_new_identity_before_it_quotes_an_error(rig):
+    """Also one that was stored since the last status."""
+    rig.house.raw_settings[146] = b"OTHER-4711"
+    rig.clock.advance(monitor.SETTINGS_REFRESH_S)
+    await rig.poll()
+    fail_stage(rig, DriverError("OTHER-4711 away"))
+    status = rig.api.status()
+    assert "OTHER-4711" not in json.dumps(status)
+    assert "[removed] away" in fault(rig, "internal_error")["message"]
 
 
 async def test_the_service_block_agrees_with_the_rest_of_the_status(rig):

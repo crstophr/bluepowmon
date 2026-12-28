@@ -381,14 +381,13 @@ class ControlApi:
 
     def _all_known(self) -> bool:
         """The identity of every device; until then a text about internal errors, which can
-        quote any driver, is not given: see _driver_text."""
-        self._learn_stored()
+        quote any driver, is not given: see _driver_text. Call _learn_stored() before."""
         return all(map(self._identity_known, self._service.devices.values()))
 
     def _internal_error(self, stage: str, error: BaseException) -> str:
         if not self._all_known():
             return _INTERNAL_ERROR
-        text = self._clean(repr(error))[:MAX_ERROR_TEXT]
+        text = self._without_private(repr(error))[:MAX_ERROR_TEXT]
         return f"Internal error in {stage}: {text}; see the service log"
 
     def _driver_text(self, m: DeviceMonitor, exc: Exception) -> str:
@@ -404,6 +403,10 @@ class ControlApi:
         """``value`` without private data in any of its strings, and with None for NaN
         and infinity: JSON does not have them, and one value must not cost the rest."""
         self._learn_stored()
+        return self._without_private(value)
+
+    def _without_private(self, value: Any) -> Any:
+        """_clean with what has been learned until now."""
         known = self._config_secrets.union(
             *(found for keys in self._identities.values() for found in keys.values()))
         if known != self._known:
@@ -501,11 +504,12 @@ class ControlApi:
         None where there is no adapter to look after. ``service`` gathers what is wrong
         with the service itself, see service_status.py."""
         with self._errors():
+            self._learn_stored()  # once for all of it: nothing is awaited here
             parts, service = Parts(self._parts_failed), self._service
             alerts = parts.get("alerts", service.alerts.active, [])
             backup = parts.get("backup", self._backup_status, None)
             bluetooth = parts.get("bluetooth", self._bluetooth_status, None)
-            return self._clean({
+            return self._without_private({
                 "time": _iso(self._wall()), "run_id": self._run_id,
                 "stale_after_s": READING_MAX_AGE_S,
                 "service": service_status(
@@ -689,6 +693,7 @@ class ControlApi:
             if device:
                 self._monitor(device)  # an unknown name is an error, not an empty list
             rows = self._store.events(self._wall() - hours * 3600, int(limit), device)
+            self._learn_stored()
             if not self._all_known():
                 rows = [{**row, "message": _INTERNAL_ERROR}
                         if row["key"] == INTERNAL_ERROR_KEY else row for row in rows]

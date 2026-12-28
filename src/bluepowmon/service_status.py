@@ -36,7 +36,8 @@ class Parts:
     when something is wrong."""
 
     def __init__(self, known: set[str]) -> None:
-        """known: the parts that failed last time, so that each is logged only once."""
+        """known: the parts that failed last time, so that each is logged only once.
+        A name must not be used twice in a status, or one part would clear the other."""
         self._known = known
         self.failed: list[str] = []
 
@@ -148,13 +149,13 @@ def service_status(
         "delivery": parts.get("delivery", delivery, None),
         "dead_man": parts.get("dead_man", dead_man, None),
         "database": parts.get("database", database, None),
-        "bluetooth": parts.get("bluetooth", adapter, None),
-        "clock_trusted": parts.get("clock", lambda: service.clock_trusted, None)}
-    faults = parts.get("alerts", lambda: [
+        "bluetooth": parts.get("bluetooth_summary", adapter, None),
+        "clock_trusted": parts.get("clock_trusted", lambda: service.clock_trusted, None)}
+    faults = parts.get("alerts_as_faults", lambda: [
         {k: a[k] for k in ("key", "tier", "message", "since")} for a in alerts], [])
     makers: dict[str, Callable[[], dict[str, Any] | None]] = {
         "internal_error": failing_stage, "alerts_waiting": alerts_waiting,
-        "alerts_dropped": alerts_dropped, "dead_man": pings, "clock": clock}
+        "alerts_dropped": alerts_dropped, "dead_man_fault": pings, "clock": clock}
     for name, make in makers.items():
         fault = parts.get(name, make, None)
         if fault is not None:
