@@ -1090,10 +1090,11 @@ async def test_a_backup_that_took_the_process_down_is_not_repeated_after_the_sta
     s.earlier(days=8)
     await killed_during_a_backup(s, monkeypatch)
     ended = s.clock.wall()
-    for _ in range(3):  # also after further restarts
+    for n in range(3):  # also after further restarts, but told only once a day
         s.passes(600)
         s.restart()
-        assert await s.round() == [FAILED]
+        assert await s.round() == ([] if n else [FAILED])
+        assert [a["key"] for a in s.svc.alerts.active()] == ["backup_failed"]
         assert s.keeper.last_backup[:2] == (ended, False)
         assert "ended during the backup" in s.svc.backup["error"]
         s.passes(600)
@@ -1157,7 +1158,7 @@ async def test_a_failure_is_waited_out_across_a_restart(filed, monkeypatch):
         assert await s.round() == [FAILED]
         s.passes(DAY_S - 900)
         s.restart()
-        assert await s.round() == [FAILED] and len(calls) == 1  # the clock is not trusted yet
+        assert await s.round() == [] and len(calls) == 1  # the clock is not trusted yet
         s.passes(600)
         assert await s.round() == [] and len(calls) == 1
         s.passes(300)
@@ -1166,18 +1167,57 @@ async def test_a_failure_is_waited_out_across_a_restart(filed, monkeypatch):
     assert await s.round() == [("backup_failed", "cleared"), MADE]
 
 
-async def test_a_failure_dated_in_the_future_is_waited_out_on_the_monotonic_clock(
-        filed, monkeypatch):
+async def test_a_failure_dated_in_the_future_does_not_hold_up_short_runs(filed, monkeypatch):
     s = await filed()
+    s.earlier(days=40)
     with monkeypatch.context() as patch:
         fail(patch, OSError("no space"))
         await s.round()
-    s.clock.wall_t -= 30 * DAY_S
-    s.restart()
-    s.passes(DAY_S - 1)
-    assert await s.round() == [FAILED]
-    s.passes(1)
+        s.clock.wall_t -= 30 * DAY_S  # it was wrong
+        for _ in range(2):
+            s.restart()
+            s.passes(300)
+            assert await s.round() == [FAILED]  # tried again, and that has the right time
+            s.restart()
+            s.passes(300)
+            assert await s.round() == []
+            s.passes(DAY_S)
     assert await s.round() == [("backup_failed", "cleared"), MADE]
+
+
+async def test_a_lasting_failure_is_told_once_a_day_whatever_the_restarts(filed, monkeypatch):
+    s = await filed()
+    s.earlier(days=8)
+    fail(monkeypatch, OSError("no space"))
+    told = []
+    for _ in range(40):  # each 2 hours
+        told += await s.round()
+        s.passes(7200)
+        s.restart()
+    assert told == [FAILED] * 4
+
+
+async def test_a_good_backup_whose_result_could_not_be_saved_is_no_failure(filed, monkeypatch):
+    s = await filed()
+    old, real = s.earlier(days=8), Store.set_state
+    s.keeper._save_backup_state()
+
+    def set_state(self, key, value, **kwargs):
+        if key == "backup" and json.loads(value)["started"] is None:
+            raise sqlite3.OperationalError("disk is full")
+        real(self, key, value, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Store, "set_state", set_state)
+        assert await s.round() == [MADE]
+    made = s.clock.wall()
+    assert json.loads(s.saved("backup"))["started"] == made
+    s.passes(60)
+    s.restart()
+    assert await s.round() == [] and s.svc.alerts.active() == []
+    assert s.svc.backup["last_good"] == made and s.svc.backup["last_failed"] is None
+    assert s.keeper._own == [old, backup.file_name(made)]
+    assert json.loads(s.saved("backup"))["started"] is None
 
 
 async def test_cancelling_the_keeper_during_a_backup_is_no_failure(filed, monkeypatch):

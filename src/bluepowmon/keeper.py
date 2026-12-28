@@ -9,6 +9,7 @@ with a damaged one while that is replaced.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -48,6 +49,7 @@ LAST_TRY_S = 10  # to wait at the end for what still uses the database
 MEMORY_KEEP_S = 86400  # of the readings and events, while they are only in memory
 FIRST_BACKUP_S = 3600  # after the start, if there is no backup yet
 BACKUP_RETRY_S = 86400  # after a failure
+TOLD_S = 86400  # an alert that goes on after a restart is not sent again for so long
 REPAIRS_MAX = 3  # in REPAIRS_S; more would only wear out a card that is failing
 REPAIRS_S = 86400
 REPAIR_LONG_S = 3600  # then the owner is told that it is still going on
@@ -59,9 +61,9 @@ SUMMARY_WAIT_TIMES = 4  # ...and as many times as long as the last piece took
 PRUNE_WAIT_S = 300  # between two days of old readings that are removed
 CHECKPOINT_PIECES = 4  # that many add about 750 pages to the WAL; see store.checkpoint
 # BACKUP_KEY: {"last": last_backup, "last_good": time, "started": time while one is being made,
-# "alerts": the texts of those active, by key, "own": the names of the backups of this
-# database, the only ones that it removes, "restored": the last
-# time that a backup took the place of the database, see _restored}
+# "alerts": the texts of those active, by key, "told": when each was last sent,
+# "own": the names of the backups of this database, the only ones that it removes,
+# "restored": the last time that a backup took the place of the database, see _restored}
 FAILED_KEY = "backup_failed"
 CLOCK_KEY = "clock_jumped"
 _ALERTS = {FAILED_KEY: (Tier.WARNING, "backup failed")}
@@ -216,6 +218,7 @@ class Keeper:
         self._retry_at: float | None = None  # monotonic; after a failure
         self._failed_at: float | None = None  # wall clock; if that was in an earlier run
         self._alerts: dict[str, str] = {}  # texts of the active ones, by key
+        self._told: dict[str, float] = {}  # wall clock; when each of them was sent
         self.last_backup: tuple[float, bool, str] | None = None  # time, good, text
         self._last_good: float | None = None
         self._load_backup_state()
@@ -790,7 +793,9 @@ class Keeper:
         or many short runs would add up to no backup."""
         if self._retry_at is None or mono >= self._retry_at:
             return False
-        return self._failed_at is None or now - self._failed_at < BACKUP_RETRY_S
+        # one from the future comes from a clock that was wrong
+        return self._failed_at is None or (
+            -backup.DAY_S < now - self._failed_at < BACKUP_RETRY_S)
 
     def _broken_off(self, why: str) -> None:
         log.info("the backup was broken off: %s", why)
@@ -831,6 +836,7 @@ class Keeper:
         self._retry_at = self._failed_at = None
         self.last_backup, self._last_good = (now, True, str(path)), now
         self._alerts.clear()
+        self._told.clear()
         self._show_alerts()
         self._service.post(AlertEvent(
             wall=self._service.now(), key="backup_made", tier=Tier.INFO, kind="note",
@@ -846,12 +852,21 @@ class Keeper:
         self._alerts[FAILED_KEY] = _failed_text(text)
 
     def _show_alerts(self) -> None:
+        alerts, now, sent = self._service.alerts, self._service.now(), False
         for key, (tier, title) in _ALERTS.items():
-            self._service.alerts.set(key, tier, title, self._alerts.get(key))
+            text, told = self._alerts.get(key), False
+            if text is not None and not alerts.is_active(key):
+                told = key in self._told and abs(now - self._told[key]) < TOLD_S
+                if not told:
+                    self._told[key], sent = now, True
+            alerts.set(key, tier, title, text, told=told)
+        if sent:
+            self._try_save_backup_state()
 
     def _load_backup_state(self) -> None:
         """Take over from earlier runs, also a failure and the wait after it."""
         self._retry_at = self._failed_at = None
+        self._told = {}
         saved = _saved_backup_state(self._store)
         self._own, restored = _own_of(saved), saved.get("restored")
         self._restored = restored if isinstance(restored, dict) and restored.keys() >= {
@@ -868,10 +883,12 @@ class Keeper:
             last_good = None if last_good is None else float(last_good)
             started = None if started is None else float(started)
             alerts = {k: str(v) for k, v in saved.get("alerts", {}).items() if k in _ALERTS}
+            told = {k: float(v) for k, v in saved.get("told", {}).items() if k in _ALERTS}
         except Exception as exc:
             log.warning("what is saved about the last backup cannot be read: %r", exc)
         else:
             self.last_backup, self._last_good, self._alerts = last, last_good, alerts
+            self._told = told
             if started is not None:
                 self._ended_during_backup(started)
             elif last is not None and not last[1]:
@@ -881,7 +898,16 @@ class Keeper:
 
     def _ended_during_backup(self, started: float) -> None:
         """Perhaps because of it: out of memory, or the power gave way under the load. So
-        not again soon after every start."""
+        not again soon after every start. Unless the copy is there: only a good one gets its
+        name, so it was just the result that could not be saved."""
+        made = self._folder / backup.file_name(started)
+        with contextlib.suppress(OSError):
+            if made.is_file():
+                self.last_backup, self._last_good = (started, True, str(made)), started
+                self._alerts, self._told = {}, {}
+                self._own = _in_own(self._own, made)
+                self._try_save_backup_state()
+                return
         text = "the service or the Pi ended during the backup"
         log.warning("the last backup failed: %s", text)
         self.last_backup = (started, False, text)
@@ -892,8 +918,8 @@ class Keeper:
     def _save_backup_state(self, started: float | None = None) -> None:
         self._store.set_state(BACKUP_KEY, json.dumps(
             {"last": self.last_backup, "last_good": self._last_good, "started": started,
-             "alerts": self._alerts, "own": self._own, "restored": self._restored}),
-            durable=True)
+             "alerts": self._alerts, "told": self._told, "own": self._own,
+             "restored": self._restored}), durable=True)
 
     def _try_save_backup_state(self) -> None:
         self._show()

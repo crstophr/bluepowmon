@@ -34,11 +34,12 @@ class ServiceAlerts:
         self._active: dict[str, _Active] = {}
 
     def set(self, key: str, tier: Tier, title: str, message: str | None,
-            repeat_s: float | None = None) -> None:
+            repeat_s: float | None = None, told: bool = False) -> None:
         """A message raises the alert, also again if it becomes urgent, or repeats an urgent
         one once repeat_s has passed; None clears it. One that is urgent on and off is sent
         as such only once in that time. Without an event, the message still replaces the last
-        one. repeat_s: instead of the common one."""
+        one. repeat_s: instead of the common one. told: it was sent lately, before a restart, so
+        raising it now makes no event."""
         mono, wall = self._mono(), self._wall()
         alert = self._active.get(key)
         if message is None:
@@ -49,7 +50,8 @@ class ServiceAlerts:
         if alert is None:
             self._active[key] = _Active(tier, title, message, wall,
                                         mono if tier is Tier.URGENT else None)
-            self._post(AlertEvent(wall, key, tier, "raised", message))
+            if not told:
+                self._post(AlertEvent(wall, key, tier, "raised", message))
             return
         rises = alert.tier is not tier
         alert.tier, alert.title, alert.message = tier, title, message
@@ -60,6 +62,9 @@ class ServiceAlerts:
             alert.urgent_at = mono
             self._post(AlertEvent(
                 wall, key, tier, "raised" if rises else "repeat", message))
+
+    def is_active(self, key: str) -> bool:
+        return key in self._active
 
     def active(self) -> list[dict[str, str]]:
         """Those active now, the oldest first."""
