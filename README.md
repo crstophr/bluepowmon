@@ -24,7 +24,18 @@ It also needs:
 
 ## Install
 
-See [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/bluepowmon.service`; it expects the install in `/opt/bluepowmon` and the config in `/etc/bluepowmon/config.toml`.
+Follow [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/bluepowmon.service`; it expects the install in `/opt/bluepowmon` and the config in `/etc/bluepowmon/config.toml`. In short, and none of it tried on hardware for this version:
+
+1. On a Zero 2 W use 64-bit Raspberry Pi OS Lite: ready-made packages exist for all dependencies.
+2. Switch Wi-Fi power saving off (`sudo nmcli connection modify <name> 802-11-wireless.powersave 2`, then reboot), or the page and MCP can be slow to reach or not reachable.
+3. Switch the memory controller on, or the unit's memory limit does nothing: [section 2](docs/bench-setup.md#2-operating-system).
+4. Install with `uv sync --no-dev --compile-bytecode --python /usr/bin/python3`, write the config and install the unit. For a Renogy BT-2 module set `hold_open = true`: [why](docs/bench-setup.md#5-config).
+5. Set up the hardware watchdog and a dead-man ping (`deadman_url`): [section 8](docs/bench-setup.md#8-hardware-watchdog-and-dead-man-ping).
+6. Optionally, let the service restart Bluetooth or the Pi when Bluetooth is stuck. `recover` under `[bluetooth]` is on by default and switches the adapter off and on; `recovery_command` and `reboot_command` need the polkit rule `deploy/50-bluepowmon.rules` in `/etc/polkit-1/rules.d/`: [section 9](docs/bench-setup.md#9-bluetooth-that-gets-stuck).
+
+What goes wrong with the service itself, such as a failed backup or a dead-man ping that does not get through, is listed at the top of the page's Overview, and in `get_status` under [`service.faults`](docs/mcp.md#faults-of-the-service).
+
+The database is checked and backed up every week, and `bluepowmon restore` puts a backup back: see [What is recorded](#what-is-recorded). To be ready for a dead card, keep the backups on another disk and a copy of the config elsewhere: [Replace a dead SD card](docs/bench-setup.md#11-replace-a-dead-sd-card).
 
 ## Upgrading
 
@@ -35,12 +46,12 @@ See [docs/bench-setup.md](docs/bench-setup.md). The systemd unit is in `deploy/b
    sudo cp -a /var/lib/bluepowmon /var/lib/bluepowmon.backup
    ```
 
-2. Get the new code and its packages. Use the same `uv sync` options as when you installed it. A 32-bit Pi needs [an extra step](docs/mcp.md#installing-on-a-32-bit-pi) first.
+2. Get the new code and its packages. Upgrade to a whole release, not to single commits: the backups need the restore code and the safety file beside the database, and they come together. Use the same `uv sync` options as when you installed it. A 32-bit Pi needs [an extra step](docs/mcp.md#installing-on-a-32-bit-pi) first.
 
    ```
    cd /opt/bluepowmon
    git pull
-   uv sync --no-dev --python /usr/bin/python3
+   uv sync --no-dev --compile-bytecode --python /usr/bin/python3
    sudo cp deploy/bluepowmon.service /etc/systemd/system/
    sudo systemctl daemon-reload
    ```

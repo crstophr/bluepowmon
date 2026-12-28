@@ -18,13 +18,20 @@ WatchdogSec=510
 # (EXTEND_TIMEOUT_USEC) and this limit fits any number of them.
 TimeoutStartSec=390
 Restart=always
-# exit 78 = bad config: stop instead of restarting every 10 s for ever
+# exit 78 = bad config: stop instead of restarting every 10 s for ever. Exit 75
+# (the database is in use, by a snapshot or restore) is retried on purpose.
 RestartPreventExitStatus=78
 RestartSec=10
 # SIGTERM: charging is switched on for the warm batteries, then the other polls in
 # progress end, alerts are sent and connections closed. The service asks for more
 # time here in the same way.
 TimeoutStopSec=600
+# A leak restarts this service instead of freezing the Pi. Raspberry Pi OS has the
+# memory controller off by default, and systemd then ignores this line without a
+# word: see section 2 of docs/bench-setup.md.
+MemoryMax=250M
+# When memory is short, something else goes first.
+OOMScoreAdjust=-500
 StateDirectory=bluepowmon
 # sandbox; StateDirectory above stays writable
 NoNewPrivileges=yes

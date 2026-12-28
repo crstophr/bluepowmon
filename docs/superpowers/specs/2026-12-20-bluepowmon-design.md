@@ -1,5 +1,7 @@
 # bluepowmon design
 
+Since this was written, the web page (2026-12-26-web-ui-design.md) and changing charger and battery settings (2026-12-26-mcp-server-design.md) have been added, and the hardening plan (../plans/2026-12-27-hardening.md) changed calibration, the discharge guard and storage. Where they differ from this document, the later documents hold.
+
 Date: 2026-12-20. Status: draft for owner approval. Licence: MIT.
 
 Items marked **(owner)** were decided by the project owner. Items marked **(proposed)** are the

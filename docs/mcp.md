@@ -314,7 +314,7 @@ cd /opt/bluepowmon
 grep -A 1 'name = "cffi"' uv.lock
 uv venv --python /usr/bin/python3
 uv pip install --index-url https://www.piwheels.org/simple --no-deps --only-binary cffi "cffi==<version>"
-uv sync --no-dev --python /usr/bin/python3
+uv sync --no-dev --compile-bytecode --python /usr/bin/python3
 ```
 
 Use the version that the second line prints. Leave out `uv venv` if `/opt/bluepowmon/.venv` already exists. `uv sync` keeps a `cffi` of the right version. Adding piwheels to the `uv sync` command itself does not help, because the lock file names PyPI.

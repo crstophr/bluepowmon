@@ -68,3 +68,9 @@ def test_the_polkit_rule_allows_only_what_the_docs_say():
     assert 'action.lookup("verb") == "restart"' in rule
     docs = (ROOT / "docs" / "bench-setup.md").read_text(encoding="utf-8")
     assert rule.split() == docs.split("```js")[1].split("```")[0].split()
+
+
+def test_unit_limits_memory():
+    sec = service_section()
+    assert sec["MemoryMax"] == "250M"
+    assert sec["OOMScoreAdjust"] == "-500"

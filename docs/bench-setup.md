@@ -1,6 +1,6 @@
 # Bench setup
 
-How to put bluepowmon on a Raspberry Pi for the first bench run. The bench run is the acceptance test described in section 12 of the design spec (`docs/superpowers/specs/2026-12-20-bluepowmon-design.md`). The commands assume a Debian-based Raspberry Pi OS and a user with `sudo`.
+How to put bluepowmon on a Raspberry Pi for the first bench run. The bench run is the acceptance test described in section 12 of the design spec (`docs/superpowers/specs/2026-12-20-bluepowmon-design.md`). The commands assume a Debian-based Raspberry Pi OS and a user with `sudo`. Nothing here has been tried on hardware for this version of the software.
 
 Keep `allow_writes = false` in the config for the first runs. With it false the service logs what it would send and writes nothing to any device.
 
@@ -13,7 +13,7 @@ Keep `allow_writes = false` in the config for the first runs. With it false the 
 
 ## 2. Operating system
 
-1. Flash Raspberry Pi OS Lite with Raspberry Pi Imager: the 64-bit image on boards that support it, the 32-bit image on a Pi 2.
+1. Flash Raspberry Pi OS Lite with Raspberry Pi Imager: the 64-bit image on boards that support it, such as the Zero 2 W (ready-made packages exist for all dependencies), the 32-bit image on a Pi 2.
 2. In the Imager's settings, set a hostname, create a user, add your SSH public key (or set a password), and enable SSH. Configure Wi-Fi there if the Pi uses it.
 3. Boot, connect over SSH, then update:
 
@@ -29,6 +29,21 @@ systemctl status bluetooth
 bluetoothctl list
 ```
 
+5. If the Pi uses Wi-Fi, switch Wi-Fi power saving off. With it on, the web page and MCP can be slow to reach, or not reachable. `nmcli connection show` lists the connection names. It applies from the next time the connection comes up, so reboot.
+
+```
+sudo nmcli connection modify <name> 802-11-wireless.powersave 2
+sudo reboot
+```
+
+6. Switch the memory controller on. The unit limits the service to 250 MB (`MemoryMax`), so that a leak restarts the service instead of freezing the Pi. The Raspberry Pi kernel starts with the memory controller off, and then systemd ignores the limit without a word. Look first:
+
+```
+cat /sys/fs/cgroup/cgroup.controllers
+```
+
+If `memory` is not listed, add `cgroup_enable=memory` at the end of the one line in `/boot/firmware/cmdline.txt` (`/boot/cmdline.txt` on older releases). The file must stay a single line. Reboot and look again. This has not been tried on a Pi with this service.
+
 ## 3. Install the software
 
 Install `uv` (see https://docs.astral.sh/uv/ for the current method), then clone and sync:
@@ -38,8 +53,10 @@ sudo mkdir -p /opt/bluepowmon
 sudo chown "$USER" /opt/bluepowmon
 git clone <repository-url> /opt/bluepowmon
 cd /opt/bluepowmon
-uv sync --no-dev --python /usr/bin/python3
+uv sync --no-dev --compile-bytecode --python /usr/bin/python3
 ```
+
+`--compile-bytecode` compiles the installed packages now. The service user cannot write to `/opt`, so without it every start compiles them again. bluepowmon's own files are not covered by it and are compiled at each start.
 
 The unit runs `/opt/bluepowmon/.venv/bin/bluepowmon`, so the install must be in `/opt/bluepowmon` with the virtual environment inside it, and the interpreter the virtual environment points at must be readable by the `bluepowmon` user and not under `/home` (the unit sets `ProtectHome=yes`). The system Python (`/usr/bin/python3`) meets both; the project needs 3.11 or later, so check `python3 --version` first. If the system Python is older, install one under `/opt/bluepowmon` instead of the default location in your home directory, and sync against it:
 
@@ -47,7 +64,7 @@ The unit runs `/opt/bluepowmon/.venv/bin/bluepowmon`, so the install must be in 
 cd /opt/bluepowmon
 export UV_PYTHON_INSTALL_DIR=/opt/bluepowmon/python
 uv python install 3.11
-uv sync --no-dev --python 3.11
+uv sync --no-dev --compile-bytecode --python 3.11
 ```
 
 `--no-dev` leaves out the test and lint tools. On a 32-bit Pi 2 install `cffi` first, as described in [mcp.md](mcp.md#installing-on-a-32-bit-pi). If another dependency does not have a wheel for the platform, note it under Results.
@@ -75,6 +92,8 @@ Set the battery and charger addresses. The file may hold the ntfy topic and the 
 
 The service opens port 8765 for MCP and the web page, without a password by default. Set `token` under `[server]` now, or `enabled = false` under both `[mcp]` and `[web]`. The example file explains both, and [mcp.md](mcp.md) has the details.
 
+For a Renogy BT-2 module, `hold_open = true` under `[charger]` (or the charger's own section) is recommended. With the default, `false`, which makes a new connection for each poll, the module can hang after some hours. It then still advertises and accepts a connection but answers nothing. Restarting Bluetooth or the Pi does not help; only cutting the module's power does (unplug it and plug it in again). On one held connection it has run for more than a day without this. While the connection is held the phone app cannot connect: stop the service first. It is refused for chargers that share one module.
+
 A config error stops the service with exit status 78, and the unit does not restart it. Read the journal for the reason.
 
 ## 6. First check, service stopped
@@ -98,15 +117,26 @@ journalctl -u bluepowmon -f
 
 The unit is `Type=notify` with a watchdog (`WatchdogSec=510`). The service reports ready once every device has been polled, and pings the watchdog every 30 s while polling works. A device that does not answer, and so is asked less often, does not stop the pings. `TimeoutStartSec=390` and `TimeoutStopSec=600` limit starting and stopping; the service asks for more time while it is making progress. The timings are checked in `tests/test_deploy.py`.
 
-## 8. Hardware watchdog
+## 8. Hardware watchdog and dead-man ping
 
-So that the Pi reboots if the whole system hangs, edit `/etc/systemd/system.conf`, set
+Both are part of the installation.
 
-```
-RuntimeWatchdogSec=30
-```
+1. So that the Pi reboots if the whole system hangs, edit `/etc/systemd/system.conf`, set
 
-and reboot (or run `sudo systemctl daemon-reexec`). Confirm with `systemctl show -p RuntimeWatchdogUSec`. The Pi's watchdog hardware is built in and needs no extra package.
+   ```
+   RuntimeWatchdogSec=30
+   ```
+
+   and reboot (or run `sudo systemctl daemon-reexec`). Confirm with `systemctl show -p RuntimeWatchdogUSec`. The Pi's watchdog hardware is built in and needs no extra package.
+
+2. So that you hear of it when the Pi or the service is gone, make a check with a dead-man service (one that alerts you when pings stop) and set its ping URL in the config:
+
+   ```toml
+   [notify]
+   deadman_url = "<ping URL>"
+   ```
+
+   Restart the service. It pings every `deadman_interval_s` (300 s) while every device is being polled, so set the check's period and grace time to suit that. When an alert cannot be delivered for `deadman_fail_after_s`, the ping goes to the URL with `deadman_fail_suffix` (`/fail`) added. `get_status` shows under `service.dead_man` whether pings get through, and after some intervals without one the page shows a fault.
 
 ## 9. Bluetooth that gets stuck
 
@@ -192,6 +222,40 @@ Open items, not yet done:
 - MCP. Not yet tried on the Pi or with real devices. Connect a client, compare `get_status` with the phone apps, then change one harmless setting, such as the battery's charge current limit from 210 to 209 A, and change it back.
 
 The acceptance run itself (48 hours, phone app connecting in between, adapter unplugged and replugged, network dropped and restored, and a test charge band set close to the current charge level) is described in the design spec.
+
+## 11. Replace a dead SD card
+
+The card holds the database, the config and the backups that are made by default. Prepare while it still works:
+
+- Keep the backups on another disk. Set `dir` under `[backup]` to a directory there that the user `bluepowmon` can write to, and allow the unit to write it with a drop-in (`sudo systemctl edit bluepowmon`):
+
+  ```toml
+  [backup]
+  dir = "/mnt/usb"
+  ```
+
+  ```
+  [Service]
+  ReadWritePaths=-/mnt/usb
+  ```
+
+  Restart the service. The "-" lets the service start when the path is missing.
+- Keep a copy of `/etc/bluepowmon/config.toml` somewhere else. It holds tokens, so keep it safe.
+
+On a new card:
+
+1. Go through sections 2 to 7, with your copy of the config in section 5, then section 8, and section 9 if you had set up its commands. Mount the backup disk as before and add the drop-in again.
+2. Restore the newest backup, or another one, with the service stopped. `<file>` is the full path of a `bluepowmon-YYYYMMDD-HHMMSS.db`, readable by the user `bluepowmon`:
+
+   ```
+   sudo systemctl stop bluepowmon
+   sudo -u bluepowmon /opt/bluepowmon/.venv/bin/bluepowmon restore --config /etc/bluepowmon/config.toml --from <file>
+   sudo systemctl start bluepowmon
+   ```
+
+3. Check the mode and the other options of each battery on the web page: they are those of the backup. Charging is not switched on until each battery has been seen warm enough.
+
+None of this has been tried on a Pi.
 
 ## Results
 
