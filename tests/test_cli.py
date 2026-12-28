@@ -534,7 +534,8 @@ def test_a_damaged_database_stays_when_the_service_cannot_be_built(tmp_path, mon
         f.write("[alerts]\nno_such_alert = 3.0\n")
     assert cli.main(["run", "--config", path]) == cli.EXIT_CONFIG
     assert (tmp_path / "x.db").read_bytes() == garbage
-    assert not list(tmp_path.glob("x.db?*"))
+    # The empty lock file beside the database stays (Linux); nothing else may appear.
+    assert [p.name for p in tmp_path.glob("x.db?*")] in ([], ["x.db.lock"])
 
 
 # --- the command restore --------------------------------------------------------------
@@ -682,9 +683,14 @@ def test_restore_without_a_good_backup_changes_nothing(tmp_path, backups, capsys
         args += ["--from", str({
             "damaged": tmp_path / "backups" / backup.file_name(NOW), "itself": tmp_path / "x.db",
             "missing": tmp_path / "none.db", "empty": tmp_path / "empty"}[source])]
-    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    def files():  # without the empty lock file, which the command makes on Linux
+        return {p.name: p.read_bytes() for p in tmp_path.iterdir()
+                if p.is_file() and p.name != "x.db.lock"}
+
+    before = files()
     assert cli.main(args) == 1
-    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert files() == before
+    assert not (tmp_path / "x.db.lock").exists() or (tmp_path / "x.db.lock").read_bytes() == b""
     captured = capsys.readouterr()
     assert "error: " in captured.err and captured.out == ""
 
