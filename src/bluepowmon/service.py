@@ -1043,7 +1043,8 @@ class Service:
     def _internal_error_event(self, mono: float, wall: float) -> AlertEvent | None:
         """internal_error, built here rather than in the alert engine: raised when
         a stage has failed INTERNAL_ERROR_AFTER polls in a row, repeated while
-        any stage still has, cleared when none has."""
+        any stage still has, cleared when none has. It goes out without the text of the
+        error, which can hold anything, such as a serial number."""
         failing = self.failing()
         if failing is None:
             if self._internal_sent_at is None:
@@ -1059,7 +1060,8 @@ class Service:
             return None
         self._internal_sent_at = mono
         return AlertEvent(wall=wall, key=INTERNAL_ERROR_KEY, tier=Tier.URGENT, kind=kind,
-                          message=f"Internal error in {failing.stage}: {failing.error!r}")
+                          message=f"Internal error in {failing.stage}: "
+                                  f"{type(failing.error).__name__}; see the service log")
 
     async def _deadman(self, mono: float) -> None:
         cfg = self.config.notify

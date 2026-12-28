@@ -2060,7 +2060,8 @@ async def test_controller_exception_raises_internal_error_after_3_polls(
     await rig.polls(1)
     [ev] = internal(rig)
     assert ev.kind == "raised" and ev.tier is Tier.URGENT
-    assert "controller" in ev.message and "boom" in ev.message
+    # what the error says can hold anything, a serial number too, so it is only in the log
+    assert ev.message == "Internal error in controller: RuntimeError; see the service log"
     await rig.polls(3)
     assert len(internal(rig)) == 1  # no repeat before urgent_repeat_s
 
